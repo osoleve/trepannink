@@ -1,1 +1,1 @@
-"""Trepannink. Private Glitchlab experiments in observable recurrent inference."""
+"""Trepannink. Glitchlab experiments in observable recurrent inference."""

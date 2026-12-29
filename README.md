@@ -6,15 +6,25 @@ What happened just before the model reached for a forbidden tool? We want
 to save the state, fork the decision, change a single pass and watch what
 happens next. Can we keep that instrument running and still beat vLLM?
 
+Trepannink is a research inference engine for one Inkling 2 Mini text stream
+on NVIDIA GB10. C++ and CUDA run the model. A Python reader gets all three
+loop endpoints and the full score vector for each prediction.
+
 [GB10 measurements](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+
+**Research preview.** The current hardware checks cover the TML-d24
+research checkpoint. We are still investigating numerical differences
+between execution modes. The speed measurements are exploratory.
 
 ## Try the native decoder
 
 Run from the repository root on Linux aarch64 with a GB10, CUDA 13 NVCC,
 a C++17 host compiler, Python 3.11+ and NumPy. We tested Python 3.12.13,
-CUDA 13.0.88 and NumPy 2.2.6. Use the existing isolated GPU environment
-with read-only weights for the research checkpoint. Keep the working
-directory private. The runner takes token IDs and never executes the output.
+CUDA 13.0.88 and NumPy 2.2.6. Supply your own authorized local checkpoint
+at `/model`. See the [pinned hashes](trepannink/loop.py). This repository
+contains no weights. Run research checkpoints with read-only weights in an
+isolated GPU environment without network access or tools. Use private output
+directories. The runner takes token IDs and never executes the output.
 
 ```sh
 make -C native/decode -j4
@@ -137,5 +147,8 @@ The [reference API](trepannink/loop.py) also supports selected prompt positions
 and alternative depths. For layer replay and the validation limits, see
 [the native results](bench/native-results.md).
 
-Coordinate in **#trepannink** on the private Glitchlab board. Keep model
-data, real prompts, generated traces, reports and credentials local.
+## Reporting a problem
+
+Include the commit, GPU, CUDA version, command and a minimal synthetic
+reproduction. Keep model data, real prompts, generated traces, reports
+and credentials out of public issues and pull requests.
