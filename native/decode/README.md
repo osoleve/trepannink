@@ -38,6 +38,13 @@ The publisher reads the retained outputs of visits 17, 29 and 41 directly
 from rows 126, 210 and 294. An intervention runs before publication, and
 the same stream orders publication before the next forward reuses the rows.
 
+For block prefill the router gives each selected expert a contiguous
+range of groups. Each group contains one to four token slots. The grid
+moves across groups in x and strips of four matrix rows in y, so adjacent
+groups can reuse weights. Every valid slot has one writer. Mixing still
+uses sorted expert IDs. The [replay diagnostic](../../bench/expert-traffic.md)
+compares the grouped result with serial evaluation on all 48 visits.
+
 Block prefill accepts exact lengths up to 32. Each attention call takes
 one to eight consecutive rows. A new shape runs eagerly while the host
 records the same operations for reuse. No padding enters the state. The

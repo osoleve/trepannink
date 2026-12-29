@@ -46,6 +46,11 @@ struct alignas(128) Work {
 };
 static_assert(2*sizeof(Work) <= 2*1024*1024);
 
+// Sweep four output rows at a time across the compact list of groups.
+// Consecutive groups of the same expert then read the same weight rows
+// close together, even when more than four tokens select that expert.
+constexpr int GroupWarps = 4;
+static_assert(H % GroupWarps == 0);
 struct Group {
     int count, slot[4];
 };
@@ -59,7 +64,8 @@ static_assert(sizeof(Block) <= 8*1024*1024);
 // at most once. Scheduling order changes neither the per-slot dot products
 // nor the order used to combine them.
 __global__ void group_slots(Block *s) {
-    __shared__ int count[E], bucket[E][InkPromptRows];
+    __shared__ int count[E], bucket[E][InkPromptRows], next;
+    if (!threadIdx.x) next = 0;
     int slot = threadIdx.x;
     s->groups[slot].count = 0;
     for (int e = slot; e < E; e += blockDim.x) count[e] = 0;
@@ -68,12 +74,15 @@ __global__ void group_slots(Block *s) {
     bucket[id][atomicAdd(count + id, 1)] = slot;
     __syncthreads();
     for (int e = slot; e < E; e += blockDim.x) {
-        for (int j = 0; j < count[e]; j += 4) {
-            Group &g = s->groups[bucket[e][j]];
-            g.count = min(4, count[e]-j);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i)
-                g.slot[i] = bucket[e][j + (i < g.count ? i : 0)];
+        const int n = count[e];
+        if (!n) continue;
+        // Reserve one contiguous range per expert. The total number of
+        // groups cannot exceed the number of slots cleared above.
+        const int begin = atomicAdd(&next, (n+3)/4);
+        for (int j = 0; j < n; j += 4) {
+            Group &g = s->groups[begin+j/4];
+            g.count = min(4, n-j);
+            for (int i = 0; i < g.count; ++i) g.slot[i] = bucket[e][j+i];
         }
     }
 }
@@ -283,7 +292,7 @@ __global__ void project(Matrix mat, const BF *x, const BF *x1, Work *s) {
 template<bool nv4, bool first, int N>
 __device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, const Group &g) {
     constexpr int width = first ? H : M;
-    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int row = blockIdx.y * GroupWarps + threadIdx.x / 32;
     const int k = g.slot[0] % K;
     const Work &leader = s[g.slot[0]/K];
     const int r = leader.id[k] * H + row;
@@ -302,20 +311,21 @@ __device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, c
         outputs[i] = first ? s[t].gate_up[rank] : s[t].down[rank];
         sums[i] = acc[i];
     }
-    #pragma unroll 2
+    #pragma unroll
     for (int j = threadIdx.x % 32; j < width/8; j += 32)
         dot8_group<nv4>(w, sf, inputs, j, outer, sums);
     #pragma unroll
     for (int i = 0; i < N; ++i)
-        if (i < g.count) store_row(acc[i], outputs[i], row);
+        store_row(acc[i], outputs[i], row);
 }
 
 template<bool nv4, bool first>
 __global__ void grouped(Matrix mat, const BF *x, Block *s) {
-    const Group &g = s->groups[blockIdx.y];
+    const Group &g = s->groups[blockIdx.x];
     if (!g.count) return;
     if (g.count == 1) grouped_rows<nv4,first,1>(mat, x, s->rows, g);
     else if (g.count == 2) grouped_rows<nv4,first,2>(mat, x, s->rows, g);
+    else if (g.count == 3) grouped_rows<nv4,first,3>(mat, x, s->rows, g);
     else grouped_rows<nv4,first,4>(mat, x, s->rows, g);
 }
 
@@ -405,15 +415,15 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
     if constexpr (batch) {
         auto block = static_cast<Block*>(scratch);
         if (!n || n > InkPromptRows) throw std::invalid_argument("invalid expert batch");
-        const dim3 jobs(H/8, K*n);
+        const dim3 jobs(K*n, H/GroupWarps);
         router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
         select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);
         group_slots<<<1, K*n, 0, stream>>>(block);
-        if (nv4) grouped<true,true><<<jobs,256,0,stream>>>(a, input, block);
-        else grouped<false,true><<<jobs,256,0,stream>>>(a, input, block);
+        if (nv4) grouped<true,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
+        else grouped<false,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
         activate<true><<<dim3(M/128,K,n), 128, 0, stream>>>(s);
-        if (nv4) grouped<true,false><<<jobs,256,0,stream>>>(b, input, block);
-        else grouped<false,false><<<jobs,256,0,stream>>>(b, input, block);
+        if (nv4) grouped<true,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
+        else grouped<false,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
         combine<false,true><<<dim3(H/128,n),128,0,stream>>>(s,static_cast<BF*>(y),nullptr);
         return;
     }

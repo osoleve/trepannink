@@ -1,0 +1,13 @@
+{
+  "verified": true,
+  "trace_sha256": {
+    "count": "0b4269f0ed5779b4e89daad82c62b34a8b9c2a702dcd0255be3d1a19903dffe4",
+    "lookup": "466df4108ad760499bce1e34d944711b84975a015d6dc2e1cb1dc3222397b3b9",
+    "count-5": "32251d97d18b41c1d94caabdd720eb833f44d9841ba52526de5731421913c5f1",
+    "count-8": "c45c576bb138f77ff29223100e09f8f4720454161d13846acea07fec93c639d0"
+  },
+  "timed_decisions": 2100,
+  "timed_bytes": 1709526000,
+  "matched_requests_including_warmup": 52,
+  "input_sha256": "8f6d61efb1ad9aaa6338aa0a09da895091f6c55183123c3d4bb5e10d0d8b1fa9"
+}

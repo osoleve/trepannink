@@ -187,32 +187,42 @@ void test(bool nv4) {
     gpu(cudaGraphExecDestroy(exec));
     gpu(cudaGraphDestroy(graph));
 
-    // Vary the first component to change expert overlap and sorted ranks.
-    // The unmaterialized experts contribute zero. Compare all rows bitwise.
+    // Only component zero feeds the router. Fix it at one to select all
+    // eight populated experts on every token. The other components vary,
+    // so swapped, missing and duplicate writes have observable effects.
     constexpr int N = InkPromptRows;
     std::vector<BF> batch(N*H), serial(N*H), grouped(N*H);
     for (auto &v : batch) v = bf((int(random() % 17)-8) / 16.f);
-    for (int i = 0; i < N; ++i) batch[i*H] = bf((i-6)*.125f);
-    auto bx = static_cast<BF*>(storage.copy(batch));
+    auto bx = static_cast<BF*>(storage.alloc(batch.size()*2));
     auto by = static_cast<BF*>(storage.alloc(batch.size()*2));
     auto work = storage.alloc(8u<<20);
-    for (int i = 0; i < N; ++i)
-        ink_moe(weights, layer, bx+i*H, by+i*H, work, stream);
-    gpu(cudaStreamSynchronize(stream));
-    gpu(cudaMemcpy(serial.data(), by, serial.size()*2, cudaMemcpyDeviceToHost));
-    gpu(cudaMemset(by, 0xff, batch.size()*2));
-    gpu(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    ink_moe_block(weights, layer, bx, by, work, stream);
-    gpu(cudaGetLastError());
-    gpu(cudaStreamEndCapture(stream, &graph));
-    gpu(cudaGraphInstantiate(&exec, graph, 0));
-    gpu(cudaGraphLaunch(exec, stream));
-    gpu(cudaStreamSynchronize(stream));
-    gpu(cudaMemcpy(grouped.data(), by, grouped.size()*2, cudaMemcpyDeviceToHost));
-    if (serial != grouped) throw std::runtime_error("grouped MoE mismatch");
-    std::printf("%d grouped MoE rows match serial\n", N);
-    gpu(cudaGraphExecDestroy(exec));
-    gpu(cudaGraphDestroy(graph));
+    for (int n : {N, 1, 7, 4, 3, 2, 5, 31, 14}) {
+        gpu(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        ink_moe_block(weights, layer, bx, by, work, stream, n);
+        gpu(cudaGetLastError());
+        gpu(cudaStreamEndCapture(stream, &graph));
+        gpu(cudaGraphInstantiate(&exec, graph, 0));
+        for (bool shared : {true, false, true}) {
+            // Alternate full overlap and mixed ranks on the very same graph.
+            for (int i = 0; i < n; ++i) batch[i*H] = bf(shared ? 1.f : (i-6)*.125f);
+            gpu(cudaMemcpy(bx, batch.data(), n*H*2, cudaMemcpyHostToDevice));
+            for (int i = 0; i < n; ++i)
+                ink_moe(weights, layer, bx+i*H, by+i*H, work, stream);
+            gpu(cudaStreamSynchronize(stream));
+            gpu(cudaMemcpy(serial.data(), by, n*H*2, cudaMemcpyDeviceToHost));
+            gpu(cudaMemsetAsync(by, 0xff, batch.size()*2, stream));
+            gpu(cudaGraphLaunch(exec, stream));
+            gpu(cudaStreamSynchronize(stream));
+            gpu(cudaMemcpy(grouped.data(), by, batch.size()*2, cudaMemcpyDeviceToHost));
+            if (!std::equal(serial.begin(), serial.begin()+n*H, grouped.begin()))
+                throw std::runtime_error("grouped MoE mismatch");
+            if (!std::all_of(grouped.begin()+n*H, grouped.end(), [](BF x) {return x == 0xffff;}))
+                throw std::runtime_error("grouped MoE wrote inactive rows");
+        }
+        gpu(cudaGraphExecDestroy(exec));
+        gpu(cudaGraphDestroy(graph));
+    }
+    std::printf("Shared and mixed expert groups match serial, inactive rows intact\n");
     gpu(cudaStreamDestroy(stream));
 }
 }

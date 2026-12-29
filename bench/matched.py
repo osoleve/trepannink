@@ -161,6 +161,14 @@ def measure(args, tok, tasks, plan, port, stream_file, evidence):
                     stream_file.flush()
 
 
+def short_counts(tasks):
+    """Two shorter cold prompts with the same 48-token generation budget."""
+    prompt, answer = tasks["count"]
+    sequence = prompt + answer
+    need(len(prompt) == 14 and len(answer) == 48, "unexpected counting fixture")
+    return {f"count-{n}": (sequence[:n], sequence[n:n+len(answer)]) for n in (5, 8)}
+
+
 def main():
     p = ArgumentParser(description=__doc__)
     p.add_argument("model", type=Path)
@@ -170,6 +178,8 @@ def main():
     p.add_argument("--baseline-build", required=True)
     p.add_argument("--host", required=True, help="anonymous label for this single machine")
     p.add_argument("--repeats", type=int, default=12)
+    p.add_argument("--include-short", action="store_true",
+                   help="also time five- and eight-ID counting prompts")
     args = p.parse_args()
     os.umask(0o077)
     from tokenizers import Tokenizer
@@ -180,6 +190,8 @@ def main():
         tok = Tokenizer.from_file(str(args.model/"tokenizer.json"))
         tok.encode_special_tokens = True
         tasks = {k: pair for k, pair in cases(args.model).items() if pair[1]}
+        if args.include_short:
+            tasks.update(short_counts(tasks))
         plan = plan_for(args, tasks)
         score.check_plan(plan)
         with (args.out/"pairs.jsonl").open("x") as results, (args.out/"evidence.jsonl").open("x") as evidence:

@@ -368,9 +368,13 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
     int rows = Full ? capacity : std::min(capacity, Window);
     dim3 score_grid(std::min(64, (rows + Warps - 1) / Warps), H);
     dim3 mix_grid((rows + Chunk - 1) / Chunk, H);
-    constexpr int blocks = (Full ? End : KTap) / Warps;
-    if (packed) project_inputs<true><<<blocks, Threads, 0, stream>>>(w, batch, s->projected);
-    else project_inputs<false><<<blocks, Threads, 0, stream>>>(w, batch, s->projected);
+    // Larger batches keep eight sums per input per lane. Use smaller
+    // projection blocks for those register-heavy kernels only.
+    constexpr int projWarps = Count > 2 ? 4 : Warps;
+    constexpr int blocks = (Full ? End : KTap) / projWarps;
+    static_assert((Full ? End : KTap) % projWarps == 0 && 2304 % projWarps == 0);
+    if (packed) project_inputs<true><<<blocks, projWarps*32, 0, stream>>>(w, batch, s->projected);
+    else project_inputs<false><<<blocks, projWarps*32, 0, stream>>>(w, batch, s->projected);
     // Complete each token's cache reads before preparing the next. This also
     // protects the oldest live slot when a sliding window wraps mid-pair.
     for (int t = 0; t < Count; ++t) {
@@ -390,8 +394,8 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
         mix_values<Full><<<mix_grid, Threads, 0, stream>>>(values, position, s);
         apply_gate<Full><<<QWidth / Threads, Threads, 0, stream>>>(s, position, s->projected + t);
     }
-    if (packed) project_output<true><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s->projected);
-    else project_output<false><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s->projected);
+    if (packed) project_output<true><<<2304 / projWarps, projWarps*32, 0, stream>>>(wo, batch, s->projected);
+    else project_output<false><<<2304 / projWarps, projWarps*32, 0, stream>>>(wo, batch, s->projected);
 }
 
 Token token(const void* q, const void* k, const void* v, void* out, const int* position) {

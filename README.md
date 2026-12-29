@@ -10,7 +10,7 @@ Trepannink is a research inference engine for Inkling 2 Mini on NVIDIA GB10.
 C++ and CUDA run the language model. A Python reader gets all three loop
 endpoints and the full score vector for each prediction.
 
-[Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+[Cold first token and expert routing](bench/expert-traffic.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
 **Research preview.** Hardware checks cover release and TML-d24. See
 [why two candidates tied](bench/numerics.md) for the release precision
@@ -77,7 +77,7 @@ the attention and output weights. Packing once at load time uses about
 1.55 GiB of extra GPU memory. Use `--packing none` to save that memory.
 Use `--block-prefill` to process up to 32 prompt positions together and
 predict from the last row of an unedited text block. The single-stream chat
-server enables it by default. See [first-token timings](bench/first-token.md).
+server enables it by default. See [first-token timings by prompt length](bench/expert-traffic.md).
 Use `--serial-prefill` for a one-position prompt baseline. Python equivalents
 are `Decoder(..., packing="none", paired_prefill=False)` and
 `d.generate(..., lookahead=True)`.

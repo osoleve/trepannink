@@ -20,6 +20,18 @@ NVFP4 and 300.62 µs for MXFP8 on the final build. Replays reuse the same
 input and experts. These are synthetic measurements on a shared machine.
 They do not establish full-model parity or throughput.
 
+The grouped test uses the first router coordinate to vary expert overlap.
+Every token initially selects the same eight populated experts. It then
+switches to mixed ranks and back on the same captured graph. The test
+compares every active BF16 value to serial evaluation and checks a marker
+in every inactive row at lengths 32, 1, 7, 4, 3, 2, 5, 31 and 14. This
+covers multiple groups per expert and all possible leftover group sizes.
+
+For memory and synchronization diagnostics, run the same binary with
+`compute-sanitizer --tool memcheck` and `compute-sanitizer --tool synccheck`.
+See the [expert replay](../../bench/expert-traffic.md) for timings with
+actual release inputs.
+
 ## Integration
 
 `ink_moe` expects one already-normalized BF16[2304] input aligned to 16 bytes,

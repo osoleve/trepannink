@@ -8,7 +8,7 @@ import struct
 import numpy as np
 
 from bench import score
-from bench.matched import need, check_call
+from bench.matched import need, check_call, short_counts
 from bench.sequences import cases
 from bench.token_stream import digest, packed
 from trepannink.engine import Record, ROW_BYTES
@@ -50,6 +50,7 @@ def audit(root, model):
     tok = Tokenizer.from_file(str(model/"tokenizer.json"))
     tok.encode_special_tokens = True
     suite = cases(model)
+    suite.update(short_counts(suite))
     with (root/"pairs.jsonl").open("rb") as f:
         result = score.score(f)
     plan = result["plan"]
