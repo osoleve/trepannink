@@ -61,6 +61,19 @@ class LoopTest(unittest.TestCase):
             self.assertEqual(tensor.dtype, torch.bfloat16)
             self.assertTrue(tensor.is_contiguous())
 
+    def test_native_head_receives_final_and_bypasses_eager_head(self):
+        expected = loop.forward(self.model, self.tokens)
+        weight = object()
+        self.model.lm_head = SimpleNamespace(weight=weight)
+        def custom(final, item):
+            self.assertIs(item, weight)
+            self.assertTrue(torch.equal(final, expected.final))
+            return expected.logits, expected.logits.argmax(-1).int()
+        actual = loop.forward(self.model, self.tokens, head=custom)
+        self.assertTrue(torch.equal(actual.logits, expected.logits))
+        self.assertTrue(torch.equal(actual.passes, expected.passes))
+        self.assertEqual(actual.greedy.item(), int(expected.logits.argmax()))
+
     def test_experimental_depth_prefix_and_no_op(self):
         def observe(pass_no, selected):
             selected.zero_()  # No returned replacement. Must not affect inference.

@@ -29,6 +29,7 @@ class Record:
     payload: bytes
     retained: int
     intervention: str
+    readout: str = "eager"
 
     def arrays(self):
         """Non-owning views of this immutable row. BF16 stored as raw bits."""
@@ -65,7 +66,7 @@ def capture(ring, trace, chosen, request, step):
         ring.release(row.sequence)
 
 
-def generate(model, ids, *, request, steps, seed, ring, settings=Settings(), cached=True,
+def generate(model, ids, *, request, steps, seed, ring, settings=Settings(), cached=True, readout="eager",
              edit=None, intervention="none", stop_ids=(200006,199999)):
     """Yield complete decision records, including the prefill's first prediction.
 
@@ -85,6 +86,12 @@ def generate(model, ids, *, request, steps, seed, ring, settings=Settings(), cac
         raise ValueError("edited runs require an intervention identity")
     if edit and not cached:
         raise ValueError("edits require a persistent within-request cache")
+    head = None
+    if readout == "cuda":
+        from native.head import Head
+        head = Head()
+    elif readout != "eager":
+        raise ValueError("unknown output head")
     cache = None
     if cached:
         from transformers.cache_utils import DynamicCache
@@ -93,20 +100,20 @@ def generate(model, ids, *, request, steps, seed, ring, settings=Settings(), cac
     prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I",*ids))
     for step in range(steps):
         x = torch.tensor(ids[-1:] if step and cached else ids,device="cuda",dtype=torch.long)
-        tr = forward(model, x, cache=cache, intervene=edit)
+        tr = forward(model, x, cache=cache, intervene=edit, head=head)
         u = rng.random()
         if settings.temperature:
             dist = distribution(tr.logits[0],settings)
             choice = dist.sample([u])
             retained = len(dist.ids)
         else:
-            choice = tr.logits.argmax(-1).int()
+            choice = tr.greedy if tr.greedy is not None else tr.logits.argmax(-1).int()
             retained = 1
         token,payload = capture(ring,tr,choice,request,step)
         if token >= VOCAB:
             raise RuntimeError("out of range token")
         yield Record(request,step,len(ids)-1,prefix.hexdigest(),settings,seed,u,
-                     token,payload,retained,intervention)
+                     token,payload,retained,intervention,readout)
         if token in stop_ids:
             break
         ids.append(token)

@@ -104,6 +104,7 @@ class Trace:
     passes: Tensor       # [depth, positions, hidden] after layer 17 and any edits
     final: Tensor        # [positions, hidden] after final_input and norm
     logits: Tensor       # [positions, unpadded_vocab_size] softcapped FP32
+    greedy: Tensor | None = None
 
 
 def forward(
@@ -114,6 +115,7 @@ def forward(
     positions: Sequence[int] | None = None,
     intervene: Callable[[int, Tensor], Tensor | None] | None = None,
     cache: DynamicCache | None = None,
+    head=None,
 ) -> Trace:
     """Capture a [S] or [1,S] long tensor. Positions default to the last token.
 
@@ -179,5 +181,8 @@ def forward(
         if start is None or len(passes) != depth:
             raise RuntimeError("Incomplete recurrent stack trace")
         final = hidden[0].index_select(0, indices)
+        if head is not None:
+            logits, greedy = head(final, model.lm_head.weight)
+            return Trace(start, torch.stack(passes), final, logits, greedy)
         logits = model.logit_softcap(model.lm_head(final).float())
         return Trace(start, torch.stack(passes), final, logits)

@@ -49,6 +49,7 @@ def main():
     p.add_argument("--ids", type=int, nargs="+", required=True)
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--seed", type=int, default=77)
+    p.add_argument("--readout", choices=("eager", "cuda"), default="eager")
     p.add_argument("--temperature", type=float, default=0.)
     p.add_argument("--top-p", type=float, default=1.)
     args = p.parse_args()
@@ -63,7 +64,7 @@ def main():
     ring = Ring(2)
     try:
         rows = generate(model, args.ids, request=0, steps=args.steps, seed=args.seed,
-                        ring=ring, settings=settings)
+                        ring=ring, settings=settings, readout=args.readout)
         print(json.dumps(archive(args.output, args.ids, rows)))
     finally:
         ring.close()

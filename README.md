@@ -8,6 +8,22 @@ Can we record what we need at every decision and still beat vLLM?
 
 [First measurements](bench/first-light.md) · [What counts as a win](bench/README.md) · [CUDA transport](native/README.md)
 
+## Run the native part without PyTorch
+
+```sh
+make -C native/head test
+```
+
+This builds [the output head](native/head/README.md) and the trace library
+with NVCC. Starting from a final state and a weight matrix, CUDA computes
+200,058 scores, applies the softcap, selects a greedy token and publishes
+the record. A C++ reader checks every byte. The standalone test supplies
+synthetic inputs, including an exact tie.
+
+On GB10 the last eight-call test averaged **3.855 ms per complete record**
+for this part of the computation. The transformer layers that produce
+the input state still run in PyTorch. End-to-end parity with vLLM is open.
+
 ## What works today
 
 One text sequence, one GB10, one decision record per generated token. The
@@ -48,7 +64,11 @@ python -m trepannink /model /tmp/first-run --ids 11 22 33 --steps 8
 ```
 
 Use a **new** private directory for each run. The CLI defaults to greedy.
+Use `--readout cuda` after building the head to replace the eager projection,
+softcap and greedy decision. The default `--readout eager` preserves the
+reference for comparisons. Each NPZ records the selected path.
 For a stochastic run add `--temperature 0.65 --top-p 0.95 --seed 77`.
+Temperature and top-p sampling still use the reference sampler on both paths.
 The CLI writes one NPZ per prediction and a final `complete.json` receipt.
 A missing receipt means the capture is incomplete. Keep these files local.
 At 1,000 tokens the raw records alone use about 776 MiB.
@@ -82,9 +102,12 @@ and compare it on replay, especially near probability boundaries.
 python -B -m unittest discover -s tests
 python -B -m unittest discover -s bench
 # In the isolated Spark environment with /model mounted
+python -B -m bench.head_check
 python -B -m bench.bringup
 ```
 
+The head check reads the real output weights and supplies synthetic hidden
+states. It compares the native and eager selectors on each other's scores.
 The last command writes `bringup.json` in the working directory. It tests
 a fresh-cache A/B/A sequence, cancellation, CPU replay, byte fidelity,
 an identity intervention, a fourth pass and a return to three. The timed

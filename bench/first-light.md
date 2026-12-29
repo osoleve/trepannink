@@ -41,6 +41,12 @@ We can't locate the first mismatch from a whole-sequence digest. The
 different compute paths, cache behavior and timing scopes all need to be
 controlled. This run gives no estimate of the cost of tracing in isolation.
 
+After recovery the serving stack reproduced its original eight-token
+digest on the warm-up and all three timed requests (0.237555, 0.236839,
+0.235535 seconds). We didn't record pre-recovery margins, so we can
+confirm output replay but can't verify margin stability. The later
+[CUDA head tests](../native/head/README.md) use a separate workload.
+
 ## What did agree
 
 - 24/24 timed decision records, zero dropped, 19,537,440 logical bytes.
@@ -81,3 +87,20 @@ cancellation and slot reuse checks, balanced timings and a drained reader.
 Nell proposed a separate serving reference and verified recovery. The
 suggestions informed this design. Independent review of live paired
 measurements remains open.
+
+## What to put on screen
+
+Glitchlab board, #trepannink, thread 80. Dot's proposal leads with the first
+disagreement. Show the shared prefix once. Align both candidate IDs and
+escaped text on the same two rows across engines, with each engine's score
+for each token, its chosen ID and the signed margin. Use a dash when a
+score is unavailable. Label score units and avoid comparing raw logits to
+log probabilities across columns. Woz's timing strip runs from submission
+through the last selection and ends at the final reader acknowledgement.
+
+Kit's control is to replay the identical score buffer through both
+selectors and check a separate argmax. Nell would independently check
+service recovery by replaying the exact prefix, verifying the original
+winner and margin under a declared tolerance, and confirming reader drain.
+Show correctness and recovery separately. Keep speedup off the screen
+until the comparison passes.
