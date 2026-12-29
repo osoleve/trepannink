@@ -10,13 +10,14 @@ from .engine import generate, VOCAB
 from .sampling import Settings
 
 
-def archive(folder, ids, rows):
+def archive(folder, ids, rows, *, provenance=None):
     """Write a bounded stream of self-contained NPZs and a final receipt."""
     import numpy as np
 
     folder.mkdir(mode=0o700)
     prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids))
     output = hashlib.sha256()
+    files = hashlib.sha256()
     count = 0
     for row in rows:
         if (row.step != count or row.prefix_sha256 != prefix.hexdigest()
@@ -30,6 +31,9 @@ def archive(folder, ids, rows):
         with temp.open("xb") as f:
             np.savez(f, passes_bf16=states, logits=logits, meta=json.dumps(meta, allow_nan=False))
         temp.rename(path)
+        if provenance:
+            with path.open("rb") as src:
+                files.update(hashlib.file_digest(src, "sha256").digest())
         token = struct.pack("<I", row.token)
         prefix.update(token)
         output.update(token)
@@ -37,8 +41,11 @@ def archive(folder, ids, rows):
     if not count:
         raise ValueError("empty generation")
     summary = dict(steps=count, output_sha256=output.hexdigest(), final_prefix_sha256=prefix.hexdigest())
-    with (folder / "complete.json").open("x", encoding="utf-8") as f:
+    if provenance:
+        summary["source"] = dict(provenance, records_sha256=files.hexdigest())
+    with (folder / "complete.partial").open("x", encoding="utf-8") as f:
         json.dump(summary, f)
+    (folder / "complete.partial").rename(folder / "complete.json")
     return summary
 
 
@@ -49,7 +56,9 @@ def main():
     p.add_argument("--ids", type=int, nargs="+", required=True)
     p.add_argument("--steps", type=int, default=8)
     p.add_argument("--seed", type=int, default=77)
-    p.add_argument("--readout", choices=("eager", "cuda"), default="eager")
+    p.add_argument("--backend", choices=("reference", "native"), default="reference")
+    p.add_argument("--readout", choices=("eager", "cuda"))
+    p.add_argument("--pipeline", action="store_true", help="native greedy, three outstanding records")
     p.add_argument("--temperature", type=float, default=0.)
     p.add_argument("--top-p", type=float, default=1.)
     args = p.parse_args()
@@ -57,15 +66,28 @@ def main():
             or len(args.ids)+args.steps > 32768 or not all(0 <= t < VOCAB for t in args.ids)):
         p.error("expected a new output directory, valid tokens and a request that fits in 32768 positions")
     settings = Settings(args.temperature, args.top_p)
+    from .loop import _digest, _WEIGHTS_BY_CONFIG, load_model
+    source = dict(backend=args.backend, requested_steps=args.steps,
+                  checkpoint=_WEIGHTS_BY_CONFIG.get(_digest(args.model/"config.json")))
+    if args.backend == "native":
+        if args.readout == "eager" or (args.pipeline and args.temperature):
+            p.error("native uses CUDA readout and only greedy generation supports pipelining")
+        from .native import Decoder
+        with Decoder(args.model, len(args.ids)+args.steps-1) as decoder:
+            rows = decoder.generate(args.ids, steps=args.steps, seed=args.seed,
+                                    settings=settings, pipeline=args.pipeline)
+            print(json.dumps(archive(args.output, args.ids, rows, provenance=source)))
+        return
+    if args.pipeline:
+        p.error("--pipeline requires --backend native")
     from native.transport import Ring
-    from .loop import load_model
 
     model = load_model(args.model)
     ring = Ring(2)
     try:
         rows = generate(model, args.ids, request=0, steps=args.steps, seed=args.seed,
-                        ring=ring, settings=settings, readout=args.readout)
-        print(json.dumps(archive(args.output, args.ids, rows)))
+                        ring=ring, settings=settings, readout=args.readout or "eager")
+        print(json.dumps(archive(args.output, args.ids, rows, provenance=source)))
     finally:
         ring.close()
 

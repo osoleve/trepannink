@@ -1,0 +1,162 @@
+"""Standalone GB10 test. Run python3 attention_test.py with NumPy and CUDA 13.
+
+Tests CUDA graph replay with synthetic BF16 matrices. First five steps are
+sequential. Later positions probe boundaries using a dense synthetic KV cache,
+including future slots that must remain masked. No checkpoint or service I/O.
+"""
+
+import ctypes as c
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+import numpy as np
+
+
+CUDA = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
+HERE = Path(__file__).resolve().parent
+CAPACITY = 32768
+STEPS = (0, 1, 2, 3, 4, 510, 511, 512, 1023, 1024, 1025, 8192, 16384, 32767)
+
+
+def bits(a):
+    x = np.asarray(a, dtype=np.float32).view(np.uint32)
+    return ((x + 32767 + ((x >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def fp(a):
+    return (a.astype(np.uint32) << 16).view(np.float32)
+
+
+def bf(a):
+    return fp(bits(a))
+
+
+def clip(a, threshold):
+    norm = np.linalg.norm(a, axis=-1, keepdims=True)
+    return bf(a * np.minimum(1, np.float32(threshold) / (norm + 1e-6)))
+
+
+def reference(w, full, inputs, step, state, cache):
+    keys, values = cache
+    slots = len(keys)
+    tau = 1 + .1 * np.log(np.float32(max(1, (step + 1) / 8192))) if full else 1
+    q = bf(w["wq_du.weight"] @ inputs[0]).reshape(24, 128) * w["q_l2_clip.scale"]
+    r = bf(w["wr_du.weight"] @ inputs[0]).reshape(24, 16) * w["rel_l2_clip.scale"]
+    q, r = bf(clip(q, 22.627416997969522) * tau), bf(clip(r, 8) * tau)
+    gate = bf(w["gate_attn.weight"] @ inputs[0])
+    sink = bf(w["attn_sink_proj.weight"] @ inputs[0])
+    for i, tag in enumerate(["k", "v"]):
+        x = bf(w[f"w{tag}_dv.weight"] @ inputs[1 + i])
+        if full:
+            dynamic = bf(w[f"{tag}_sconv.weight_proj"] @ inputs[1 + i]).reshape(8, 4)
+            taps = w[f"{tag}_sconv.static_w"] + np.repeat(dynamic, 128, axis=0).T
+        else:
+            taps = w[f"{tag}_sconv.weight"][:, ::-1].T
+        hist = np.vstack((x, state[i]))
+        state[i] = hist[:3]
+        scale = np.float32(1 / np.sqrt(9 if full else 5))
+        conv = bf((x + (hist * taps).sum(0)) * scale).reshape(8, 128)
+        if i == 0:
+            keys[step % slots] = clip(conv, 22.627416997969522)
+        else:
+            values[step % slots] = bf(conv / np.sqrt(np.mean(conv**2, axis=-1, keepdims=True) + 1e-6))
+
+    ix = np.arange(max(step + 1 - slots, 0), step + 1) % slots
+    dot = np.einsum("ihd,hgd->hgi", keys[ix], q.reshape(8, 3, 128)).reshape(24, -1)
+    a = bf(bf(dot) * np.float32(1 / np.sqrt(128)))
+    bias = bf(r @ w["rel_logits_proj.proj"])[:, :len(ix)]
+    a[:, -bias.shape[1]:] = bf(a[:, -bias.shape[1]:] + bias[:, ::-1])
+    scores = np.column_stack((a, sink))
+    p = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    p = bf(p / p.sum(-1, keepdims=True))[:, :-1]
+    # Accumulate the long CPU reference in double to limit summation drift.
+    mixed = bf(np.einsum("hgi,ihd->hgd", p.reshape(8, 3, -1), values[ix], dtype=np.float64))
+    return bf(w["wo_ud.weight"] @ bf(mixed.ravel() * (1 / (1 + np.exp(-gate)))))
+
+
+def check(status):
+    if status:
+        raise RuntimeError(f"CUDA runtime error {status}")
+
+
+def exercise(cuda, lib, rng, full):
+    buffers = []
+
+    def allocate(n):
+        p = c.c_void_p()
+        check(cuda.cudaMalloc(c.byref(p), n))
+        buffers.append(p)
+        check(cuda.cudaMemset(p, 0, n))
+        return p
+
+    def upload(p, data):
+        check(cuda.cudaMemcpy(p, c.c_void_p(data.ctypes.data), data.nbytes, 1))
+        return p
+
+    def rand(*shape):
+        return rng.integers(-4, 5, size=shape, dtype=np.int8).astype(np.float32)
+
+    # Dyadic inputs keep projection sums close across GPU and CPU reduction orders.
+    widths = {"wq_du": 3072, "wk_dv": 1024, "wv_dv": 1024, "gate_attn": 3072,
+              "wr_du": 384, "attn_sink_proj": 24}
+    w = {key + ".weight": rand(n, 2304) / 128 for key, n in widths.items()}
+    w["wo_ud.weight"] = rand(2304, 3072) / 128
+    w["q_l2_clip.scale"] = 1 + rand(24, 128)
+    w["rel_l2_clip.scale"] = 1 + rand(24, 16)
+    w["rel_logits_proj.proj"] = rand(16, 1024) / 16
+    for tag in ["k_sconv.", "v_sconv."]:
+        if full:
+            w[tag + "static_w"] = rand(4, 1024) / 4
+            w[tag + "weight_proj"] = rand(32, 2304) / 128
+        else:
+            w[tag + "weight"] = rand(1024, 4) / 4
+
+    names = (c.c_char_p * len(w))(*[k.encode() for k in w])
+    addrs = (c.c_void_p * len(w))(*[upload(allocate(a.size * 2), bits(a)) for a in w.values()])
+    slots = CAPACITY if full else 1024
+    x, y, pos = allocate(3 * 4608), allocate(4608), allocate(4)
+    cache, scratch = allocate(12288 + slots * 4096), allocate(8 << 20)
+    lib.capture(5 if full else 6, CAPACITY, names, addrs, len(w), x, y, cache, pos, scratch)
+    state = np.zeros((2, 3, 1024), np.float32)
+    kv = np.zeros((2, slots, 8, 128), np.float32)
+    got = np.empty(2304, np.uint16)
+    for step in STEPS:
+        if step == 510:
+            for start in range(0, slots, 128):
+                for j, tensor in enumerate(kv):
+                    tensor[start:start+128] = rand(128, 8, 128) / 2
+                    dst = c.c_void_p(cache.value + 12288 + (slots*j + start)*2048)
+                    upload(dst, bits(tensor[start:start+128]))
+        inputs = rand(3, 2304) / 2
+        upload(x, bits(inputs))
+        upload(pos, np.array([step], np.int32))
+        lib.replay()
+        check(cuda.cudaMemcpy(c.c_void_p(got.ctypes.data), y, got.nbytes, 2))
+        expected = reference(w, full, inputs, step, state, kv)
+        error = np.linalg.norm(fp(got) - expected) / np.linalg.norm(expected)
+        print("full" if full else "slide", step, "relative L2", float(error))
+        if not error < .01:
+            raise AssertionError("attention exceeds synthetic tolerance")
+    lib.release()
+    for ptr in buffers:
+        check(cuda.cudaFree(ptr))
+
+
+def main():
+    cuda = c.CDLL(str(CUDA / "lib64/libcudart.so"))
+    rng = np.random.default_rng(481)
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "attention_test.so"
+        subprocess.run([CUDA / "bin/nvcc", "-std=c++17", "-O3", "-arch=sm_121", "--shared",
+                        "--compiler-options=-fPIC", "attention.cu", "attention_test.cpp",
+                        "-o", target], check=True, cwd=HERE)
+        lib = c.CDLL(str(target))
+        lib.capture.restype = lib.replay.restype = lib.release.restype = None
+        for full in (False, True):
+            exercise(cuda, lib, rng, full)
+
+
+if __name__ == "__main__":
+    main()

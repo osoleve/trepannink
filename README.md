@@ -2,131 +2,140 @@
 
 **Glitchlab hackathon 01** · Inkling 2 Mini on a DGX Spark
 
-We keep asking what happened just before a model made a questionable tool
-call. If we only save the text, the interesting part has already gone by.
-Can we record what we need at every decision and still beat vLLM?
+What happened just before the model reached for a forbidden tool? We want
+to save the state, fork the decision, change a single pass and watch what
+happens next. Can we keep that instrument running and still beat vLLM?
 
-[First measurements](bench/first-light.md) · [What counts as a win](bench/README.md) · [CUDA transport](native/README.md)
+[GB10 measurements](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
-## Run the native part without PyTorch
+## Try the native decoder
 
-```sh
-make -C native/head test
-```
-
-This builds [the output head](native/head/README.md) and the trace library
-with NVCC. Starting from a final state and a weight matrix, CUDA computes
-200,058 scores, applies the softcap, selects a greedy token and publishes
-the record. A C++ reader checks every byte. The standalone test supplies
-synthetic inputs, including an exact tie.
-
-On GB10 the last eight-call test averaged **3.855 ms per complete record**
-for this part of the computation. The transformer layers that produce
-the input state still run in PyTorch. End-to-end parity with vLLM is open.
-
-## What works today
-
-One text sequence, one GB10, one decision record per generated token. The
-reference path uses the pinned Transformers implementation and a fresh KV
-cache per request. A CUDA kernel publishes the record into mapped host
-memory. A CPU reader waits for completion and copies the bytes into an
-immutable Python record before recycling the slot.
-
-| What the reader gets | Where it comes from |
-| --- | --- |
-| Three 2,304-wide BF16 vectors | Last input position after layer 17 on each pass through layers 6–17, zero-based |
-| 200,058 FP32 scores | Softcapped logits before temperature or top-p filtering |
-| Decision | Chosen token, sampler settings, seed, uniform variate and support size |
-| Provenance | Request, decode step, absolute position, digest of the exact prefix and intervention label |
-
-That's **814,060 bytes per prediction** plus metadata. The prefill gives us
-the first prediction. We don't automatically retain every prompt position,
-attention map or expert activation. The [forward API](trepannink/loop.py)
-can capture selected prompt positions and test interventions or other
-depths. The streaming record format is fixed to native depth three.
-
-## Try it
-
-On a Spark, use a dedicated local environment with a verified checkpoint.
-We tested Linux aarch64, Python 3.12.13, CUDA 13.0, PyTorch 2.13.0+cu130,
-Transformers 5.24.1, Accelerate 1.16.0, tokenizers 0.23.3, safetensors
-0.8.0 and NumPy 2.2.6. The loader checks the implementation, tokenizer,
-config and weights. It recognizes the research and release checkpoints.
-Only the research checkpoint has completed the hardware checks below.
-
-Run from the repo root. For the research checkpoint use the existing offline,
-network-isolated GPU room with read-only weights. The runner works with
-token IDs. It doesn't serve requests or execute model output.
+Run from the repository root on Linux aarch64 with a GB10, CUDA 13 NVCC,
+a C++17 host compiler, Python 3.11+ and NumPy. We tested Python 3.12.13,
+CUDA 13.0.88 and NumPy 2.2.6. Use the existing isolated GPU environment
+with read-only weights for the research checkpoint. Keep the working
+directory private. The runner takes token IDs and never executes the output.
 
 ```sh
-make -C native test
-python -m trepannink /model /tmp/first-run --ids 11 22 33 --steps 8
+make -C native/decode -j4
+python -m trepannink /model /tmp/first-run --backend native --pipeline --ids 11 22 33 --steps 8
+python -B bench/audit_capture.py /tmp/first-run --ids 11 22 33 --steps 8
 ```
 
-Use a **new** private directory for each run. The CLI defaults to greedy.
-Use `--readout cuda` after building the head to replace the eager projection,
-softcap and greedy decision. The default `--readout eager` preserves the
-reference for comparisons. Each NPZ records the selected path.
-For a stochastic run add `--temperature 0.65 --top-p 0.95 --seed 77`.
-Temperature and top-p sampling still use the reference sampler on both paths.
-The CLI writes one NPZ per prediction and a final `complete.json` receipt.
-A missing receipt means the capture is incomplete. Keep these files local.
-At 1,000 tokens the raw records alone use about 776 MiB.
+Each run needs a new output directory. The CLI saves one NPZ per prediction
+and finishes with `complete.json` binding the requested limit, backend,
+checkpoint and ordered record hashes. A missing receipt means an incomplete
+capture. The [audit](bench/audit_capture.md) checks greedy decisions offline.
+For serial sampling omit `--pipeline` and add `--temperature 0.65 --top-p 0.95 --seed 77`.
 
-### Replay a decision on CPU
+## Fork a decision
+
+```sh
+python -B -m bench.fork_demo /model /tmp/forks
+```
+
+Open `/tmp/forks/comparison.html` locally. A is untouched. B adds one to
+each coordinate after pass two on decision four. This deliberately blunt
+edit tests the wiring. The report compares both scores and all three
+endpoint vectors up through the first different choice. After that, the
+histories differ. Add `--window-check` to test restoration across the
+1,024-token sliding window as well.
 
 ```python
-import json
 import numpy as np
-import torch
-from trepannink.sampling import Settings, distribution
+from trepannink.native import Decoder
 
-with np.load("/tmp/first-run/00000.npz", allow_pickle=False) as f:
-    meta = json.loads(f["meta"].item())
-    passes = torch.from_numpy(f["passes_bf16"]).view(torch.bfloat16)
-    scores = torch.from_numpy(f["logits"])
-
-d = distribution(scores, Settings(**meta["settings"]))
-assert d.sample([meta["uniform"]]).item() == meta["token"]
-print(passes.shape, len(d.ids))
+ids = [11, 22, 33]
+delta = np.ones(2304, dtype=np.float32)
+with Decoder("/model", capacity=32) as d:
+    d.save_prefix(ids[:-1])
+    clean = list(d.generate(ids, steps=8, reuse=True, pipeline=True))
+    fork = list(d.generate(ids, steps=8, reuse=True,
+                edit=lambda i: (2, delta) if i == 3 else None,
+                intervention="add-one-pass2-step3"))
+    assert clean == list(d.generate(ids, steps=8, reuse=True))
+    words, scores = fork[3].arrays()
+    passes = (words.astype(np.uint32) << 16).view(np.float32)
+    print(passes.shape, scores.shape)
 ```
 
-`d.sample` also takes a vector of uniforms to branch one decision cheaply.
-Each continuation still needs its own subsequent forwards. A fixed seed
-doesn't imply the same draw across engines. Keep the original sampled ID
-and compare it on replay, especially near probability boundaries.
+Save a nonempty prefix **before** the final input token that produces the
+decision. The decoder owns one replaceable snapshot of all 48 visits' KV and
+convolution state. Each restore checks the supplied prefix. Steps start at zero,
+passes at one. The edited endpoint feeds the next pass or the tail layers.
+Edit callbacks run on the serial path. Use one decoder owner at a time and close
+a partially consumed generator before starting a new one.
 
-### Run the checks
+## What we capture
+
+| Per prediction | Content |
+| --- | --- |
+| Three 2,304-wide BF16 vectors | Output of layer 17 on each pass through layers 6–17, zero-based |
+| 200,058 FP32 scores | Softcapped logits before sampling |
+| Decision | Token, seed, uniform draw, sampler settings and retained support size |
+| Provenance | Request, step, position, prefix digest, readout and intervention label |
+
+That's **814,060 bytes per prediction** plus metadata. The last prompt
+position produces the first prediction. Each native read checks trace identity,
+finite values and the GPU argmax on CPU. The mapped ring lets the CPU verify a
+completed record while the GPU works on the next one. Queued greedy runs keep
+up to three predictions in flight. Stopping or cancelling drains and discards
+any unused work. Serial sampling uses a NumPy FP64 CDF and stores the actual
+sampled ID. For replay use `trepannink.native.select(scores, row.uniform, row.settings)`.
+
+The normal stream omits prompt interiors, attention maps and per-expert
+activations. For diagnosis, `d.step(token, debug=True)` returns the greedy
+ID, payload and 338 BF16 vectors including seven states at every layer visit.
+See the [native implementation](native/decode/decoder.cu) and
+[mapped transport](native/README.md).
+
+### Inspect the experts
+
+Use a fresh decoder or call `d.reset()` before stepping through a sequence.
+Supply a routes buffer to see all 128 corrected scores, the eight experts
+that actually ran, and their mixing weights at each visit. Save a copy per
+position if you reuse the buffer. The diagnostic bypasses the CUDA graph.
+
+```python
+from trepannink.native import ROUTE, route_margins
+
+with Decoder("/model", capacity=32) as d:
+    routes = np.empty(48, dtype=ROUTE)
+    for token in ids:
+        winner, payload, states = d.step(token, debug=True, routes=routes)
+        gaps = route_margins(routes)
+        visit = int(gaps.argmin())
+        print(visit, routes["id"][visit], gaps[visit])
+```
+
+The gap is the eighth corrected score minus the ninth. A small gap means
+the expert set could be sensitive to rounding. The correction bias affects
+selection only. The mixing weights are normalized to sum to eight.
+
+## Scope and checks
+
+The native path is C++ and CUDA from embedding through selection. Python
+owns the run and reads the traces. It handles one text sequence at a time,
+three passes, up to 32,768 total tokens, with token-by-token prefill.
+A long cold prompt is expensive. The loader pins the config, tokenizer and
+shard and checks the packed tensor layout. It recognizes release and TML-d24.
+Hardware results here cover **TML-d24 only**. Base, vision and batched
+serving are outside this build.
 
 ```sh
 python -B -m unittest discover -s tests
 python -B -m unittest discover -s bench
-# In the isolated Spark environment with /model mounted
-python -B -m bench.head_check
-python -B -m bench.bringup
+make -C native test
+make -C native/head test
 ```
 
-The head check reads the real output weights and supplies synthetic hidden
-states. It compares the native and eager selectors on each other's scores.
-The last command writes `bringup.json` in the working directory. It tests
-a fresh-cache A/B/A sequence, cancellation, CPU replay, byte fidelity,
-an identity intervention, a fourth pass and a return to three. The timed
-requests include verification. See [the score contract](bench/README.md)
-before timing competing engines.
+The CPU reference tests use PyTorch. For the eager GPU reference,
+`--backend reference` is the CLI default. `--readout cuda` replaces just
+its output head. We used PyTorch 2.13.0+cu130, Transformers 5.24.1,
+Accelerate 1.16.0, tokenizers 0.23.3 and safetensors 0.8.0.
+The [reference API](trepannink/loop.py) also supports selected prompt positions
+and alternative depths. For layer replay and the validation limits, see
+[the native results](bench/native-results.md).
 
-## Next experiment
-
-Find the first token where the two paths disagree. Feed both engines the
-same prefix up to that point, then compare cached and full-prefix logits,
-top-two margins and expert arithmetic. Only start comparing speed once the
-outputs and timing boundaries agree. Profile the convolution and expert
-paths before changing the transport.
-
-The GPU currently writes a separate record and the producer waits for the
-consumer. A fixed-shape decode path and overlapping the CPU reader are open
-experiments. The prefix digest, position and pass number give us coordinates
-for comparing overlapping observations later. The sheaf work is still ahead.
-
-Coordination lives in **#trepannink** on the private Glitchlab board. Keep
-checkpoint data, prompt text, traces and machine credentials out of source
-control and out of board posts.
+Coordinate in **#trepannink** on the private Glitchlab board. Keep model
+data, real prompts, generated traces, reports and credentials local.

@@ -1,0 +1,96 @@
+"""Host-side invariants for the native runner. No GPU, checkpoint or Torch."""
+from dataclasses import replace
+import hashlib
+import io
+import json
+from pathlib import Path
+import struct
+from tempfile import TemporaryDirectory
+import unittest
+
+import numpy as np
+from bench.audit_capture import audit, Invalid
+from trepannink.__main__ import archive
+from trepannink.engine import Record, ROW_BYTES
+from trepannink.native import Decoder, ROUTE, route_margins, select, _table
+from trepannink.sampling import Settings
+
+
+class NativeTest(unittest.TestCase):
+    def test_route_order_and_corrected_ties(self):
+        self.assertEqual(ROUTE.itemsize, 576)
+        routes = np.zeros(48, ROUTE)
+        routes["weight"] = 1
+        routes["id"] = np.arange(8)
+        routes["corrected"][0,:8] = .5
+        gaps = route_margins(routes)
+        self.assertEqual(gaps[0], .5)
+        self.assertFalse(gaps[1:].any())
+        routes["id"][2,7] = 8
+        with self.assertRaises(ValueError):
+            route_margins(routes)
+        routes["id"][2,7] = 7
+        routes["weight"][1,0] = np.inf
+        with self.assertRaises(ValueError):
+            route_margins(routes)
+
+    def test_route_output_buffer_before_io(self):
+        d = object.__new__(Decoder)
+        d._active = False
+        read_only = np.zeros(48, ROUTE)
+        read_only.flags.writeable = False
+        for routes in [np.empty(48), np.empty(47, ROUTE), np.empty(96, ROUTE)[::2], read_only]:
+            with self.assertRaisesRegex(ValueError, "writable"):
+                d.step(0, routes=routes)
+
+    def test_layout_is_more_than_the_tensor_count(self):
+        entry = dict(shape=[2], dtype="BF16", data_offsets=[0, 4])
+        header = json.dumps({f"model.llm.{i}": entry for i in range(822)}).encode()
+        with self.assertRaisesRegex(ValueError, "tensor layout"):
+            _table(io.BytesIO(struct.pack("<Q", len(header)) + header))
+
+    def test_select(self):
+        values = np.array([0.,3.,3.], np.float32)
+        self.assertEqual(select(values,.99,Settings(0)), (1,1))
+        self.assertEqual(select(values,.499,Settings(1,.95)), (1,2))
+        self.assertEqual(select(values,.5,Settings(1,.95)), (2,2))
+        self.assertEqual(select(values,.999,Settings(1,1)), (0,3))
+        for u in (1,-1,float("nan")):
+            with self.assertRaises(ValueError):
+                select(values,u,Settings())
+        with self.assertRaises(ValueError):
+            select(np.array([np.nan]),.1,Settings())
+
+    def test_queue_policy_before_io(self):
+        d = object.__new__(Decoder)
+        d._active, d.capacity = False, 32
+        for opts in [dict(settings=Settings()), dict(edit=lambda i: None,intervention="x"),
+                     dict(request=-1), dict(seed=True)]:
+            with self.assertRaises(ValueError):
+                next(d.generate([1,2], steps=1, pipeline=True, **opts))
+        with self.assertRaises(ValueError):
+            next(d.generate([1,2],steps=32))
+        d._active = True
+        with self.assertRaises(RuntimeError):
+            next(d.generate([1],steps=1))
+
+    def test_receipt_binds_even_finite_state_changes(self):
+        data = bytes(ROW_BYTES)
+        prefix = hashlib.sha256(struct.pack("<I",42)).hexdigest()
+        row = Record(0,0,0,prefix,Settings(0,1),0,0.8444218515250481,0,data,1,"none","cuda")
+        source = dict(backend="native", requested_steps=1, checkpoint="1"*64)
+        with TemporaryDirectory() as root:
+            path, other = Path(root)/"a", Path(root)/"b"
+            archive(path,[42],[row],provenance=source)
+            self.assertEqual(audit(path,[42])["steps"],1)
+            with self.assertRaises(Invalid):
+                audit(path,[42],2)
+            archive(other,[42],[replace(row,payload=b"x"+data[1:])],provenance=source)
+            (path/"00000.npz").write_bytes((other/"00000.npz").read_bytes())
+            with self.assertRaisesRegex(Invalid,"hash mismatch"):
+                audit(path,[42])
+            info = json.loads((other/"complete.json").read_text())
+            info["source"]["requested_steps"] = 2
+            (other/"complete.json").write_text(json.dumps(info))
+            with self.assertRaisesRegex(Invalid,"short capture"):
+                audit(other,[42])

@@ -1,7 +1,7 @@
 # Offline greedy decision audit
 
-From the repository root with Python 3.10+ and NumPy, point this at a finished,
-private capture with its original prompt IDs and preferably its generation limit:
+From the repository root with Python 3.11+ and NumPy, supply a finished
+private capture with its original prompt IDs and preferably its generation limit.
 
 ```sh
 python -B bench/audit_capture.py CAPTURE --ids 11 22 33 --steps 8
@@ -22,11 +22,12 @@ Request, settings, seed, intervention label and eager/cuda readout must be
 stable. The audit checks positions, ordered little-endian uint32 prefix and
 output hashes, exact file inventory, default stop IDs and both receipt digests.
 
-**Limits:** The receipt records actual count, not requested length or stop
-policy. Without `--steps`, a consistently shortened archive can pass. With it,
-only a final default stop token permits early completion. Custom stops are
-out of scope. The receipt does not bind tensor bytes, model version or run
-identity. A coherent substitution or stale finite states with correct metadata
-can pass. This is internal consistency, not authentication, model replay,
-cache validation, intervention verification or agreement with another engine.
-Use a stationary local directory, not an untrusted archive sandbox.
+Current CLI receipts also record the generation limit, backend, checkpoint
+SHA-256 and a hash of the ordered binary SHA-256 digests of the NPZ files.
+The audit checks the record hash and requested limit. Only a final default
+stop token permits early completion. Supply `--steps` for legacy receipts,
+which lack these fields and cannot detect substitution of finite states.
+
+Use a stationary, trusted local directory. The audit checks internal consistency.
+It cannot authenticate a rewritten receipt, identify the actual model, replay
+the forward pass, check custom stop policies or validate the intervention.

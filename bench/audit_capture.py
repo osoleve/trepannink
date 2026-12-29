@@ -82,18 +82,35 @@ def audit(folder, ids, steps=None):
     summary = json.loads(receipt.read_text(encoding='utf-8'), object_pairs_hook=unique)
     n = summary.get('steps') if type(summary) is dict else None
     require(type(n) is int and 1 <= n <= 32768 - len(ids), 'invalid step count')
+    source = None
+    if 'source' in summary:
+        source = summary.pop('source')
+        require(type(source) is dict and source.keys() ==
+                {'backend','checkpoint','requested_steps','records_sha256'}, 'invalid provenance')
+        require(source['backend'] in ('native','reference'), 'invalid backend')
+        require(type(source['checkpoint']) is str and len(source['checkpoint']) == 64
+                and all(c in '0123456789abcdef' for c in source['checkpoint']), 'checkpoint digest')
+        require(type(source['requested_steps']) is int and
+                steps in (None, source['requested_steps']), 'requested steps differ')
+        steps = source['requested_steps']
     if steps is not None:
         require(n <= steps <= 32768 - len(ids), 'invalid requested limit or excess rows')
     require(sum(1 for _ in folder.iterdir()) == n + 1, 'missing, extra or partial files')
     prefix = hashlib.sha256(struct.pack(f'<{len(ids)}I', *ids))
     output = hashlib.sha256()
+    files = hashlib.sha256()
     ties = 0
     for i in range(n):
         path = folder / f'{i:05d}.npz'
         require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 900000,
                 f'step {i}: missing or invalid file')
         try:
+            if source:
+                with path.open('rb') as src:
+                    files.update(hashlib.file_digest(src, 'sha256').digest())
             m, tied = decision(path)
+            if source and source['backend'] == 'native':
+                require(m['readout'] == 'cuda', 'native run with non-native readout')
             key = identity(m)
             if i == 0:
                 initial = key
@@ -114,6 +131,7 @@ def audit(folder, ids, steps=None):
         output.update(token)
         ties += tied
     require(steps is None or n == steps or stopped, 'short capture without stop')
+    require(not source or files.hexdigest() == source['records_sha256'], 'record hash mismatch')
     require(summary == dict(steps=n, output_sha256=output.hexdigest(),
                             final_prefix_sha256=prefix.hexdigest()), 'completion receipt mismatch')
     return dict(steps=n, tied_steps=ties)
