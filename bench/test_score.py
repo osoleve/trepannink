@@ -1,11 +1,14 @@
 """All data in these tests, including the simulated measured branch, is fake."""
 
 from copy import deepcopy
+from hashlib import sha256
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 if __package__:
     from . import score
@@ -43,6 +46,104 @@ def simulated_run():
                     row["trace"]["drained_ns"] += delta
                 objects.append(row)
     return objects
+
+
+def forced_run():
+    run = simulated_run()
+    plan = run[0]
+    plan.update(schema="trepannink.paired.v2", scope="teacher_forced_end_to_end",
+                boundary="in_process", oracle_build="independent-fp32",
+                tolerances=dict(max_tv=0.02, max_regret=0.01))
+    cases = {case["id"]: case for case in plan["cases"]}
+    for index, case in enumerate(cases.values()):
+        del case["expected_sha256"]
+        prompt = index.to_bytes(4, "little") * case["prompt_tokens"]
+        inputs = (index + 2).to_bytes(4, "little") * (case["decode_tokens"] - 1)
+        case["prompt_sha256"] = sha256(prompt).hexdigest()
+        case["trajectory_sha256"] = sha256(prompt + inputs).hexdigest()
+        case["oracle_sha256"] = sha256(case["id"].encode()).hexdigest()
+    for row in run[1:]:
+        case = cases[row["case"]]
+        row.update(boundary=plan["boundary"], prompt_sha256=case["prompt_sha256"],
+                   incremental_calls=row["decode_tokens"] - 1,
+                   trajectory_sha256=case["trajectory_sha256"], oracle_sha256=case["oracle_sha256"],
+                   checked_steps=row["decode_tokens"], errors=dict(max_tv=0.02, max_regret=0.005),
+                   output_sha256=("a" if row["arm"] == "candidate" else "b") * 64)
+    return run
+
+
+class ForcedTests(unittest.TestCase):
+    def test_divergence_is_diagnostic(self):
+        run = forced_run()
+        report = screen(run)
+        self.assertTrue(report["review_eligible"])
+        case = report["results"]["plain"]
+        self.assertEqual(case["different_output_pairs"], 12)
+        self.assertEqual(case["candidate"]["worst_errors"], run[2]["errors"])
+        self.assertEqual(case["aggregate_speedup"], 1.25)
+        self.assertIn("forced_steps_per_s", case["candidate"])
+        self.assertNotIn("generated_tokens", json.dumps(report))
+        run[0]["source"] = "synthetic"
+        self.assertFalse(screen(run)["review_eligible"])
+
+    def test_forced_cli_exit_codes(self):
+        run = forced_run()
+        for value, status in ((0.01, 0), (0.04, 1), (float("nan"), 2)):
+            run[2]["errors"]["max_tv"] = value
+            data = "\n".join(map(json.dumps, run)).encode()
+            with (patch.object(sys, "argv", ["score.py", "synthetic.jsonl"]),
+                  patch("builtins.open", return_value=io.BytesIO(data)),
+                  patch.object(sys, "stdout", io.StringIO()) as out,
+                  patch.object(sys, "stderr", io.StringIO()) as err):
+                self.assertEqual(score.main(), status)
+                if status == 2:
+                    self.assertIn("invalid max_tv", err.getvalue())
+                else:
+                    self.assertEqual(json.loads(out.getvalue())["review_eligible"], status == 0)
+
+    def test_identical_outputs_do_not_excuse_errors(self):
+        for index in (1, 2):
+            for metric in ("max_tv", "max_regret"):
+                run = forced_run()
+                run[2]["output_sha256"] = run[1]["output_sha256"]
+                run[index]["errors"][metric] = 0.03
+                report = screen(run)
+                self.assertFalse(report["review_eligible"])
+                self.assertIn(metric, report["reasons"][0])
+
+    def test_invalid_evidence(self):
+        for index, key, value in (
+            (0, "scope", "end_to_end"), (0, "oracle_build", "build-a"),
+            (0, "boundary", "kernel"), (1, "boundary", "service"),
+            (1, "trajectory_sha256", "e" * 64), (2, "trajectory_sha256", "e" * 64),
+            (1, "incremental_calls", 1), (2, "checked_steps", 7),
+            (2, "oracle_sha256", "c" * 64), (2, "errors", {"passed": True}),
+            (2, "output_sha256", "invalid"), (2, "trace", None),
+        ):
+            run = forced_run()
+            run[index][key] = value
+            with self.subTest(key=key, index=index), self.assertRaises(ValueError):
+                screen(run)
+
+    def test_invalid_scores_and_limits(self):
+        for index, key in ((0, "tolerances"), (2, "errors")):
+            for value in (False, None, "0", -0.01, 1.1, float("nan"), float("inf")):
+                run = forced_run()
+                run[index][key]["max_tv"] = value
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    screen(run)
+        run = forced_run()
+        run[0]["tolerances"]["max_regret"] = 1
+        with self.assertRaises(ValueError):
+            screen(run)
+
+    def test_drain_counts(self):
+        run = forced_run()
+        run[2]["trace"]["drained_ns"] += 50_000_000
+        with self.assertRaisesRegex(ValueError, "drain"):
+            screen(run)
+        run[2]["done_ns"] += 50_000_000
+        self.assertFalse(screen(run)["review_eligible"])
 
 
 class PairedTests(unittest.TestCase):
