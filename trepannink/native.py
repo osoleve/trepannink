@@ -69,6 +69,7 @@ def _library():
     lib.ink_profile.argtypes = [ptr, ptr]
     lib.ink_step.argtypes = [ptr, integer, u64, u64, ptr, ptr, ptr, ptr]
     lib.ink_step_routes.argtypes = lib.ink_step.argtypes + [ptr]
+    lib.ink_pair.argtypes = [ptr, integer, integer, u64, u64, ptr, ptr]
     lib.ink_edit.argtypes = [ptr, integer, ptr]
     lib.ink_queue.argtypes = [ptr, integer, u64, u64]
     lib.ink_read.argtypes = [ptr, u64, u64, ptr, ptr]
@@ -91,21 +92,49 @@ def select(scores, u, settings):
     return int(order[cdf.searchsorted(u, side="right")]), n
 
 
+class _Lookup:
+    """Predict only from previously observed continuations of the same suffix."""
+    def __init__(self, ids):
+        self.last = ()
+        self.followers = {}
+        for token in ids:
+            self.push(token)
+
+    def push(self, token):
+        for n in range(2, len(self.last)+1):
+            self.followers[self.last[-n:]] = token
+        self.last = (*self.last[-4:], token)
+
+    def guess(self):
+        for n in range(len(self.last), 1, -1):
+            known = self.followers.get(self.last[-n:])
+            if known is not None:
+                return known
+        return None
+
+
 class Decoder:
     """One owner and one request at a time. Reset before reusing a cache."""
-    def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False):
+    def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
+                 paired_prefill=True, packing="both"):
         if type(capacity) is not int or not 0 < capacity <= 32768:
             raise ValueError("invalid context size")
         self.capacity = capacity
+        modes = {"none": 0, "head": 8, "attention": 16, "both": 24}
+        if packing not in modes:
+            raise ValueError("unknown packing mode")
+        self.packing = packing
+        self.paired_prefill = paired_prefill
         root = Path(path).resolve(strict=True)
         _verify_checkpoint(root)
         self.lib = _library()
         with (root / _SHARD).open("rb") as f:
             table = _table(f)
-            flags = int(bool(graph)) + 2*int(bool(profile)) + 4*int(bool(hf_scales))
+            flags = int(bool(graph)) + 2*int(bool(profile)) + 4*int(bool(hf_scales)) + modes[packing]
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
         self._check(not self.handle)
         self._out = C.create_string_buffer(ROW_BYTES)
+        self._two = C.create_string_buffer(2*ROW_BYTES)
         self._active = False
         self._prefix = None
 
@@ -136,8 +165,7 @@ class Decoder:
             raise ValueError("expected valid prefix with room to continue")
         self.reset()
         self._prefix = None
-        for t in ids:
-            self.step(t, predict=False)
+        self._prefill(ids)
         self._check(self.lib.ink_save_prefix(self.handle))
         self._prefix = ids
 
@@ -190,8 +218,28 @@ class Decoder:
             return None, None, states
         return chosen.value, self._verified(chosen.value), states
 
-    def _verified(self, token):
-        payload = self._out.raw
+    def _prefill(self, ids):
+        start = 0
+        if self.paired_prefill:
+            for i in range(0, len(ids)-1, 2):
+                count = self.lib.ink_pair(self.handle, ids[i], ids[i+1], 0, 0, None, None)
+                self._check(count != 2)
+                start += 2
+        for token in ids[start:]:
+            self._step(token, predict=False)
+
+    def _verify_pair(self, token, guess, request, step):
+        chosen = (C.c_uint32 * 2)()
+        count = self.lib.ink_pair(self.handle, token, guess, request, step, self._two, chosen)
+        self._check(count < 0)
+        if count != 1 + (chosen[0] == guess):
+            raise RuntimeError("wrong number of accepted decisions")
+        return [(chosen[i], self._verified(chosen[i], self._two[i*ROW_BYTES:(i+1)*ROW_BYTES]))
+                for i in range(count)]
+
+    def _verified(self, token, payload=None):
+        if payload is None:
+            payload = self._out.raw
         scores = np.frombuffer(payload, "<f4", offset=3*WIDTH*2)
         vectors = np.frombuffer(payload, "<u2", count=3*WIDTH)
         if (not np.isfinite(scores).all() or ((vectors & 0x7f80) == 0x7f80).any()
@@ -200,7 +248,8 @@ class Decoder:
         return payload
 
     def generate(self, ids, *, steps, seed=77, request=0, stop_ids=(200006,199999),
-                 edit=None, intervention="none", settings=Settings(0,1), pipeline=False, reuse=False):
+                 edit=None, intervention="none", settings=Settings(0,1), pipeline=False, reuse=False,
+                 lookahead=False):
         """edit(step) may return (1-based pass, additive vector). Queue only pure greedy runs."""
         ids = list(ids)
         if self._active:
@@ -210,8 +259,10 @@ class Decoder:
                 or len(ids)+steps > 32768 or type(seed) is not int
                 or type(request) is not int or not 0 <= request < 2**64):
             raise ValueError("invalid generation length or IDs")
-        if pipeline and (edit is not None or settings.temperature):
-            raise ValueError("pipelined generation requires unedited greedy selection")
+        if (pipeline or lookahead) and (edit is not None or settings.temperature):
+            raise ValueError("pipeline and lookahead require unedited greedy selection")
+        if pipeline and lookahead:
+            raise ValueError("choose pipeline or lookahead")
         if not intervention or (edit is None) != (intervention == "none"):
             raise ValueError("edited runs require an intervention label")
         start = 0
@@ -225,14 +276,23 @@ class Decoder:
             self.reset()
         self._active = True
         try:
-            for t in ids[start:-1]:
-                self._step(t, predict=False)
+            self._prefill(ids[start:-1])
             token = ids[-1]
             prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids))
             rng = random.Random(seed)
+            lookup = _Lookup(ids) if lookahead else None
+            pending = None
             sent = 0
             for i in range(steps):
-                if pipeline:
+                if pending is not None:
+                    token, payload = pending
+                    pending = None
+                elif lookahead and i+1 < steps and (guess := lookup.guess()) is not None:
+                    accepted = self._verify_pair(token, guess, request, i)
+                    token, payload = accepted[0]
+                    if len(accepted) == 2:
+                        pending = accepted[1]
+                elif pipeline:
                     while sent < min(steps, i+3):
                         self._check(self.lib.ink_queue(self.handle, token if sent==0 else -1,
                                                        request, sent))
@@ -252,6 +312,8 @@ class Decoder:
                              seed, u, token, payload, retained, intervention, "cuda")
                 if token in stop_ids:
                     break
+                if lookup:
+                    lookup.push(token)
                 prefix.update(struct.pack("<I", token))
         finally:
             self._active = False

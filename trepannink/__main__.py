@@ -58,7 +58,12 @@ def main():
     p.add_argument("--seed", type=int, default=77)
     p.add_argument("--backend", choices=("reference", "native"), default="reference")
     p.add_argument("--readout", choices=("eager", "cuda"))
-    p.add_argument("--pipeline", action="store_true", help="native greedy, three outstanding records")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--pipeline", action="store_true", help="native greedy, three outstanding records")
+    mode.add_argument("--lookahead", action="store_true", help="native greedy, verify a repeated suffix in pairs")
+    p.add_argument("--serial-prefill", action="store_true", help="native baseline, process one prompt ID at a time")
+    p.add_argument("--packing", choices=("none", "head", "attention", "both"),
+                   help="cache losslessly packed BF16 weights on the native backend")
     p.add_argument("--temperature", type=float, default=0.)
     p.add_argument("--top-p", type=float, default=1.)
     args = p.parse_args()
@@ -70,16 +75,17 @@ def main():
     source = dict(backend=args.backend, requested_steps=args.steps,
                   checkpoint=_WEIGHTS_BY_CONFIG.get(_digest(args.model/"config.json")))
     if args.backend == "native":
-        if args.readout == "eager" or (args.pipeline and args.temperature):
-            p.error("native uses CUDA readout and only greedy generation supports pipelining")
+        if args.readout == "eager" or ((args.pipeline or args.lookahead) and args.temperature):
+            p.error("native uses CUDA readout and only greedy generation supports pipeline or lookahead")
         from .native import Decoder
-        with Decoder(args.model, len(args.ids)+args.steps-1) as decoder:
+        with Decoder(args.model, len(args.ids)+args.steps-1,
+                     paired_prefill=not args.serial_prefill, packing=args.packing or "both") as decoder:
             rows = decoder.generate(args.ids, steps=args.steps, seed=args.seed,
-                                    settings=settings, pipeline=args.pipeline)
+                                    settings=settings, pipeline=args.pipeline, lookahead=args.lookahead)
             print(json.dumps(archive(args.output, args.ids, rows, provenance=source)))
         return
-    if args.pipeline:
-        p.error("--pipeline requires --backend native")
+    if args.pipeline or args.lookahead or args.serial_prefill or args.packing:
+        p.error("pipeline, lookahead, packing and serial prefill require --backend native")
     from native.transport import Ring
 
     model = load_model(args.model)

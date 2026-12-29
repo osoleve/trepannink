@@ -12,11 +12,52 @@ import numpy as np
 from bench.audit_capture import audit, Invalid
 from trepannink.__main__ import archive
 from trepannink.engine import Record, ROW_BYTES
-from trepannink.native import Decoder, ROUTE, route_margins, select, _table
+from trepannink.native import Decoder, ROUTE, route_margins, select, _table, _Lookup
 from trepannink.sampling import Settings
 
 
 class NativeTest(unittest.TestCase):
+    def test_history_uses_longest_observed_suffix(self):
+        self.assertIsNone(_Lookup([1, 2, 1]).guess())
+        history = _Lookup([1, 2, 3, 0, 8, 2, 3, 4, 1, 2, 3])
+        self.assertEqual(history.guess(), 0)
+        history.push(0)
+        self.assertEqual(history.guess(), 8)
+        self.assertEqual(_Lookup([1, 2, 3, 1, 2, 4, 1, 2]).guess(), 4)
+
+    def test_lookahead_boundaries(self):
+        d = object.__new__(Decoder)
+        d._active, d.capacity = False, 32
+        d.reset = lambda: None
+        d._prefill = lambda ids: None
+        d._step = lambda token, **kw: (7, b"final", None)
+        d._verify_pair = lambda token, guess, request, step: [(guess, b"a"), (6, b"b")]
+        ids = [3, 4, 5, 3, 4]
+        a = list(d.generate(ids, steps=3, lookahead=True))
+        self.assertEqual([r.token for r in a], [5, 6, 7])
+        self.assertEqual([r.payload for r in a], [b"a", b"b", b"final"])
+        self.assertEqual(a[2].prefix_sha256, hashlib.sha256(struct.pack("<7I", *ids, 5, 6)).hexdigest())
+        self.assertEqual(list(d.generate(ids, steps=3, lookahead=True, stop_ids=(5,))), a[:1])
+        active = d.generate(ids, steps=3, lookahead=True)
+        next(active)
+        active.close()
+        self.assertFalse(d._active)
+        self.assertEqual(list(d.generate(ids, steps=3, lookahead=True)), a)
+        for opts in (dict(pipeline=True), dict(settings=Settings(.2)),
+                     dict(edit=lambda i: None, intervention="x")):
+            with self.assertRaises(ValueError):
+                next(d.generate(ids, steps=2, lookahead=True, **opts))
+
+    def test_pair_rejection_keeps_only_verified_row(self):
+        d = object.__new__(Decoder)
+        d._active, d.capacity = False, 32
+        d.reset = lambda: None
+        d._prefill = lambda ids: None
+        d._step = lambda token, **kw: (token+1, b"final", None)
+        d._verify_pair = lambda token, guess, request, step: [(10, b"a")]
+        a = list(d.generate([0, 1, 0, 1], steps=2, lookahead=True))
+        self.assertEqual([r.token for r in a], [10, 11])
+
     def test_route_order_and_corrected_ties(self):
         self.assertEqual(ROUTE.itemsize, 576)
         routes = np.zeros(48, ROUTE)

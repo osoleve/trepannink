@@ -84,6 +84,47 @@ def compare_routes(anchored, sequential):
         print("Median anchored 8/9 gap elsewhere", float(np.median(gaps[~different])), flush=True)
 
 
+def paired_check(d, wrap=False):
+    """Force a miss, a hit and a miss on the same evolving target state."""
+    prompt = [11, 22, 33, 11, 22, 33, 11]
+    if wrap:
+        # Put the *rejected* token in the first wrapped slot.
+        prompt = [11 + (i*37) % 1009 for i in range(1024)]
+    previous = d.paired_prefill
+    try:
+        d.paired_prefill = False
+        cold = list(d.generate(prompt, steps=8, stop_ids=()))
+        d.paired_prefill = True
+        for opts in (dict(lookahead=True), dict(pipeline=True)):
+            if list(d.generate(prompt, steps=8, stop_ids=(), **opts)) != cold:
+                raise RuntimeError("paired prefill or verification differs from serial")
+        d.save_prefix(prompt[:-1])
+        d._check(d.lib.ink_restore_prefix(d.handle))
+        for i in range(0, 8, 2):
+            a = prompt[-1] if i == 0 else cold[i-1].token
+            hit = i % 4 == 2
+            b = cold[i].token if hit else (cold[i].token + 1) % 200058
+            results = d._verify_pair(a, b, 0, i)
+            if len(results) != 1+int(hit):
+                raise RuntimeError("unverified speculative result")
+            if not hit:
+                token, data, _ = d.step(cold[i].token, step=i+1)
+                results.append((token, data))
+            if results != [(r.token, r.payload) for r in cold[i:i+2]]:
+                raise RuntimeError("incorrect trace after a paired decision")
+        if list(d.generate(prompt, steps=8, reuse=True, stop_ids=(), lookahead=True)) != cold:
+            raise RuntimeError("lookahead contaminated the prefix snapshot")
+        pending = d.generate(prompt, steps=8, reuse=True, stop_ids=(), lookahead=True)
+        next(pending)
+        pending.close()
+        if list(d.generate(prompt, steps=8, reuse=True, lookahead=True,
+                           stop_ids=(cold[0].token,))) != cold[:1]:
+            raise RuntimeError("lookahead failed cancellation or early stop")
+    finally:
+        d.paired_prefill = previous
+    print("Paired hit, miss, cancellation and restoration passed at", len(prompt), flush=True)
+
+
 def check(d, extended=False):
     prompt = [11,22,33]
     def record(ids, n=1, **opts):
@@ -170,10 +211,11 @@ def main():
     p.add_argument("--profile", action="store_true")
     p.add_argument("--hf-scales", action="store_true")
     p.add_argument("--extended", action="store_true")
+    p.add_argument("--window-check", action="store_true", help="exercise a rejected ID at the first window wrap")
     args = p.parse_args()
     if "torch" in sys.modules:
         raise RuntimeError("native check must run without a tensor framework")
-    capacity = 258 if args.extended else 128
+    capacity = 1031 if args.window_check else (258 if args.extended else 128)
     with Decoder("/model", capacity, profile=args.profile, hf_scales=args.hf_scales) as decoder, np.load(Path("oracle.npz"), allow_pickle=False) as f:
         print("Loaded native decoder", flush=True)
         oracle = dict(f)
@@ -189,6 +231,7 @@ def main():
             print("Head ms", np.median([x["head"] for x in data[2:]])/1000)
             print("Layer median us", np.median(stages,axis=(0,1)))
         else:
+            paired_check(decoder, args.window_check)
             check(decoder, args.extended)
 
 

@@ -11,6 +11,14 @@
 size_t ink_attention_bytes(int capacity);
 size_t ink_attention_bytes(int capacity, int layer);
 
+// Optional lossless projection cache for all 24 physical layers. Before graph
+// capture, call once with ink_attention_pack_bytes() of 256-byte aligned device
+// storage. Keep both the storage and raw weights alive for all subsequent calls.
+// Packing is asynchronous on stream. Omit this step to use the raw BF16 path.
+size_t ink_attention_pack_bytes();
+void ink_prepare_attention(std::unordered_map<std::string, void*>& weights,
+                           void* packed, cudaStream_t stream);
+
 // Queue one token on stream. Device position is in [0,capacity), advancing
 // sequentially from zero. Capacity is 1..32768. Cache and 8 MiB scratch are
 // 256-byte aligned device buffers. Inputs are normalized BF16[2304], output
@@ -20,3 +28,15 @@ void ink_attention(const std::unordered_map<std::string, void*>& weights, int la
                    const void* q_in, const void* k_in, const void* v_in, void* out,
                    void* cache, int capacity, const int* position, void* scratch,
                    cudaStream_t stream);
+
+// Two consecutive positions of one sequence. Both input triples must be ready
+// before the call. The outputs are separate BF16[2304] vectors. Same cache and
+// 8 MiB scratch contract as ink_attention, with *pos1 == *pos0 + 1 < capacity.
+// Optional history_after_first receives 12,288 bytes from cache offset zero
+// on device. Restore these bytes to replay pos1, overwriting its KV slot.
+void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, int layer,
+                        const void* q0, const void* k0, const void* v0,
+                        const void* q1, const void* k1, const void* v1,
+                        void* out0, void* out1, void* cache, int capacity,
+                        const int* pos0, const int* pos1, void* scratch, cudaStream_t stream,
+                        void* history_after_first = nullptr);

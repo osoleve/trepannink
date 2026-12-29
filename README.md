@@ -10,7 +10,7 @@ Trepannink is a research inference engine for one Inkling 2 Mini text stream
 on NVIDIA GB10. C++ and CUDA run the model. A Python reader gets all three
 loop endpoints and the full score vector for each prediction.
 
-[GB10 measurements](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+[Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
 **Research preview.** The current hardware checks cover the TML-d24
 research checkpoint. We are still investigating numerical differences
@@ -37,6 +37,22 @@ and finishes with `complete.json` binding the requested limit, backend,
 checkpoint and ordered record hashes. A missing receipt means an incomplete
 capture. The [audit](bench/audit_capture.md) checks greedy decisions offline.
 For serial sampling omit `--pipeline` and add `--temperature 0.65 --top-p 0.95 --seed 77`.
+
+### Choose a speed path
+
+Start with `--pipeline` for general greedy decoding. For repeated passages or
+structured text, try `--lookahead` in its place. When a suffix repeats,
+Trepannink can try the previous continuation alongside the current input.
+The model verifies the guess before releasing a second prediction. Wrong
+guesses cost time. Both modes keep the full trace and the same tie rule.
+Sampling and interventions use the serial path.
+
+The native decoder reads prompt IDs in pairs and uses a lossless cache for
+the attention and output weights. Packing once at load time uses about
+1.55 GiB of extra GPU memory. Use `--packing none` to save that memory.
+Use `--serial-prefill` for a one-position prompt baseline. Python equivalents
+are `Decoder(..., packing="none", paired_prefill=False)` and
+`d.generate(..., lookahead=True)`.
 
 ## Fork a decision
 
@@ -126,7 +142,7 @@ selection only. The mixing weights are normalized to sum to eight.
 
 The native path is C++ and CUDA from embedding through selection. Python
 owns the run and reads the traces. It handles one text sequence at a time,
-three passes, up to 32,768 total tokens, with token-by-token prefill.
+three passes and up to 32,768 total tokens, with paired prefill.
 A long cold prompt is expensive. The loader pins the config, tokenizer and
 shard and checks the packed tensor layout. It recognizes release and TML-d24.
 Hardware results here cover **TML-d24 only**. Base, vision and batched
@@ -137,6 +153,7 @@ python -B -m unittest discover -s tests
 python -B -m unittest discover -s bench
 make -C native test
 make -C native/head test
+make -C native/head test-packed
 ```
 
 The CPU reference tests use PyTorch. For the eager GPU reference,

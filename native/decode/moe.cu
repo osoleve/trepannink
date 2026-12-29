@@ -39,11 +39,12 @@ struct alignas(128) Work {
     float score[E];
     int id[K];
     float routing[K], first[K], second[K];
+    int peer[K];   // Slot in the other token's sorted top eight, or -1.
     alignas(128) BF gate_up[K][2*M];
     alignas(128) BF hidden[K][M];
     alignas(128) BF down[K][H];
 };
-static_assert(sizeof(Work) <= 2*1024*1024);
+static_assert(2*sizeof(Work) <= 2*1024*1024);
 
 struct alignas(16) Pack { __nv_bfloat162 pair[4]; };
 
@@ -75,7 +76,11 @@ __device__ __forceinline__ float sigmoid(float x) {
 }
 
 // One block per routing row. Both source tensors are BF16, router math FP32.
-__global__ void router(const BF *x, const BF *w, Work *s) {
+template<bool paired>
+__global__ void router(const BF *x, const BF *x1, const BF *w, Work *s) {
+    if constexpr (paired) {
+        if (blockIdx.y) { x = x1; ++s; }
+    }
     __shared__ float partial[8];
     const int tid = threadIdx.x, row = blockIdx.x;
     float v = 0;
@@ -91,8 +96,10 @@ __global__ void router(const BF *x, const BF *w, Work *s) {
     }
 }
 
-__global__ void select_experts(Work *s, const float *bias, Matrix a, Matrix b) {
-    const int lane = threadIdx.x;
+template<bool paired>
+__global__ void select_experts(Work *base, const float *bias, Matrix a, Matrix b) {
+    const int lane = threadIdx.x % 32, token = threadIdx.x / 32;
+    Work *s = base + token;
     float rank[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -133,14 +140,29 @@ __global__ void select_experts(Work *s, const float *bias, Matrix a, Matrix b) {
             s->second[pos] = b.amax[id] / b.denominator[0];
         }
     }
+    if constexpr (paired) {
+        // Two warps selected and independently sorted their experts. Match
+        // by ID only, since the same expert may occupy different slots.
+        __syncthreads();
+        if (lane < K) {
+            int other = -1;
+            #pragma unroll
+            for (int j = 0; j < K; ++j)
+                if (s->id[lane] == base[1-token].id[j]) other = j;
+            s->peer[lane] = other;
+        }
+    }
 }
 
 // Each lane consumes eight contiguous activations. The CUDA conversion
 // instructions unpack low nibbles first. E2M1 * E4M3 is exact in FP16.
-template<bool nv4>
+template<bool nv4, bool reuse = false>
 __device__ __forceinline__ void dot8(const Byte *row, const Byte *scales,
-                                    const BF *x, int j, float outer, float *acc) {
+                                    const BF *x, int j, float outer, float *acc,
+                                    const BF *other = nullptr, float *acc1 = nullptr) {
     const Pack input = reinterpret_cast<const Pack*>(x)[j];
+    Pack input1;
+    if constexpr (reuse) input1 = reinterpret_cast<const Pack*>(other)[j];
     unsigned long long codes;
     __half2 block;
     if constexpr (nv4) {
@@ -167,14 +189,36 @@ __device__ __forceinline__ void dot8(const Byte *row, const Byte *scales,
         float2 t = __bfloat1622float2(input.pair[p]);
         acc[2*p] = fmaf(t.x, w.x, acc[2*p]);
         acc[2*p+1] = fmaf(t.y, w.y, acc[2*p+1]);
+        if constexpr (reuse) {
+            float2 u = __bfloat1622float2(input1.pair[p]);
+            acc1[2*p] = fmaf(u.x, w.x, acc1[2*p]);
+            acc1[2*p+1] = fmaf(u.y, w.y, acc1[2*p+1]);
+        }
     }
 }
 
-template<bool nv4, bool first>
-__global__ void project(Matrix mat, const BF *x, Work *s) {
+__device__ __forceinline__ void store_row(float *acc, BF *out, int row) {
+    #pragma unroll
+    for (int n = 4; n; n >>= 1)
+        for (int i = 0; i < n; ++i) acc[i] += acc[i+n];
+    float result = sum_warp(acc[0]);
+    if (threadIdx.x % 32 == 0) out[row] = __float2bfloat16_rn(result);
+}
+
+template<bool nv4, bool first, bool paired>
+__global__ void project(Matrix mat, const BF *x, const BF *x1, Work *s) {
     constexpr int width = first ? H : M;
     const int k = blockIdx.y, row = blockIdx.x * 8 + threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
+    if constexpr (paired) {
+        // Token zero owns both outputs of each shared expert. The skip
+        // decision is uniform over all warps in a block.
+        if (blockIdx.z) {
+            ++s;
+            if (s->peer[k] >= 0) return;
+            x = x1;
+        }
+    }
     const int r = s->id[k] * H + row;
     const Byte *w = mat.weight + r * (width / (nv4 ? 2 : 1));
     const Byte *sf = mat.scale + r * (width / (nv4 ? 16 : 32));
@@ -182,17 +226,29 @@ __global__ void project(Matrix mat, const BF *x, Work *s) {
     float outer = 1;
     if constexpr (nv4) outer = first ? s->first[k] : s->second[k];
     float acc[8] = {};
+    BF *out = first ? s->gate_up[k] : s->down[k];
+    if constexpr (paired) {
+        const int peer = s->peer[k];
+        if (peer >= 0) {
+            const BF *other = first ? x1 : s[1].hidden[peer];
+            float acc1[8] = {};
+            #pragma unroll 2
+            for (int j = lane; j < width/8; j += 32)
+                dot8<nv4, true>(w, sf, input, j, outer, acc, other, acc1);
+            store_row(acc, out, row);
+            store_row(acc1, first ? s[1].gate_up[peer] : s[1].down[peer], row);
+            return;
+        }
+    }
     #pragma unroll 2
     for (int j = lane; j < width/8; j += 32)
         dot8<nv4>(w, sf, input, j, outer, acc);
-    #pragma unroll
-    for (int n = 4; n; n >>= 1)
-        for (int i = 0; i < n; ++i) acc[i] += acc[i+n];
-    float result = sum_warp(acc[0]);
-    if (!lane) (first ? s->gate_up[k] : s->down[k])[row] = __float2bfloat16_rn(result);
+    store_row(acc, out, row);
 }
 
+template<bool paired>
 __global__ void activate(Work *s) {
+    if constexpr (paired) s += blockIdx.z;
     const int k = blockIdx.y, i = blockIdx.x * 128 + threadIdx.x;
     float gate = float(s->gate_up[k][2*i]), up = float(s->gate_up[k][2*i+1]);
     float value = (4.0f * tanhf(gate * .25f)) * sigmoid(gate) *
@@ -200,7 +256,11 @@ __global__ void activate(Work *s) {
     s->hidden[k][i] = __float2bfloat16_rn(value);
 }
 
-__global__ void combine(const Work *s, BF *y) {
+template<bool paired>
+__global__ void combine(const Work *s, BF *y, BF *y1) {
+    if constexpr (paired) {
+        if (blockIdx.y) { y = y1; ++s; }
+    }
     const int i = blockIdx.x * 128 + threadIdx.x;
     float v = 0;
     #pragma unroll
@@ -239,12 +299,18 @@ void ink_prepare_hf_scales(const std::unordered_map<std::string, void*>& weights
     round_scales<<<2*nv4_layers, E, 0, stream>>>(copies);
 }
 
-void ink_moe(const std::unordered_map<std::string, void*>& weights, int layer,
-             const void *x, void *y, void *scratch, cudaStream_t stream, void *route) {
+template<bool paired>
+static void launch_moe(const std::unordered_map<std::string, void*>& weights, int layer,
+                       const void *x, const void *x1, void *y, void *y1, void *scratch,
+                       cudaStream_t stream, void *route) {
     const auto &key = keys.at(layer);
     if (!x || !y || !scratch || (uintptr_t(scratch) & 255) ||
         (uintptr_t(x) & 15) || (uintptr_t(y) & 1))
         throw std::invalid_argument("invalid MoE activation or scratch pointer");
+    if constexpr (paired) {
+        if (!x1 || !y1 || y1 == y || (uintptr_t(x1) & 15) || (uintptr_t(y1) & 1))
+            throw std::invalid_argument("invalid second MoE activation");
+    }
     auto get = [&](int i) {
         auto p = weights.at(key[i]);
         if (!p) throw std::invalid_argument("null MoE weight");
@@ -260,15 +326,28 @@ void ink_moe(const std::unordered_map<std::string, void*>& weights, int layer,
     auto gate = static_cast<BF*>(get(0));
     auto bias = static_cast<float*>(get(1));
     auto input = static_cast<const BF*>(x);
+    auto input1 = static_cast<const BF*>(x1);
     auto s = static_cast<Work*>(scratch);
-    const dim3 grid(H/8, K);
-    router<<<E, 256, 0, stream>>>(input, gate, s);
-    select_experts<<<1, 32, 0, stream>>>(s, bias, a, b);
+    constexpr unsigned tokens = paired ? 2 : 1;
+    const dim3 grid(H/8, K, tokens);
+    router<paired><<<dim3(E,tokens), 256, 0, stream>>>(input, input1, gate, s);
+    select_experts<paired><<<1, 32*tokens, 0, stream>>>(s, bias, a, b);
     if(route) snapshot_route<<<1, E, 0, stream>>>(s, bias, static_cast<Route*>(route));
-    if (nv4) project<true, true><<<grid, 256, 0, stream>>>(a, input, s);
-    else project<false, true><<<grid, 256, 0, stream>>>(a, input, s);
-    activate<<<dim3(M/128, K), 128, 0, stream>>>(s);
-    if (nv4) project<true, false><<<grid, 256, 0, stream>>>(b, input, s);
-    else project<false, false><<<grid, 256, 0, stream>>>(b, input, s);
-    combine<<<H/128, 128, 0, stream>>>(s, static_cast<BF*>(y));
+    if (nv4) project<true, true, paired><<<grid, 256, 0, stream>>>(a, input, input1, s);
+    else project<false, true, paired><<<grid, 256, 0, stream>>>(a, input, input1, s);
+    activate<paired><<<dim3(M/128, K, tokens), 128, 0, stream>>>(s);
+    if (nv4) project<true, false, paired><<<grid, 256, 0, stream>>>(b, input, input1, s);
+    else project<false, false, paired><<<grid, 256, 0, stream>>>(b, input, input1, s);
+    combine<paired><<<dim3(H/128,tokens), 128, 0, stream>>>(s, static_cast<BF*>(y), static_cast<BF*>(y1));
+}
+
+void ink_moe(const std::unordered_map<std::string, void*>& weights, int layer,
+             const void *x, void *y, void *scratch, cudaStream_t stream, void *route) {
+    launch_moe<false>(weights,layer,x,nullptr,y,nullptr,scratch,stream,route);
+}
+
+void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int layer,
+                  const void *x0, const void *x1, void *y0, void *y1,
+                  void *scratch, cudaStream_t stream) {
+    launch_moe<true>(weights,layer,x0,x1,y0,y1,scratch,stream,nullptr);
 }

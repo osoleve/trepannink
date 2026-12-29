@@ -1,4 +1,5 @@
 #include "attention.h"
+#include "../head/packed.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -11,6 +12,7 @@ namespace {
 using B = __nv_bfloat16;
 constexpr int H = 24, KV = 8, D = 128, R = 16, Window = 1024, MaxLen = 32768;
 constexpr int QWidth = H * D, KVWidth = KV * D, MaxParts = 64;
+constexpr int History = 6 * KVWidth;
 constexpr int Threads = 256, Warps = Threads / 32;
 
 // Segment boundaries for the fused input GEMVs, all multiples of eight rows.
@@ -19,22 +21,32 @@ enum Offset {
     Rel = Gate + QWidth, Sink = Rel + H * R, KTap = Sink + H,
     VTap = KTap + 4 * KV, End = VTap + 4 * KV
 };
-struct Scratch {
+struct alignas(16) Scratch {
     B projections[End];
     B gated[QWidth];
     float logits[H][MaxLen];
     float parts[MaxParts][QWidth];
 };
-static_assert(sizeof(Scratch) <= 8 * 1024 * 1024);
-struct Matrices {
-    const B *q, *k, *v, *gate, *rel, *sink, *ktap, *vtap;
+static_assert(2 * sizeof(Scratch) <= 8 * 1024 * 1024);
+struct Token {
+    const B *q, *k, *v;
+    B* out;
+    const int* position;
 };
+template<int Count>
+struct Batch { Token token[Count]; };
+struct Matrix {
+    const B* raw;
+    const void* packed;
+    unsigned tiles;
+};
+struct Matrices { Matrix q, k, v, gate, rel, sink, ktap, vtap; };
 struct alignas(16) Pack { B x[8]; };
 
 // Prebuild the checkpoint keys once. A forward, including graph capture,
 // only performs lookups and kernel launches.
 struct Names {
-    std::string q, k, v, gate, rel, sink, ktap, vtap, qs, rs, kc, vc, bias, out;
+    std::string q, k, v, gate, rel, sink, ktap, vtap, qs, rs, kc, vc, bias, out, packed;
 };
 const auto names = [] {
     std::array<Names, 24> all;
@@ -48,11 +60,36 @@ const auto names = [] {
             p+"q_l2_clip.scale", p+"rel_l2_clip.scale",
             p+(full ? "k_sconv.static_w" : "k_sconv.weight"),
             p+(full ? "v_sconv.static_w" : "v_sconv.weight"),
-            p+"rel_logits_proj.proj", p+"wo_ud.weight"
+            p+"rel_logits_proj.proj", p+"wo_ud.weight", p+"_packed12"
         };
     }
     return all;
 }();
+
+// Packing and execution share a single per-layer layout. All projections
+// consume 2304 columns except the output matrix, which consumes 3072.
+enum Projection { Wq, Wk, Wv, Wgate, Wrel, Wsink, Wout, Wktap, Wvtap, NumMatrices };
+using ProjectionName = std::string Names::*;
+struct ProjectionSpec { ProjectionName name; unsigned tiles; };
+constexpr unsigned InputTiles = 2304 / 256;
+constexpr ProjectionSpec projections[NumMatrices] = {
+    {&Names::q, QWidth * InputTiles}, {&Names::k, KVWidth * InputTiles},
+    {&Names::v, KVWidth * InputTiles}, {&Names::gate, QWidth * InputTiles},
+    {&Names::rel, H * R * InputTiles}, {&Names::sink, H * InputTiles},
+    {&Names::out, 2304 * (QWidth / 256)},
+    {&Names::ktap, 4 * KV * InputTiles}, {&Names::vtap, 4 * KV * InputTiles}
+};
+struct Layout {
+    size_t offset[NumMatrices]{}, bytes = 0;
+    int count;
+    explicit Layout(bool full) : count(full ? NumMatrices : Wktap) {
+        for (int i = 0; i < count; ++i) {
+            offset[i] = bytes;
+            bytes += (ink_pack::bytes(projections[i].tiles) + 255) & ~size_t(255);
+        }
+    }
+};
+const Layout sliding_layout(false), full_layout(true);
 
 __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 __device__ __forceinline__ float warp_sum(float x) {
@@ -61,42 +98,72 @@ __device__ __forceinline__ float warp_sum(float x) {
     return __shfl_sync(0xffffffff, x, 0);
 }
 
-template<int Width>
-__device__ __forceinline__ void project(const B* w, const B* x, B* out) {
+// Use one weight load for both tokens. Each token keeps the same eight lane
+// accumulators and reduction order as the one-token kernel.
+template<int Width, bool Packed, int Count>
+__device__ __forceinline__ void project(Matrix w, unsigned row, const B* (&x)[Count], B* (&out)[Count]) {
     const int lane = threadIdx.x & 31;
-    float sums[8] = {};
+    const auto* raw = reinterpret_cast<const Pack*>(w.raw);
+    float sums[Count][8] = {};
     #pragma unroll 3
-    for (int i = lane; i < Width / 8; i += 32) {
-        const Pack a = reinterpret_cast<const Pack*>(w)[i];
-        const Pack b = reinterpret_cast<const Pack*>(x)[i];
+    for (unsigned i = 0; i < Width / 256; ++i) {
+        unsigned tile = row * (Width / 256) + i;
+        Pack a;
+        if constexpr (Packed) a = ink_pack::unpack(w.packed, raw, w.tiles, tile, lane);
+        else a = raw[tile * 32 + lane];
         #pragma unroll
-        for (int j = 0; j < 8; ++j) sums[j] += float(a.x[j]) * float(b.x[j]);
+        for (int t = 0; t < Count; ++t) {
+            const Pack b = reinterpret_cast<const Pack*>(x[t])[i * 32 + lane];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) sums[t][j] += float(a.x[j]) * float(b.x[j]);
+        }
     }
-    float total = 0;
     #pragma unroll
-    for (float v : sums) total += v;
-    total = warp_sum(total);
-    if (!lane) *out = __float2bfloat16_rn(total);
+    for (int t = 0; t < Count; ++t) {
+        float total = 0;
+        #pragma unroll
+        for (float v : sums[t]) total += v;
+        total = warp_sum(total);
+        if (!lane) *out[t] = __float2bfloat16_rn(total);
+    }
 }
 
-__global__ void project_inputs(Matrices w, const B* q, const B* k, const B* v, B* y) {
+template<bool Packed, int Count>
+__global__ void project_inputs(Matrices w, Batch<Count> batch, Scratch* s) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    const B *mat, *input;
+    Matrix mat;
+    const B* input[Count];
+    B* output[Count];
     int offset;
-    if      (row < K)    { mat = w.q;    input = q; offset = Q; }
-    else if (row < V)    { mat = w.k;    input = k; offset = K; }
-    else if (row < Gate) { mat = w.v;    input = v; offset = V; }
-    else if (row < Rel)  { mat = w.gate; input = q; offset = Gate; }
-    else if (row < Sink) { mat = w.rel;  input = q; offset = Rel; }
-    else if (row < KTap) { mat = w.sink; input = q; offset = Sink; }
-    else if (row < VTap) { mat = w.ktap; input = k; offset = KTap; }
-    else                 { mat = w.vtap; input = v; offset = VTap; }
-    project<2304>(mat + (row - offset) * 2304, input, y + row);
+    if      (row < K)    { mat = w.q;    offset = Q; }
+    else if (row < V)    { mat = w.k;    offset = K; }
+    else if (row < Gate) { mat = w.v;    offset = V; }
+    else if (row < Rel)  { mat = w.gate; offset = Gate; }
+    else if (row < Sink) { mat = w.rel;  offset = Rel; }
+    else if (row < KTap) { mat = w.sink; offset = Sink; }
+    else if (row < VTap) { mat = w.ktap; offset = KTap; }
+    else                 { mat = w.vtap; offset = VTap; }
+    #pragma unroll
+    for (int t = 0; t < Count; ++t) {
+        const auto& token = batch.token[t];
+        input[t] = (offset == K || offset == KTap) ? token.k :
+                   (offset == V || offset == VTap) ? token.v : token.q;
+        output[t] = s[t].projections + row;
+    }
+    project<2304, Packed>(mat, row - offset, input, output);
 }
 
-__global__ void project_output(const B* w, const B* x, B* out) {
+template<bool Packed, int Count>
+__global__ void project_output(Matrix w, Batch<Count> batch, const Scratch* s) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
-    project<QWidth>(w + row * QWidth, x, out + row);
+    const B* input[Count];
+    B* output[Count];
+    #pragma unroll
+    for (int t = 0; t < Count; ++t) {
+        input[t] = s[t].gated;
+        output[t] = batch.token[t].out + row;
+    }
+    project<QWidth, Packed>(w, row, input, output);
 }
 
 // Per channel, history[0] holds the previous token's pre-convolution BF16
@@ -271,40 +338,106 @@ __global__ void apply_gate(Scratch* s, const int* position) {
     s->gated[idx] = __float2bfloat16_rn(bf(sum) * gate);
 }
 
-template<bool Full>
+template<bool Full, int Count>
 void run_attention(const std::unordered_map<std::string, void*>& weights, int layer,
-                   const B* q, const B* k, const B* v, B* out, B* cache, int capacity,
-                   const int* position, Scratch* s, cudaStream_t stream) {
+                   Batch<Count> batch, B* cache, int capacity, Scratch* s, cudaStream_t stream,
+                   void* history_after_first) {
     const auto& key = names[layer];
     auto get = [&](const std::string& name) {
         auto p = weights.at(name);
         if (!p || (uintptr_t(p) & 15)) throw std::invalid_argument("invalid attention weight");
         return static_cast<const B*>(p);
     };
-    Matrices w{get(key.q), get(key.k), get(key.v), get(key.gate), get(key.rel), get(key.sink),
-               Full ? get(key.ktap) : nullptr, Full ? get(key.vtap) : nullptr};
+    const auto found = weights.find(key.packed);
+    auto packed = found == weights.end() ? nullptr : static_cast<const unsigned char*>(found->second);
+    const auto& layout = Full ? full_layout : sliding_layout;
+    auto matrix = [&](Projection i) {
+        const auto& spec = projections[i];
+        return Matrix{get(key.*spec.name), packed ? packed + layout.offset[i] : nullptr, spec.tiles};
+    };
+    Matrices w{matrix(Wq), matrix(Wk), matrix(Wv), matrix(Wgate), matrix(Wrel), matrix(Wsink),
+               Full ? matrix(Wktap) : Matrix{}, Full ? matrix(Wvtap) : Matrix{}};
+    Matrix wo = matrix(Wout);
     const B *qs = get(key.qs), *rs = get(key.rs);
     const B *kc = get(key.kc), *vc = get(key.vc);
-    const B *bias = get(key.bias), *wo = get(key.out);
+    const B *bias = get(key.bias);
     int rows = Full ? capacity : std::min(capacity, Window);
-    B* keys = cache + 6 * KVWidth;
+    B* keys = cache + History;
     B* values = keys + rows * KVWidth;
-    project_inputs<<<(Full ? End : KTap) / Warps, Threads, 0, stream>>>(w, q, k, v, s->projections);
-    prepare<Full><<<2 * (H + KV), 32, 0, stream>>>(s->projections, qs, rs, kc, vc,
-                                                    cache, keys, values, position);
     dim3 score_grid(std::min(64, (rows + Warps - 1) / Warps), H);
-    scores<Full><<<score_grid, Threads, 0, stream>>>(keys, bias, position, s);
-    probabilities<Full><<<H, Threads, 0, stream>>>(s, position);
     dim3 mix_grid((rows + Chunk - 1) / Chunk, H);
-    mix_values<Full><<<mix_grid, Threads, 0, stream>>>(values, position, s);
-    apply_gate<Full><<<QWidth / Threads, Threads, 0, stream>>>(s, position);
-    project_output<<<2304 / Warps, Threads, 0, stream>>>(wo, s->gated, out);
+    constexpr int blocks = (Full ? End : KTap) / Warps;
+    if (packed) project_inputs<true><<<blocks, Threads, 0, stream>>>(w, batch, s);
+    else project_inputs<false><<<blocks, Threads, 0, stream>>>(w, batch, s);
+    // Complete each token's cache reads before preparing the next. This also
+    // protects the oldest live slot when a sliding window wraps mid-pair.
+    for (int t = 0; t < Count; ++t) {
+        const int* position = batch.token[t].position;
+        prepare<Full><<<2 * (H + KV), 32, 0, stream>>>(s[t].projections, qs, rs, kc, vc,
+                                                        cache, keys, values, position);
+        scores<Full><<<score_grid, Threads, 0, stream>>>(keys, bias, position, s + t);
+        probabilities<Full><<<H, Threads, 0, stream>>>(s + t, position);
+        mix_values<Full><<<mix_grid, Threads, 0, stream>>>(values, position, s + t);
+        apply_gate<Full><<<QWidth / Threads, Threads, 0, stream>>>(s + t, position);
+        if (Count == 2 && t == 0 && history_after_first) {
+            auto status = cudaMemcpyAsync(history_after_first, cache, sizeof(B) * History,
+                                          cudaMemcpyDeviceToDevice, stream);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        }
+    }
+    if (packed) project_output<true><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s);
+    else project_output<false><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s);
+}
+
+Token token(const void* q, const void* k, const void* v, void* out, const int* position) {
+    if (!q || !k || !v || !out || !position ||
+        ((uintptr_t(q) | uintptr_t(k) | uintptr_t(v)) & 15) ||
+        (uintptr_t(out) & 1) || (uintptr_t(position) & 3))
+        throw std::invalid_argument("invalid attention buffer");
+    return {static_cast<const B*>(q), static_cast<const B*>(k), static_cast<const B*>(v),
+            static_cast<B*>(out), position};
+}
+
+template<int Count>
+void dispatch(const std::unordered_map<std::string, void*>& weights, int layer,
+              Batch<Count> batch, void* cache, int capacity, void* scratch, cudaStream_t stream,
+              void* history_after_first = nullptr) {
+    ink_attention_bytes(capacity, layer);
+    if (capacity < Count || !cache || !scratch || ((uintptr_t(cache) | uintptr_t(scratch)) & 255))
+        throw std::invalid_argument("invalid attention cache or scratch");
+    auto run = layer % 6 == 5 ? run_attention<true, Count> : run_attention<false, Count>;
+    run(weights, layer, batch, static_cast<B*>(cache), capacity, static_cast<Scratch*>(scratch),
+        stream, history_after_first);
 }
 } // namespace
 
+size_t ink_attention_pack_bytes() {
+    return 20 * sliding_layout.bytes + 4 * full_layout.bytes;
+}
+
+void ink_prepare_attention(std::unordered_map<std::string, void*>& weights,
+                           void* packed, cudaStream_t stream) {
+    if (!packed || (uintptr_t(packed) & 255))
+        throw std::invalid_argument("invalid packed attention storage");
+    auto dst = static_cast<unsigned char*>(packed);
+    for (unsigned layer = 0; layer < names.size(); ++layer) {
+        const auto& key = names[layer];
+        const auto& layout = layer % 6 == 5 ? full_layout : sliding_layout;
+        for (int i = 0; i < layout.count; ++i) {
+            const auto& spec = projections[i];
+            auto src = weights.at(key.*spec.name);
+            int status = ink_pack::encode(src, dst + layout.offset[i], spec.tiles, stream);
+            if (status < 0) throw std::invalid_argument("invalid attention packing input");
+            if (status) throw std::runtime_error(cudaGetErrorString(static_cast<cudaError_t>(status)));
+        }
+        weights.insert_or_assign(key.packed, dst);
+        dst += layout.bytes;
+    }
+}
+
 size_t ink_attention_bytes(int capacity) {
     if (capacity < 1 || capacity > MaxLen) throw std::invalid_argument("attention capacity");
-    return sizeof(B) * KVWidth * (6 + 2 * capacity);
+    return sizeof(B) * (History + 2 * KVWidth * capacity);
 }
 
 size_t ink_attention_bytes(int capacity, int layer) {
@@ -317,14 +450,16 @@ void ink_attention(const std::unordered_map<std::string, void*>& weights, int la
                    const void* q_in, const void* k_in, const void* v_in, void* out,
                    void* cache, int capacity, const int* position, void* scratch,
                    cudaStream_t stream) {
-    ink_attention_bytes(capacity, layer);
-    if (!q_in || !k_in || !v_in || !out || !cache || !position || !scratch ||
-        ((uintptr_t(q_in) | uintptr_t(k_in) | uintptr_t(v_in)) & 15) ||
-        ((uintptr_t(cache) | uintptr_t(scratch)) & 255) ||
-        (uintptr_t(out) & 1) || (uintptr_t(position) & 3))
-        throw std::invalid_argument("invalid attention buffer");
-    auto run = layer % 6 == 5 ? run_attention<true> : run_attention<false>;
-    run(weights, layer, static_cast<const B*>(q_in), static_cast<const B*>(k_in),
-        static_cast<const B*>(v_in), static_cast<B*>(out), static_cast<B*>(cache),
-        capacity, position, static_cast<Scratch*>(scratch), stream);
+    Batch<1> batch{{token(q_in, k_in, v_in, out, position)}};
+    dispatch(weights, layer, batch, cache, capacity, scratch, stream);
+}
+
+void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, int layer,
+                        const void* q0, const void* k0, const void* v0,
+                        const void* q1, const void* k1, const void* v1,
+                        void* out0, void* out1, void* cache, int capacity,
+                        const int* pos0, const int* pos1, void* scratch, cudaStream_t stream,
+                        void* history_after_first) {
+    Batch<2> batch{{token(q0, k0, v0, out0, pos0), token(q1, k1, v1, out1, pos1)}};
+    dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_after_first);
 }

@@ -1,6 +1,7 @@
 #include "inkhead.h"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
+#include "packed.cuh"
 
 namespace {
 constexpr unsigned rows = 8;   // one warp per output row
@@ -9,25 +10,9 @@ constexpr unsigned vocab = INK_HEAD_VOCAB;
 struct alignas(16) Pack { __nv_bfloat162 pair[4]; };
 static_assert(sizeof(Pack) == 16 && width % 256 == 0);
 
-__global__ void project(const Pack *__restrict__ hidden,
-                        const Pack *__restrict__ weight, float *out) {
-    const unsigned row = blockIdx.x * rows + threadIdx.x / 32;
-    if (row >= vocab) return;
-    const unsigned lane = threadIdx.x % 32;
-    float acc[8] = {};
-    #pragma unroll 3
-    for (unsigned i = 0; i < width / 256; ++i) {
-        const unsigned j = i * 32 + lane;
-        const Pack x = hidden[j];
-        const Pack w = weight[row * (width / 8) + j];
-        #pragma unroll
-        for (unsigned p = 0; p < 4; ++p) {
-            float2 a = __bfloat1622float2(x.pair[p]);
-            float2 b = __bfloat1622float2(w.pair[p]);
-            acc[2*p] = fmaf(a.x, b.x, acc[2*p]);
-            acc[2*p+1] = fmaf(a.y, b.y, acc[2*p+1]);
-        }
-    }
+constexpr unsigned tiles = vocab * (width / 256);
+
+__device__ __forceinline__ void finish(float (&acc)[8], float* out, unsigned row) {
     #pragma unroll
     for (unsigned d = 4; d; d /= 2)
         for (unsigned i = 0; i < d; ++i) acc[i] += acc[i+d];
@@ -35,10 +20,44 @@ __global__ void project(const Pack *__restrict__ hidden,
     #pragma unroll
     for (unsigned d = 16; d; d /= 2)
         sum += __shfl_down_sync(0xffffffffu, sum, d);
-    if (!lane) {
+    if (!(threadIdx.x % 32)) {
         const float bf = __bfloat162float(__float2bfloat16_rn(sum));
         out[row] = tanhf(bf * (1.0f / 30.0f)) * 30.0f;
     }
+}
+
+template<bool Pair, bool Compressed = false>
+__global__ void project(const Pack *__restrict__ hidden, const Pack *__restrict__ second,
+                        const Pack *__restrict__ weight, float *out, float *other,
+                        const void *__restrict__ cache) {
+    const unsigned row = blockIdx.x * rows + threadIdx.x / 32;
+    if (row >= vocab) return;
+    const unsigned lane = threadIdx.x % 32;
+    float acc[8] = {}, acc2[8] = {};
+    #pragma unroll 3
+    for (unsigned i = 0; i < width / 256; ++i) {
+        const unsigned j = i * 32 + lane;
+        const Pack x = hidden[j];
+        Pack y;
+        if constexpr (Pair) y = second[j];
+        Pack w;
+        if constexpr (Compressed) w = ink_pack::unpack(cache, weight, tiles, row * (width/256) + i, lane);
+        else w = weight[row * (width / 8) + j];
+        #pragma unroll
+        for (unsigned p = 0; p < 4; ++p) {
+            float2 a = __bfloat1622float2(x.pair[p]);
+            float2 b = __bfloat1622float2(w.pair[p]);
+            acc[2*p] = fmaf(a.x, b.x, acc[2*p]);
+            acc[2*p+1] = fmaf(a.y, b.y, acc[2*p+1]);
+            if constexpr (Pair) {
+                float2 c = __bfloat1622float2(y.pair[p]);
+                acc2[2*p] = fmaf(c.x, b.x, acc2[2*p]);
+                acc2[2*p+1] = fmaf(c.y, b.y, acc2[2*p+1]);
+            }
+        }
+    }
+    finish(acc, out, row);
+    if constexpr (Pair) finish(acc2, other, row);
 }
 
 struct Choice { float score; unsigned id; };
@@ -83,8 +102,60 @@ extern "C" int ink_head(const void *hidden, const void *weight, float *logits,
         ((uintptr_t(hidden) | uintptr_t(weight)) & 15u) ||
         ((uintptr_t(logits) | uintptr_t(sampled_id)) & 3u)) return -1;
     auto st = static_cast<cudaStream_t>(stream);
-    project<<<(vocab + rows - 1) / rows, rows * 32, 0, st>>>(
-        static_cast<const Pack *>(hidden), static_cast<const Pack *>(weight), logits);
+    project<false><<<(vocab + rows - 1) / rows, rows * 32, 0, st>>>(
+        static_cast<const Pack *>(hidden), nullptr, static_cast<const Pack *>(weight),
+        logits, nullptr, nullptr);
+    if (auto err = cudaGetLastError()) return err;
+    return ink_greedy(logits, sampled_id, stream);
+}
+
+extern "C" int ink_head_pair(const void *h0, const void *h1, const void *weight,
+                             float *logits0, float *logits1, uint32_t *id0, uint32_t *id1,
+                             void *stream) {
+    if (!h0 || !h1 || !weight || !logits0 || !logits1 || !id0 || !id1 ||
+        ((uintptr_t(h0) | uintptr_t(h1) | uintptr_t(weight)) & 15u) ||
+        ((uintptr_t(logits0) | uintptr_t(logits1) | uintptr_t(id0) | uintptr_t(id1)) & 3u))
+        return -1;
+    auto st = static_cast<cudaStream_t>(stream);
+    project<true><<<(vocab + rows - 1) / rows, rows * 32, 0, st>>>(
+        static_cast<const Pack *>(h0), static_cast<const Pack *>(h1),
+        static_cast<const Pack *>(weight), logits0, logits1, nullptr);
+    if (auto err = cudaGetLastError()) return err;
+    if (int err = ink_greedy(logits0, id0, stream)) return err;
+    return ink_greedy(logits1, id1, stream);
+}
+
+extern "C" int ink_head_pair_packed(const void *h0, const void *h1, const void *weight, const void *packed,
+                             float *logits0, float *logits1, uint32_t *id0, uint32_t *id1,
+                             void *stream) {
+    if (!packed || (uintptr_t(packed) & 255u) || !h0 || !h1 || !weight || !logits0 || !logits1 || !id0 || !id1 ||
+        ((uintptr_t(h0) | uintptr_t(h1) | uintptr_t(weight)) & 15u) ||
+        ((uintptr_t(logits0) | uintptr_t(logits1) | uintptr_t(id0) | uintptr_t(id1)) & 3u))
+        return -1;
+    auto st = static_cast<cudaStream_t>(stream);
+    project<true,true><<<(vocab + rows - 1) / rows, rows * 32, 0, st>>>(
+        static_cast<const Pack *>(h0), static_cast<const Pack *>(h1),
+        static_cast<const Pack *>(weight), logits0, logits1, packed);
+    if (auto err = cudaGetLastError()) return err;
+    if (int err = ink_greedy(logits0, id0, stream)) return err;
+    return ink_greedy(logits1, id1, stream);
+}
+
+extern "C" size_t ink_head_pack_bytes(void) { return ink_pack::bytes(tiles); }
+
+extern "C" int ink_head_pack(const void *weight, void *packed, void *stream) {
+    return ink_pack::encode(weight, packed, tiles, static_cast<cudaStream_t>(stream));
+}
+
+extern "C" int ink_head_packed(const void *hidden, const void *weight, const void *packed,
+                               float *logits, uint32_t *sampled_id, void *stream) {
+    if (!hidden || !weight || !packed || !logits || !sampled_id ||
+        ((uintptr_t(hidden) | uintptr_t(weight)) & 15u) || (uintptr_t(packed) & 255u) ||
+        ((uintptr_t(logits) | uintptr_t(sampled_id)) & 3u)) return -1;
+    auto st = static_cast<cudaStream_t>(stream);
+    project<false,true><<<(vocab + rows - 1) / rows, rows * 32, 0, st>>>(
+        static_cast<const Pack *>(hidden), nullptr, static_cast<const Pack *>(weight),
+        logits, nullptr, packed);
     if (auto err = cudaGetLastError()) return err;
     return ink_greedy(logits, sampled_id, stream);
 }

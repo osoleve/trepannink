@@ -1,5 +1,6 @@
 #ifndef TREPANNINK_INKHEAD_H
 #define TREPANNINK_INKHEAD_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +14,20 @@ enum { INK_HEAD_WIDTH = 2304, INK_HEAD_VOCAB = 200058 };
  * 0 = enqueued on stream, -1 = invalid argument, positive = CUDA error. */
 int ink_head(const void *hidden, const void *weight, float *logits,
              uint32_t *sampled_id, void *stream);
+/* Two independent hidden vectors share one read of each weight. */
+int ink_head_pair(const void *h0, const void *h1, const void *weight,
+                  float *logits0, float *logits1, uint32_t *id0, uint32_t *id1,
+                  void *stream);
+/* Optional lossless 12-bit cache. Allocate ink_head_pack_bytes() at 256-byte
+ * alignment and pack once. Keep the original BF16 weights for exception
+ * tiles. Rebuild the cache if the weights change. All calls are asynchronous. */
+size_t ink_head_pack_bytes(void);
+int ink_head_pack(const void *weight, void *packed, void *stream);
+int ink_head_packed(const void *hidden, const void *weight, const void *packed,
+                    float *logits, uint32_t *sampled_id, void *stream);
+int ink_head_pair_packed(const void *h0, const void *h1, const void *weight,
+                         const void *packed, float *logits0, float *logits1,
+                         uint32_t *id0, uint32_t *id1, void *stream);
 /* Use the same selector on a frozen 200058-element FP32 score vector. */
 int ink_greedy(const float *logits, uint32_t *sampled_id, void *stream);
 

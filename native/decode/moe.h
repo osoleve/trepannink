@@ -18,3 +18,9 @@ void ink_prepare_hf_scales(const std::unordered_map<std::string, void*>& weights
 void ink_moe(const std::unordered_map<std::string, void*>& weights, int layer,
              const void *x, void *y, void *scratch, cudaStream_t stream,
              void *route = nullptr);
+
+// Two independently normalized BF16[2304] inputs and separate BF16[2304]
+// outputs. Same scratch allocation and stream contract as ink_moe.
+void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int layer,
+                  const void *x0, const void *x1, void *y0, void *y1,
+                  void *scratch, cudaStream_t stream);

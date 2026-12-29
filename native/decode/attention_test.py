@@ -118,7 +118,8 @@ def exercise(cuda, lib, rng, full):
     slots = CAPACITY if full else 1024
     x, y, pos = allocate(3 * 4608), allocate(4608), allocate(4)
     cache, scratch = allocate(12288 + slots * 4096), allocate(8 << 20)
-    lib.capture(5 if full else 6, CAPACITY, names, addrs, len(w), x, y, cache, pos, scratch)
+    layer = 5 if full else 6
+    lib.capture(layer, CAPACITY, names, addrs, len(w), x, y, cache, pos, scratch, None)
     state = np.zeros((2, 3, 1024), np.float32)
     kv = np.zeros((2, slots, 8, 128), np.float32)
     got = np.empty(2304, np.uint16)
@@ -139,6 +140,31 @@ def exercise(cuda, lib, rng, full):
         print("full" if full else "slide", step, "relative L2", float(error))
         if not error < .01:
             raise AssertionError("attention exceeds synthetic tolerance")
+    lib.release()
+
+    # Compare both outputs, the first history snapshot, and the complete final
+    # cache against two serial calls using the exact same synthetic inputs.
+    capacity = 8193 if full else 1025
+    cache_bytes = 12288 + (capacity if full else 1024) * 4096
+    x, y, pos = allocate(6 * 4608), allocate(4 * 4608), allocate(8)
+    history, caches = allocate(2 * 12288), allocate(2 * cache_bytes)
+    lib.capture(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch, history)
+    pair_rng = np.random.default_rng(849)
+    for step in [0, 2, 511, 1023] + ([8191] if full else []):
+        if step == 511:
+            # Identical nonzero histories and dense rows across the wrap point.
+            upload(caches, bits(pair_rng.standard_normal(cache_bytes // 2, dtype=np.float32)))
+            check(cuda.cudaMemcpy(c.c_void_p(caches.value + cache_bytes), caches, cache_bytes, 3))
+        upload(x, bits(pair_rng.standard_normal((6, 2304), dtype=np.float32)))
+        upload(pos, np.array([step, step + 1], np.int32))
+        lib.replay()
+        for name, ptr, n in [("output", y, 2 * 4608), ("history", history, 12288),
+                             ("cache", caches, cache_bytes)]:
+            raw = np.empty((2, n), np.uint8)
+            check(cuda.cudaMemcpy(c.c_void_p(raw.ctypes.data), ptr, raw.nbytes, 2))
+            if not np.array_equal(raw[0], raw[1]):
+                raise AssertionError(f"layer {layer} pair {step}: nonidentical {name}")
+        print("layer", layer, "pair", step, "matches serial output, history and cache")
     lib.release()
     for ptr in buffers:
         check(cuda.cudaFree(ptr))

@@ -1,4 +1,4 @@
-# Trepannink single-token output head
+# Trepannink output head
 
 Run `make test` here on a GB10 with CUDA 13. This builds `libinkhead.so`,
 builds `../libinktrace.so` if needed and runs a synthetic test.
@@ -64,6 +64,50 @@ Peak explicit device allocations total 922,699,756 bytes, plus one pinned
 host slot, CUDA runtime overhead and a separate host copy of the matrix.
 Real weights can introduce reduction-order differences at BF16 rounding
 boundaries. This test cannot establish checkpoint parity or decode speed.
+
+## Lossless cache and two-input projection
+
+The optional cache trades device memory for fewer bytes read per projection.
+Allocate `ink_head_pack_bytes()` bytes at 256-byte alignment, then enqueue
+`ink_head_pack(weight, packed, stream)` once before capturing the decode graph.
+The current cache occupies **693,200,970 bytes** in addition to the raw
+matrix. Keep both buffers alive. Repack if the weights change. Order every
+reader after packing on the same stream or use an event dependency.
+
+[The codec](packed.cuh) groups 256 consecutive BF16 weights into one tile.
+If the exponents span at most 15 steps, each 12-bit value stores its sign,
+seven mantissa bits and the four-bit difference from the minimum exponent.
+The tile occupies 384 bytes plus one byte for that minimum. A metadata value
+of 255 selects the original BF16 tile for wider spans or an all-255 exponent
+tile. Decoding restores the original bits before any floating-point operation.
+
+- `ink_head_packed(hidden, weight, packed, logits, id, stream)` projects one input.
+- `ink_head_pair(h0, h1, weight, logits0, logits1, id0, id1, stream)` projects
+  two independent inputs while sharing each loaded pack of weights.
+- `ink_head_pair_packed(h0, h1, weight, packed, logits0, logits1, id0, id1, stream)`
+  also shares unpacking. Each input has independent accumulators, softcapped
+  logits and greedy selection. All buffers follow the single-input rules.
+
+### Reproduce the synthetic comparison
+
+Run `make test-packed` in this directory. The test checks every unpacked
+weight bit and includes all 65,536 BF16 patterns. For projection it regenerates
+the edge-case tiles with finite data. About one tile in 71 forces a fallback.
+It checks both complete score vectors and both selected IDs against separate
+raw projections, then times warmed CUDA graphs with CUDA events.
+
+The following GB10 results are medians of six rounds with alternating order
+and five graph replays per round. Each single-input graph makes two calls,
+so the reported single-input time divides by two. The pair time covers both
+inputs in one call.
+
+| Weight path | One input, ms | Two inputs together, ms |
+| --- | ---: | ---: |
+| Raw BF16 | 3.8770 | 3.9671 |
+| Lossless cache | 2.9113 | 2.9753 |
+
+These measurements include projection, softcap and greedy selection.
+They exclude packing, trace transport and the rest of the decoder.
 
 ## Check the same scores in each selector
 

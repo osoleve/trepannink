@@ -15,7 +15,8 @@ cudaStream_t stream;
 }
 
 extern "C" void capture(int layer, int capacity, char** names, void** addresses, int n,
-                        char* inputs, void* output, void* cache, int* position, void* scratch) {
+                        char* inputs, char* output, char* cache, int* position, void* scratch,
+                        char* histories) {
     std::unordered_map<std::string, void*> weights;
     for (int i = 0; i < n; ++i)
         weights["model.llm.layers." + std::to_string(layer) + ".attn." + names[i]] = addresses[i];
@@ -23,6 +24,19 @@ extern "C" void capture(int layer, int capacity, char** names, void** addresses,
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     ink_attention(weights, layer, inputs, inputs + 4608, inputs + 9216, output, cache,
                   capacity, position, scratch, stream);
+    if (histories) {
+        constexpr int bytes = 2304 * 2;
+        constexpr int history_bytes = 6 * 1024 * 2;
+        check(cudaMemcpyAsync(histories, cache, history_bytes, cudaMemcpyDeviceToDevice, stream));
+        auto second = inputs + 3 * bytes;
+        ink_attention(weights, layer, second, second + bytes, second + 2 * bytes, output + bytes,
+                      cache, capacity, position + 1, scratch, stream);
+        auto paired_cache = cache + ink_attention_bytes(capacity, layer);
+        ink_attention_pair(weights, layer, inputs, inputs + bytes, inputs + 2 * bytes,
+                           second, second + bytes, second + 2 * bytes,
+                           output + 2 * bytes, output + 3 * bytes, paired_cache, capacity,
+                           position, position + 1, scratch, stream, histories + history_bytes);
+    }
     cudaGraph_t captured;
     check(cudaStreamEndCapture(stream, &captured));
     check(cudaGraphInstantiate(&graph, captured, 0));

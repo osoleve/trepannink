@@ -19,6 +19,9 @@ using Byte = unsigned char;
 constexpr size_t H = 2304, V = 200058, Row = H*2, Payload = 3*Row+4*V;
 constexpr size_t Debug = 338*Row, MiB = 1<<20, Post = 256<<10;
 constexpr size_t RouteSize = 576, Routes = 48*RouteSize;
+// Three prior BF16 rows for each residual convolution, plus K/V history.
+constexpr size_t History = 3*Row, KVHistory = 6*1024*2, Saved = 2*History+KVHistory;
+static_assert(48*Saved <= 2*MiB);
 constexpr unsigned Depth = 3;
 thread_local std::string failure;
 
@@ -63,11 +66,11 @@ struct Memory {
 
 struct ink_decoder {
     std::unordered_map<std::string,void*> weights;
-    Memory model, arena, cache, prefix;
+    Memory model, arena, cache, prefix, packed_head, packed_attn;
     int saved=-1;
     std::array<size_t,48> offset{};
     cudaStream_t st{};
-    cudaGraphExec_t graphs[2]{};
+    cudaGraphExec_t graphs[4]{};
     ink_ring *ring{};
     cudaEvent_t ready[Depth]{};
     // Counters track the transport's lifetime sequence, including serial
@@ -77,6 +80,8 @@ struct ink_decoder {
     Input *in{};
     float *delta{};
     Byte *states{}, *reference{}, *passes{};
+    Byte *undo{}, *passes2{};
+    float *scores2{};
     uint32_t *id{};
     uint64_t *timer{};
     float *scores{};
@@ -124,7 +129,7 @@ struct ink_decoder {
         require(capacity>0 && capacity<=32768,"invalid capacity");
         cap=capacity;
         gpu(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
-        arena.reserve(18*MiB);
+        arena.reserve(26*MiB);
         in=reinterpret_cast<Input*>(arena.p);
         delta=reinterpret_cast<float*>(arena.p+256);
         states=arena.p+13*MiB;
@@ -132,7 +137,11 @@ struct ink_decoder {
         passes=reference+Debug;
         scores=reinterpret_cast<float*>(passes+3*Row);
         id=reinterpret_cast<uint32_t*>(scores+V);
-        require(reinterpret_cast<Byte*>(id+1)<=arena.p+18*MiB,"workspace overflow");
+        undo=arena.p+22*MiB;
+        passes2=arena.p+24*MiB;
+        scores2=reinterpret_cast<float*>(passes2+3*Row);
+        require(reinterpret_cast<Byte*>(id+2)<=arena.p+18*MiB &&
+                reinterpret_cast<Byte*>(scores2+V)<=arena.p+26*MiB,"workspace overflow");
         for(int i=0;i<48;i++) {
             offset[i]=cache_bytes;
             cache_bytes+=Post+align_up(ink_attention_bytes(cap,logical(i)));
@@ -146,13 +155,23 @@ struct ink_decoder {
             ink_prepare_hf_scales(weights,st);
             gpu(cudaStreamSynchronize(st));
         }
+        if(options & 8) {
+            packed_head.reserve(ink_head_pack_bytes());
+            require(ink_head_pack(weights.at("model.llm.unembed.weight"),packed_head.p,st)==0,
+                    "output weight packing failed");
+            gpu(cudaStreamSynchronize(st));
+        }
+        if(options & 16) {
+            packed_attn.reserve(ink_attention_pack_bytes());
+            ink_prepare_attention(weights,packed_attn.p,st);
+            gpu(cudaStreamSynchronize(st));
+        }
         if(options & 1) {
-            // One graph prefills a position without the vocabulary projection.
-            // The other additionally produces a complete decision.
-            for(int t=0;t<2;t++) {
+            // Single or paired positions, with or without the output head.
+            for(int t=0;t<(cap>=2 ? 4 : 2);t++) {
                 cudaGraph_t g{};
                 gpu(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal));
-                try { forward(t,false); }
+                try { forward(t&1,false,nullptr,t>=2); }
                 catch (...) {
                     cudaStreamEndCapture(st,&g);
                     if(g) cudaGraphDestroy(g);
@@ -197,7 +216,7 @@ struct ink_decoder {
         gpu(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,st));
     }
 
-    void forward(bool predict, bool isolated, Byte *routes=nullptr) {
+    void forward(bool predict, bool isolated, Byte *routes=nullptr, bool pair=false) {
         int mark=0;
         auto tick=[&]() { if(timer) stamp<<<1,1,0,st>>>(timer+mark++); };
         tick();
@@ -205,9 +224,15 @@ struct ink_decoder {
         auto scratch=arena.p+5*MiB;
         auto blocks=arena.p+16384;
         auto prev=blocks+4*Row;
+        auto blocks2=arena.p+128*1024;
+        auto prev2=blocks2+4*Row;
+        auto residual2=arena.p+18*MiB;
+        // Reference replay and paired execution are mutually exclusive.
+        auto y=[&](int i){return reference+i*Row;};
         auto x=[&](int i){return states+i*Row;};
         auto used=[&](int i){return (isolated?reference:states)+i*Row;};
         ink_embed(weights,&in->token,x(0),st);
+        if(pair) ink_embed(weights,&in[1].token,y(0),st);
         tick();
         int before=0;
         for(int visit=0;visit<48;++visit) {
@@ -218,43 +243,80 @@ struct ink_decoder {
                 // restart from the pre-loop state and the original block 0.
                 copy(prev,used(before-6*7));
                 copy(prev+Row,used(before));
+                if(pair) {
+                    copy(prev2,y(before-6*7));
+                    copy(prev2+Row,y(before));
+                }
                 before=6*7;
             }
             int first=1+visit*7;
             auto postcache=cache.p+offset[visit];
+            auto save=undo+visit*Saved;
             ink_pre(weights,layer,blocks,used(before),repeat?prev:nullptr,
                     x(first),x(first+1),x(first+2),residual,st);
+            if(pair) ink_pre(weights,layer,blocks2,y(before),repeat?prev2:nullptr,
+                             y(first),y(first+1),y(first+2),residual2,st);
             tick();
-            ink_attention(weights,layer,used(first),used(first+1),used(first+2),x(first+3),
-                          postcache+Post,cap,&in->position,scratch,st);
+            if(pair)
+                ink_attention_pair(weights,layer,x(first),x(first+1),x(first+2),
+                                   y(first),y(first+1),y(first+2),x(first+3),y(first+3),
+                                   postcache+Post,cap,&in->position,&in[1].position,scratch,st,
+                                   predict ? save+2*History : nullptr);
+            else
+                ink_attention(weights,layer,used(first),used(first+1),used(first+2),x(first+3),
+                              postcache+Post,cap,&in->position,scratch,st);
             tick();
             ink_mid(weights,layer,blocks,used(before),used(first+3),postcache,x(first+4),residual,st);
+            if(pair) {
+                if(predict) copy(save,postcache,History);
+                ink_mid(weights,layer,blocks2,y(before),y(first+3),postcache,y(first+4),residual2,st);
+            }
             tick();
-            ink_moe(weights,layer,used(first+4),x(first+5),scratch,st,
-                    routes ? routes+visit*RouteSize : nullptr);
+            if(pair)
+                ink_moe_pair(weights,layer,x(first+4),y(first+4),x(first+5),y(first+5),scratch,st);
+            else
+                ink_moe(weights,layer,used(first+4),x(first+5),scratch,st,
+                        routes ? routes+visit*RouteSize : nullptr);
             tick();
             ink_post(weights,layer,used(first+5),postcache,x(first+6),residual,st);
             if(layer%6==0) copy(blocks+(layer/6)*Row,used(before));
+            if(pair) {
+                if(predict) copy(save+History,postcache+History,History);
+                ink_post(weights,layer,y(first+5),postcache,y(first+6),residual2,st);
+                if(layer%6==0) copy(blocks2+(layer/6)*Row,y(before));
+            }
             before=first+6;
             if(layer==17) {
                 const int pass=1+(visit-17)/12;
-                intervene<<<9,256,0,st>>>(in,pass,reinterpret_cast<__nv_bfloat16*>(x(before)),delta);
+                if(!pair) intervene<<<9,256,0,st>>>(in,pass,reinterpret_cast<__nv_bfloat16*>(x(before)),delta);
                 copy(passes+(pass-1)*Row,x(before));
+                if(pair) copy(passes2+(pass-1)*Row,y(before));
             }
             tick();
         }
         ink_final(weights,blocks,used(before),x(337),st);
+        if(pair && predict) ink_final(weights,blocks2,y(before),y(337),st);
         tick();
         if(predict) {
-            int status=ink_head(used(337),weights.at("model.llm.unembed.weight"),scores,id,st);
+            auto weight=weights.at("model.llm.unembed.weight");
+            int status;
+            if(packed_head.p) {
+                status=pair ? ink_head_pair_packed(x(337),y(337),weight,packed_head.p,
+                                                    scores,scores2,id,id+1,st)
+                            : ink_head_packed(used(337),weight,packed_head.p,scores,id,st);
+            } else {
+                status=pair ? ink_head_pair(x(337),y(337),weight,scores,scores2,id,id+1,st)
+                            : ink_head(used(337),weight,scores,id,st);
+            }
             require(status==0,"head launch failed");
         }
         tick();
         gpu(cudaGetLastError());
     }
 
-    void publish(uint64_t request, uint64_t step) {
-        ring_ok(ink_submit(ring,request,step,INK_ALL,V,passes,passes+Row,passes+2*Row,scores,id,st));
+    void publish(uint64_t request, uint64_t step, bool second=false) {
+        auto p=second ? passes2 : passes;
+        ring_ok(ink_submit(ring,request,step,INK_ALL,V,p,p+Row,p+2*Row,second ? scores2 : scores,id+second,st));
         ++submitted;
     }
 
@@ -320,6 +382,45 @@ struct ink_decoder {
         require(record && chosen,"missing queued output buffer");
         gpu(cudaEventSynchronize(ready[consumed%Depth]));
         receive(request,step,record,chosen);
+    }
+
+    int pair(int a, int b, uint64_t request, uint64_t step, void *records, uint32_t *tokens) {
+        require(!chain && !edit && !failed && pos+1<cap,"paired step unavailable");
+        require(a>=0 && b>=0 && a<int(V) && b<int(V),"invalid paired input");
+        const bool predict=records!=nullptr;
+        require(predict==(tokens!=nullptr) && step!=UINT64_MAX,"invalid paired outputs");
+        Input host[]={{a,pos,0},{b,pos+1,0}};
+        gpu(cudaMemcpyAsync(in,host,sizeof(host),cudaMemcpyHostToDevice,st));
+        if(graphs[2+predict]) gpu(cudaGraphLaunch(graphs[2+predict],st));
+        else forward(predict,false,nullptr,true);
+        if(!predict) {
+            gpu(cudaStreamSynchronize(st));
+            pos+=2;
+            return 2;
+        }
+        // Verify the proposed input against the target model's own winner.
+        // Only accepted rows are ever published to the reader.
+        publish(request,step);
+        gpu(cudaStreamSynchronize(st));
+        receive(request,step,records,tokens);
+        ++pos;
+        if(tokens[0]==uint32_t(b)) {
+            publish(request,step+1,true);
+            gpu(cudaStreamSynchronize(st));
+            receive(request,step+1,static_cast<Byte*>(records)+Payload,tokens+1);
+            ++pos;
+            return 2;
+        }
+        // Recompute only position pos. Its KV slot will be overwritten before
+        // any key/value read, even on a wrap. Causal convolutions also depend
+        // on the previous three inputs, so restore them to just after a.
+        for(int v=0;v<48;++v) {
+            auto dst=cache.p+offset[v], src=undo+v*Saved;
+            copy(dst,src,2*History);
+            copy(dst+Post,src+2*History,KVHistory);
+        }
+        gpu(cudaStreamSynchronize(st));
+        return 1;
     }
 
     void step(int token, uint64_t request, uint64_t step, void *record, uint32_t *chosen,
@@ -404,6 +505,13 @@ extern "C" int ink_queue(ink_decoder *d,int token,uint64_t request,uint64_t step
     try {
         require(d,"null decoder");
         return d->queue(token,request,step);
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_pair(ink_decoder *d,int a,int b,uint64_t request,uint64_t step,
+                        void *records,uint32_t *tokens) {
+    try {
+        require(d,"null decoder");
+        return d->pair(a,b,request,step,records,tokens);
     } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
 extern "C" int ink_read(ink_decoder *d,uint64_t request,uint64_t step,

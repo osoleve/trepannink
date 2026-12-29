@@ -32,6 +32,36 @@ without rewinding the transport sequence. Saving a prefix copies the entire
 allocated cache on device. Restoring copies it back and restores the position.
 Budget for a second cache if you plan to fork.
 
+## Sharing weight reads
+
+The two-position graphs share weight reads in attention, the output
+projection and any experts selected by both positions. Each token keeps
+its own accumulators and reduction order. Attention updates K/V and
+convolution histories in chronological order. Each of the 48 visits keeps
+separate histories. Known prompts use pairs and an optional singleton.
+
+Greedy lookahead uses a request-local table. Find the longest previously
+seen suffix of two to five token IDs and try its most recent continuation.
+If no suffix matches or only one prediction remains, run a single step.
+The two-position graph calculates the first winner independently. If the
+guess matches, return both verified predictions. A miss publishes only
+the first record and restores all four convolution histories immediately
+after position one. The next forward overwrites the rejected position's
+KV slot before reading it. This works at a sliding-window wrap because
+the accepted first position is never recomputed. The Python iterator
+checks stop IDs between accepted records and tracks the exact prefix and
+uniform draw separately for each one.
+
+Packing is independent of pairing. At load time the [shared codec](../head/packed.cuh)
+stores a common exponent base per tile of 256 BF16 values. When the exponent
+span fits in four bits, each value needs just 12 bits including sign and
+all mantissa bits. Exceptional tiles use the original BF16 matrix. The
+decoder keeps both allocations, trading capacity for bandwidth. CUDA
+reconstructs the original BF16 words before arithmetic. The original
+checkpoint never changes. The attention cache occupies 971,536,384 bytes
+across 24 physical layers and the head cache uses 693,200,970 bytes.
+Set `packing` to `"head"`, `"attention"`, `"both"` or `"none"`.
+
 ## Diagnostics
 
 `step(debug=True)` returns the embedding at row 0 and the final normalized

@@ -45,6 +45,11 @@ int ink_queue(ink_decoder *, int token, uint64_t request, uint64_t step);
 int ink_read(ink_decoder *, uint64_t request, uint64_t step,
              void *record, uint32_t *selected);
 int ink_discard(ink_decoder *);
+/* Consecutive positions. Both outputs null consumes two prompt IDs.
+ * Otherwise provide 2*814056 bytes and two uint32s. The second ID is
+ * speculative. Return the number of valid decisions (1 or 2), -1 on error. */
+int ink_pair(ink_decoder *, int a, int b, uint64_t request, uint64_t step,
+             void *records, uint32_t *tokens);
 #ifdef __cplusplus
 }
 #endif
