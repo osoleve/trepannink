@@ -34,6 +34,13 @@ older research captures. See [the comparison](../../bench/numerics.md).
    The prediction graph computes all scores and the lowest-ID greedy maximum.
    Publish endpoints, scores and ID to the [ring](../README.md).
 
+The publisher reads the retained outputs of visits 17, 29 and 41 directly
+from rows 126, 210 and 294. An intervention runs before publication, and
+the same stream orders publication before the next forward reuses the rows.
+Block prefill takes up to 32 consecutive tokens in multiples of eight. It
+uses separate CUDA graphs per block length and physical lane, then pairs
+and a scalar for any tail. It never pads the attention history.
+
 The three-slot queue overlaps GPU feedback and CPU consumption. One stream
 orders the result, publication and next input. The reader waits for the oldest
 event before copying and releasing its slot. A reset clears the histories

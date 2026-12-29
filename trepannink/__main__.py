@@ -74,7 +74,7 @@ def main():
     mode.add_argument("--lookahead", action="store_true", help="native greedy, verify a repeated suffix in pairs")
     mode.add_argument("--mtp", action="store_true", help="CUDA DSpark proposals verified by native greedy decisions")
     p.add_argument("--gpu-sampling", action="store_true", help="CUDA sampler for nonzero temperatures")
-    p.add_argument("--block-prefill", action="store_true", help="consume prompt IDs in blocks of 32")
+    p.add_argument("--block-prefill", action="store_true", help="consume prompt IDs in blocks of 8 to 32")
     p.add_argument("--serial-prefill", action="store_true", help="native baseline, process one prompt ID at a time")
     p.add_argument("--packing", choices=("none", "head", "attention", "both"),
                    help="cache losslessly packed BF16 weights on the native backend")

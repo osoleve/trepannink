@@ -120,6 +120,36 @@ oracle independence, preregistration or actual execution. Report only
 `forced_steps_per_s` and speedup for this fixed workload, not free-generation
 throughput, tool success or general model quality.
 
+## v3 · Exact service continuations with explicit arithmetic
+
+The [release screen](release-results.md) uses the same exact greedy
+output, balanced order and verification requirements as v1. It asks a
+deployment question. How fast do two actual serving configurations
+finish a fixed continuation when their expert activation formats differ?
+V1's common compute precision is a separate question.
+
+* Set `schema` to `trepannink.paired.v3`, `scope` to
+  `exact_service_continuation`, and `precision` to an object specifying
+  shared `weights` and `head` and distinct `vllm` and `candidate` formats.
+  The scorer requires all four strings. Only the tested exact outputs
+  qualify. Do the numerical comparison independently.
+* [matched.py](matched.py) submits the same streaming request to each
+  loopback service. It accepts IDs from the response, checks the echoed
+  prompt, compares every output ID, parses the scripted call, and checks
+  the reported counts. The vLLM query/hit counter deltas must equal
+  prompt length and the planned reuse count. Other traffic can invalidate
+  a run. A unique salt separates cold requests. A common salt allows a
+  primed prefix on each server for the warm case.
+* [token_stream.py](token_stream.py) is a single-client benchmark fixture
+  for fixed-length, synthetic ID requests. It records every payload,
+  selected ID and summary, closes both output files and acknowledges the
+  trace before completing the stream. File close includes buffered writes
+  to the OS. It does not guarantee power-loss durability.
+* [audit_pairs.py](audit_pairs.py) reopens the captured bytes and verifies
+  the request evidence and observation frames, including warm-ups.
+  Keep the output directory private. For the two release workloads,
+  budget about 1.6 GB for a 24-pair run.
+
 ## Decision and limitations
 
 Require measured data, cold text and warm tool cases, and at least 12 pairs

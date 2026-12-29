@@ -10,7 +10,7 @@ Trepannink is a research inference engine for Inkling 2 Mini on NVIDIA GB10.
 C++ and CUDA run the language model. A Python reader gets all three loop
 endpoints and the full score vector for each prediction.
 
-[Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+[Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
 **Research preview.** Hardware checks cover release and TML-d24. See
 [why two candidates tied](bench/numerics.md) for the release precision
@@ -75,7 +75,7 @@ To try a learned proposer on release, build `make -C native/mtp` and use
 The native decoder reads prompt IDs in pairs and uses a lossless cache for
 the attention and output weights. Packing once at load time uses about
 1.55 GiB of extra GPU memory. Use `--packing none` to save that memory.
-Use `--block-prefill` for groups of 32 prompt positions, or
+Use `--block-prefill` for groups of 8, 16, 24 or 32 prompt positions, or
 `--serial-prefill` for a one-position prompt baseline. Python equivalents
 are `Decoder(..., packing="none", paired_prefill=False)` and
 `d.generate(..., lookahead=True)`.

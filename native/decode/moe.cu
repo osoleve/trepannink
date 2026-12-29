@@ -62,18 +62,18 @@ __global__ void group_slots(Block *s) {
     __shared__ int count[E], bucket[E][InkPromptRows];
     int slot = threadIdx.x;
     s->groups[slot].count = 0;
-    if (slot < E) count[slot] = 0;
+    for (int e = slot; e < E; e += blockDim.x) count[e] = 0;
     __syncthreads();
     int id = s->rows[slot/K].id[slot%K];
     bucket[id][atomicAdd(count + id, 1)] = slot;
     __syncthreads();
-    if (slot < E) {
-        for (int j = 0; j < count[slot]; j += 4) {
-            Group &g = s->groups[bucket[slot][j]];
-            g.count = min(4, count[slot]-j);
+    for (int e = slot; e < E; e += blockDim.x) {
+        for (int j = 0; j < count[e]; j += 4) {
+            Group &g = s->groups[bucket[e][j]];
+            g.count = min(4, count[e]-j);
             #pragma unroll
             for (int i = 0; i < 4; ++i)
-                g.slot[i] = bucket[slot][j + (i < g.count ? i : 0)];
+                g.slot[i] = bucket[e][j + (i < g.count ? i : 0)];
         }
     }
 }
@@ -376,7 +376,7 @@ void ink_prepare_hf_scales(const std::unordered_map<std::string, void*>& weights
 template<bool paired, bool batch = false>
 static void launch_moe(const std::unordered_map<std::string, void*>& weights, int layer,
                        const void *x, const void *x1, void *y, void *y1, void *scratch,
-                       cudaStream_t stream, void *route) {
+                       cudaStream_t stream, void *route, unsigned n = 1) {
     const auto &key = keys.at(layer);
     if (!x || !y || !scratch || (uintptr_t(scratch) & 255) ||
         (uintptr_t(x) & 15) || (uintptr_t(y) & 1))
@@ -404,7 +404,7 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
     auto s = static_cast<Work*>(scratch);
     if constexpr (batch) {
         auto block = static_cast<Block*>(scratch);
-        constexpr unsigned n = InkPromptRows;
+        if (!n || n > InkPromptRows || n % 8) throw std::invalid_argument("invalid expert batch");
         const dim3 jobs(H/8, K*n);
         router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
         select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);
@@ -442,6 +442,6 @@ void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int lay
 }
 
 void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int layer,
-                   const void *x, void *y, void *scratch, cudaStream_t stream) {
-    launch_moe<false,true>(weights,layer,x,nullptr,y,nullptr,scratch,stream,nullptr);
+                   const void *x, void *y, void *scratch, cudaStream_t stream, unsigned rows) {
+    launch_moe<false,true>(weights,layer,x,nullptr,y,nullptr,scratch,stream,nullptr,rows);
 }

@@ -79,7 +79,8 @@ struct ink_decoder {
     // [0,1] single, [2,3] consecutive pair, [4] prompt block,
     // [5,6] second slot alone, [7,8] independent slots together.
     // [9,10] second slot prompt block and consecutive prompt pair.
-    cudaGraphExec_t graphs[11]{};
+    // [11..13] 8/16/24 prompt rows, [14..16] same for slot one.
+    cudaGraphExec_t graphs[17]{};
     ink_ring *ring{};
     cudaEvent_t ready[Depth]{};
     // Counters track the transport's lifetime sequence, including serial
@@ -88,8 +89,8 @@ struct ink_decoder {
     bool chain=false;
     Input *in{};
     float *delta{};
-    Byte *states{}, *reference{}, *passes{};
-    Byte *undo{}, *passes2{};
+    Byte *states{}, *reference{};
+    Byte *undo{};
     float *scores2{};
     uint32_t *id{};
     uint64_t *timer{};
@@ -165,12 +166,11 @@ struct ink_decoder {
         delta=reinterpret_cast<float*>(arena.p+256);
         states=arena.p+13*MiB;
         reference=states+Debug;
-        passes=reference+Debug;
-        scores=reinterpret_cast<float*>(passes+3*Row);
+        // Retain the score addresses and alignment of earlier captures.
+        scores=reinterpret_cast<float*>(reference+Debug+3*Row);
         id=reinterpret_cast<uint32_t*>(scores+V);
         undo=arena.p+22*MiB;
-        passes2=arena.p+24*MiB;
-        scores2=reinterpret_cast<float*>(passes2+3*Row);
+        scores2=reinterpret_cast<float*>(arena.p+24*MiB+3*Row);
         require(reinterpret_cast<Byte*>(id+2)<=arena.p+18*MiB &&
                 reinterpret_cast<Byte*>(scores2+V)<=arena.p+26*MiB,"workspace overflow");
         for(int i=0;i<48;i++) {
@@ -371,8 +371,6 @@ struct ink_decoder {
             if(layer==17) {
                 const int pass=1+(visit-17)/12;
                 if(!pair) intervene<<<9,256,0,st>>>(in,pass,reinterpret_cast<__nv_bfloat16*>(x(before)),delta);
-                copy(passes+(pass-1)*Row,x(before));
-                if(pair) copy(passes2+(pass-1)*Row,y(before));
             }
             tick();
         }
@@ -397,8 +395,11 @@ struct ink_decoder {
     }
 
     void publish(uint64_t request, uint64_t step, bool second=false) {
-        auto p=second ? passes2 : passes;
-        ring_ok(ink_submit(ring,request,step,INK_ALL,V,p,p+Row,p+2*Row,second ? scores2 : scores,id+second,st));
+        // Visit outputs persist until the next forward on this stream.
+        // Read layer 17 directly, after any endpoint intervention.
+        auto p=second ? reference : states;
+        ring_ok(ink_submit(ring,request,step,INK_ALL,V,p+126*Row,p+210*Row,p+294*Row,
+                           second ? scores2 : scores,id+second,st));
         ++submitted;
     }
 
@@ -469,15 +470,15 @@ struct ink_decoder {
 
     // Prompt-only execution uses the same visit-local caches, in increasing
     // position order within every convolution and sliding-window update.
-    void prompt_forward(Byte *sequence) {
-        constexpr int N = InkPromptRows;
-        constexpr size_t slab = N*Row;
-        static_assert(N % InkAttentionRows == 0 && 16*slab <= 4*MiB);
+    void prompt_forward(Byte *sequence, int N) {
+        const size_t slab = N*Row;
+        static_assert(InkPromptRows == 32 && InkAttentionRows == 8);
+        static_assert(16*InkPromptRows*Row <= 4*MiB);
         auto tokens = reinterpret_cast<int*>(prompt.p);
         auto positions = tokens + N;
         auto scratch = arena.p+5*MiB;
         auto residual = arena.p+MiB;
-        static_assert(N*(128<<10) <= 4*MiB);
+        static_assert(InkPromptRows*(128<<10) <= 4*MiB);
         auto blocks = prompt.p+256;
         auto previous = blocks+4*slab;
         auto entrance = previous+2*slab;
@@ -506,7 +507,7 @@ struct ink_decoder {
                                     cap,positions+t,scratch,st);
             }
             ink_mid(weights,layer,blocks,hidden,attn,postcache,input,residual,st,N);
-            ink_moe_block(weights,layer,input,output,scratch,st);
+            ink_moe_block(weights,layer,input,output,scratch,st,N);
             ink_post(weights,layer,output,postcache,next,residual,st,N);
             if(layer%6==0)
                 for(int t=0;t<N;++t) copy(blocks+(4*t+layer/6)*Row,hidden+t*Row);
@@ -523,19 +524,20 @@ struct ink_decoder {
         int& position=lanes ? lane_pos[slot] : pos;
         require(ids && count>0 && count<=cap-position,"invalid prompt length");
         for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(V),"invalid prompt token");
-        const int g=slot==1 ? 9 : 4;
         auto sequence=slot==1 ? second_cache.p : cache.p;
-        constexpr int N=InkPromptRows;
-        if(count>=N) {
+        while(count >= InkAttentionRows) {
+            // Never pad the causal cache. Each graph is bound to one
+            // physical lane and one exact multiple of eight positions.
+            int N = std::min(count,InkPromptRows)/InkAttentionRows*InkAttentionRows;
+            int g = N==InkPromptRows ? (slot==1 ? 9 : 4)
+                                     : (slot==1 ? 14 : 11) + N/InkAttentionRows - 1;
             if(!prompt.p) prompt.reserve(4*MiB+256);
-            if(graphs[0] && !graphs[g]) capture(g,[&] { prompt_forward(sequence); });
-        }
-        while(count>=N) {
-            int host[2*N];
+            if(graphs[0] && !graphs[g]) capture(g,[&] { prompt_forward(sequence,N); });
+            int host[2*InkPromptRows];
             for(int i=0;i<N;++i) { host[i]=ids[i]; host[N+i]=position+i; }
-            gpu(cudaMemcpyAsync(prompt.p,host,sizeof(host),cudaMemcpyHostToDevice,st));
+            gpu(cudaMemcpyAsync(prompt.p,host,2*N*sizeof(int),cudaMemcpyHostToDevice,st));
             if(graphs[g]) gpu(cudaGraphLaunch(graphs[g],st));
-            else prompt_forward(sequence);
+            else prompt_forward(sequence,N);
             gpu(cudaStreamSynchronize(st));
             position+=N;
             ids+=N;

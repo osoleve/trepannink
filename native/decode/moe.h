@@ -29,4 +29,5 @@ void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int lay
 // of consecutive tokens from a single request, all at the same visit.
 inline constexpr int InkPromptRows = 32;
 void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int layer,
-                   const void *x, void *y, void *scratch, cudaStream_t stream);
+                   const void *x, void *y, void *scratch, cudaStream_t stream,
+                   unsigned rows = InkPromptRows);

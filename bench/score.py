@@ -20,6 +20,7 @@ ROW = """case repeat arm start_ns first_ns last_ns done_ns prompt_sha256
          prompt_tokens prefix_tokens decode_tokens output_sha256 ok trace"""
 TRACE = "produced consumed dropped bytes verified drained_ns"
 V2 = "trepannink.paired.v2"
+V3 = "trepannink.paired.v3"
 METRICS = ("max_tv", "max_regret")
 
 
@@ -58,12 +59,23 @@ def check_metrics(values, *, limits=False):
 def check_plan(plan):
     forced = isinstance(plan, dict) and plan.get("schema") == V2
     fields(plan, HEADER + (" boundary oracle_build tolerances" if forced else ""))
-    scope = "teacher_forced_end_to_end" if forced else "end_to_end"
-    for name, expected in dict(schema=V2 if forced else "trepannink.paired.v1", scope=scope,
+    mixed = plan.get("schema") == V3
+    scope = ("exact_service_continuation" if mixed else
+             "teacher_forced_end_to_end" if forced else "end_to_end")
+    schema = V3 if mixed else V2 if forced else "trepannink.paired.v1"
+    for name, expected in dict(schema=schema, scope=scope,
                                model="Inkling-2-Mini", device="GB10", sampling="greedy").items():
         require(plan[name] == expected, f"expected {name}={expected}")
     require(plan["source"] in ("measured", "synthetic"), "invalid source")
-    for name in ("host", "precision", "vllm_build", "candidate_build"):
+    if mixed:
+        precision = plan["precision"]
+        fields(precision, "weights head vllm candidate")
+        for value in precision.values():
+            require(isinstance(value, str) and value.strip(), "missing arithmetic description")
+        require(precision["candidate"] != precision["vllm"], "separate activation formats required")
+    else:
+        require(isinstance(plan["precision"], str) and plan["precision"].strip(), "missing precision")
+    for name in ("host", "vllm_build", "candidate_build"):
         require(isinstance(plan[name], str) and plan[name].strip(), f"missing {name}")
     require(plan["vllm_build"] != plan["candidate_build"], "builds must be distinct")
     if forced:

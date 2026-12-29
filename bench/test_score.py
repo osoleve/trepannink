@@ -72,6 +72,19 @@ def forced_run():
     return run
 
 
+class ExactServiceTests(unittest.TestCase):
+    def test_explicit_formats_and_exact_output(self):
+        data = simulated_run()
+        data[0].update(schema=score.V3, scope="exact_service_continuation")
+        with self.assertRaises(ValueError):
+            screen(data)
+        data[0]["precision"] = dict(weights="packed", head="float32", vllm="quantized", candidate="bf16")
+        self.assertTrue(screen(data)["review_eligible"])
+        data[1]["output_sha256"] = "a"*64
+        with self.assertRaisesRegex(ValueError, "output differs"):
+            screen(data)
+
+
 class ForcedTests(unittest.TestCase):
     def test_divergence_is_diagnostic(self):
         run = forced_run()

@@ -274,7 +274,7 @@ class Decoder:
 
     def _prefill(self, ids):
         start = 0
-        if self.block_prefill and len(ids) >= 32:
+        if self.block_prefill and len(ids) >= 8:
             block = np.ascontiguousarray(ids, dtype=np.int32)
             self._check(self.lib.ink_prefill(self.handle, block.ctypes.data, len(block)))
             return
