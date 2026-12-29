@@ -6,15 +6,32 @@ What happened just before the model reached for a forbidden tool? We want
 to save the state, fork the decision, change a single pass and watch what
 happens next. Can we keep that instrument running and still beat vLLM?
 
-Trepannink is a research inference engine for one Inkling 2 Mini text stream
-on NVIDIA GB10. C++ and CUDA run the model. A Python reader gets all three
-loop endpoints and the full score vector for each prediction.
+Trepannink is a research inference engine for Inkling 2 Mini on NVIDIA GB10.
+C++ and CUDA run the language model. A Python reader gets all three loop
+endpoints and the full score vector for each prediction.
 
 [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
-**Research preview.** The current hardware checks cover the TML-d24
-research checkpoint. We are still investigating numerical differences
-between execution modes. The speed measurements are exploratory.
+**Research preview.** Hardware checks cover release and TML-d24. We are
+still investigating numerical differences between execution modes. The
+speed measurements are exploratory.
+
+## Watch a decision
+
+Download the [instrument room](instruments/README.md) and open any of its
+three standalone HTML files locally. No GPU, account or build required.
+
+* **Differential Organ** plays two forks side by side. Start at decision
+  four. Both forks pick the same token. Watch the third pass move after
+  an edit to the second. Export a silent WebM or a sequence of frames.
+* **Switching Exchange** shows which eight experts ran on each of the 48
+  layer visits. Compare two recordings at the same prefix.
+* **Probability Press** follows a growing file of decisions and shows
+  where a sampled token ranked against the leaders.
+
+The Organ starts with a measured fork. The other two open on synthetic
+examples. See the [loopback chat guide](bench/serving.md) for recording
+instructions, the Hermes check and performance results.
 
 ## Try the native decoder
 
@@ -45,12 +62,16 @@ structured text, try `--lookahead` in its place. When a suffix repeats,
 Trepannink can try the previous continuation alongside the current input.
 The model verifies the guess before releasing a second prediction. Wrong
 guesses cost time. Both modes keep the full trace and the same tie rule.
-Sampling and interventions use the serial path.
+Sampling and interventions use the serial path. For CUDA sampling build
+`make -C native/sampler` and add `--gpu-sampling` with a positive temperature.
+To try a learned proposer on release, build `make -C native/mtp` and use
+`--mtp` instead of `--pipeline`. This [draft path](bench/mtp.md) is experimental.
 
 The native decoder reads prompt IDs in pairs and uses a lossless cache for
 the attention and output weights. Packing once at load time uses about
 1.55 GiB of extra GPU memory. Use `--packing none` to save that memory.
-Use `--serial-prefill` for a one-position prompt baseline. Python equivalents
+Use `--block-prefill` for groups of 32 prompt positions, or
+`--serial-prefill` for a one-position prompt baseline. Python equivalents
 are `Decoder(..., packing="none", paired_prefill=False)` and
 `d.generate(..., lookahead=True)`.
 
@@ -101,7 +122,7 @@ a partially consumed generator before starting a new one.
 | Decision | Token, seed, uniform draw, sampler settings and retained support size |
 | Provenance | Request, step, position, prefix digest, readout and intervention label |
 
-That's **814,060 bytes per prediction** plus metadata. The last prompt
+That's **814,056 bytes** of vectors and scores, plus a four-byte token ID and metadata. The last prompt
 position produces the first prediction. Each native read checks trace identity,
 finite values and the GPU argmax on CPU. The mapped ring lets the CPU verify a
 completed record while the GPU works on the next one. Queued greedy runs keep
@@ -140,13 +161,12 @@ selection only. The mixing weights are normalized to sum to eight.
 
 ## Scope and checks
 
-The native path is C++ and CUDA from embedding through selection. Python
-owns the run and reads the traces. It handles one text sequence at a time,
-three passes and up to 32,768 total tokens, with paired prefill.
-A long cold prompt is expensive. The loader pins the config, tokenizer and
-shard and checks the packed tensor layout. It recognizes release and TML-d24.
-Hardware results here cover **TML-d24 only**. Base, vision and batched
-serving are outside this build.
+The native CLI runs three passes and admits up to 65,536 total tokens.
+The reference CLI retains its 32,768 limit. A long cold prompt is expensive.
+The loader pins the config, tokenizer and shard and checks the packed tensor
+layout. It recognizes release and TML-d24. Base is unsupported. Only release
+is eligible for [chat serving](bench/serving.md), including optional
+[inline images](bench/vision.md) or two concurrent text lanes.
 
 ```sh
 python -B -m unittest discover -s tests

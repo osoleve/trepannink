@@ -46,6 +46,38 @@ struct alignas(128) Work {
 };
 static_assert(2*sizeof(Work) <= 2*1024*1024);
 
+struct Group {
+    int count, slot[4];
+};
+struct Block {
+    Work rows[InkPromptRows];
+    Group groups[InkPromptRows*K];
+};
+static_assert(sizeof(Block) <= 8*1024*1024);
+
+// A slot is token*K + sorted expert rank. A token can enter each bucket
+// at most once. Scheduling order changes neither the per-slot dot products
+// nor the order used to combine them.
+__global__ void group_slots(Block *s) {
+    __shared__ int count[E], bucket[E][InkPromptRows];
+    int slot = threadIdx.x;
+    s->groups[slot].count = 0;
+    if (slot < E) count[slot] = 0;
+    __syncthreads();
+    int id = s->rows[slot/K].id[slot%K];
+    bucket[id][atomicAdd(count + id, 1)] = slot;
+    __syncthreads();
+    if (slot < E) {
+        for (int j = 0; j < count[slot]; j += 4) {
+            Group &g = s->groups[bucket[slot][j]];
+            g.count = min(4, count[slot]-j);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                g.slot[i] = bucket[slot][j + (i < g.count ? i : 0)];
+        }
+    }
+}
+
 struct alignas(16) Pack { __nv_bfloat162 pair[4]; };
 
 // Debug-only. Preserve the exact selected IDs and mixing weights, including
@@ -76,8 +108,9 @@ __device__ __forceinline__ float sigmoid(float x) {
 }
 
 // One block per routing row. Both source tensors are BF16, router math FP32.
-template<bool paired>
+template<bool paired, bool batch = false>
 __global__ void router(const BF *x, const BF *x1, const BF *w, Work *s) {
+    if constexpr (batch) { x += blockIdx.y * H; s += blockIdx.y; }
     if constexpr (paired) {
         if (blockIdx.y) { x = x1; ++s; }
     }
@@ -156,13 +189,12 @@ __global__ void select_experts(Work *base, const float *bias, Matrix a, Matrix b
 
 // Each lane consumes eight contiguous activations. The CUDA conversion
 // instructions unpack low nibbles first. E2M1 * E4M3 is exact in FP16.
-template<bool nv4, bool reuse = false>
-__device__ __forceinline__ void dot8(const Byte *row, const Byte *scales,
-                                    const BF *x, int j, float outer, float *acc,
-                                    const BF *other = nullptr, float *acc1 = nullptr) {
-    const Pack input = reinterpret_cast<const Pack*>(x)[j];
-    Pack input1;
-    if constexpr (reuse) input1 = reinterpret_cast<const Pack*>(other)[j];
+template<bool nv4, int N>
+__device__ __forceinline__ void dot8_group(const Byte *row, const Byte *scales,
+                                           const BF *(&x)[N], int j, float outer, float *(&acc)[N]) {
+    Pack input[N];
+    #pragma unroll
+    for (int t = 0; t < N; ++t) input[t] = reinterpret_cast<const Pack*>(x[t])[j];
     unsigned long long codes;
     __half2 block;
     if constexpr (nv4) {
@@ -186,13 +218,11 @@ __device__ __forceinline__ void dot8(const Byte *row, const Byte *scales,
         // Round reconstructed weights to the BF16 model dtype before GEMV.
         auto pair = __floats2bfloat162_rn(val.x * outer, val.y * outer);
         float2 w = __bfloat1622float2(pair);
-        float2 t = __bfloat1622float2(input.pair[p]);
-        acc[2*p] = fmaf(t.x, w.x, acc[2*p]);
-        acc[2*p+1] = fmaf(t.y, w.y, acc[2*p+1]);
-        if constexpr (reuse) {
-            float2 u = __bfloat1622float2(input1.pair[p]);
-            acc1[2*p] = fmaf(u.x, w.x, acc1[2*p]);
-            acc1[2*p+1] = fmaf(u.y, w.y, acc1[2*p+1]);
+        #pragma unroll
+        for (int i = 0; i < N; ++i) {
+            float2 t = __bfloat1622float2(input[i].pair[p]);
+            acc[i][2*p] = fmaf(t.x, w.x, acc[i][2*p]);
+            acc[i][2*p+1] = fmaf(t.y, w.y, acc[i][2*p+1]);
         }
     }
 }
@@ -232,18 +262,61 @@ __global__ void project(Matrix mat, const BF *x, const BF *x1, Work *s) {
         if (peer >= 0) {
             const BF *other = first ? x1 : s[1].hidden[peer];
             float acc1[8] = {};
+            const BF *inputs[] = {input, other};
+            float *sums[] = {acc, acc1};
             #pragma unroll 2
             for (int j = lane; j < width/8; j += 32)
-                dot8<nv4, true>(w, sf, input, j, outer, acc, other, acc1);
+                dot8_group<nv4>(w, sf, inputs, j, outer, sums);
             store_row(acc, out, row);
             store_row(acc1, first ? s[1].gate_up[peer] : s[1].down[peer], row);
             return;
         }
     }
+    const BF *inputs[] = {input};
+    float *sums[] = {acc};
     #pragma unroll 2
     for (int j = lane; j < width/8; j += 32)
-        dot8<nv4>(w, sf, input, j, outer, acc);
+        dot8_group<nv4>(w, sf, inputs, j, outer, sums);
     store_row(acc, out, row);
+}
+
+template<bool nv4, bool first, int N>
+__device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, const Group &g) {
+    constexpr int width = first ? H : M;
+    const int row = blockIdx.x * 8 + threadIdx.x / 32;
+    const int k = g.slot[0] % K;
+    const Work &leader = s[g.slot[0]/K];
+    const int r = leader.id[k] * H + row;
+    const Byte *w = mat.weight + r * (width / (nv4 ? 2 : 1));
+    const Byte *sf = mat.scale + r * (width / (nv4 ? 16 : 32));
+    float outer = 1;
+    if constexpr (nv4) outer = first ? leader.first[k] : leader.second[k];
+    const BF *inputs[N];
+    BF *outputs[N];
+    float acc[N][8] = {};
+    float *sums[N];
+    #pragma unroll
+    for (int i = 0; i < N; ++i) {
+        int t = g.slot[i]/K, rank = g.slot[i]%K;
+        inputs[i] = first ? x + t*H : s[t].hidden[rank];
+        outputs[i] = first ? s[t].gate_up[rank] : s[t].down[rank];
+        sums[i] = acc[i];
+    }
+    #pragma unroll 2
+    for (int j = threadIdx.x % 32; j < width/8; j += 32)
+        dot8_group<nv4>(w, sf, inputs, j, outer, sums);
+    #pragma unroll
+    for (int i = 0; i < N; ++i)
+        if (i < g.count) store_row(acc[i], outputs[i], row);
+}
+
+template<bool nv4, bool first>
+__global__ void grouped(Matrix mat, const BF *x, Block *s) {
+    const Group &g = s->groups[blockIdx.y];
+    if (!g.count) return;
+    if (g.count == 1) grouped_rows<nv4,first,1>(mat, x, s->rows, g);
+    else if (g.count == 2) grouped_rows<nv4,first,2>(mat, x, s->rows, g);
+    else grouped_rows<nv4,first,4>(mat, x, s->rows, g);
 }
 
 template<bool paired>
@@ -256,8 +329,9 @@ __global__ void activate(Work *s) {
     s->hidden[k][i] = __float2bfloat16_rn(value);
 }
 
-template<bool paired>
+template<bool paired, bool batch = false>
 __global__ void combine(const Work *s, BF *y, BF *y1) {
+    if constexpr (batch) { y += blockIdx.y * H; s += blockIdx.y; }
     if constexpr (paired) {
         if (blockIdx.y) { y = y1; ++s; }
     }
@@ -299,7 +373,7 @@ void ink_prepare_hf_scales(const std::unordered_map<std::string, void*>& weights
     round_scales<<<2*nv4_layers, E, 0, stream>>>(copies);
 }
 
-template<bool paired>
+template<bool paired, bool batch = false>
 static void launch_moe(const std::unordered_map<std::string, void*>& weights, int layer,
                        const void *x, const void *x1, void *y, void *y1, void *scratch,
                        cudaStream_t stream, void *route) {
@@ -328,6 +402,21 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
     auto input = static_cast<const BF*>(x);
     auto input1 = static_cast<const BF*>(x1);
     auto s = static_cast<Work*>(scratch);
+    if constexpr (batch) {
+        auto block = static_cast<Block*>(scratch);
+        constexpr unsigned n = InkPromptRows;
+        const dim3 jobs(H/8, K*n);
+        router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
+        select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);
+        group_slots<<<1, K*n, 0, stream>>>(block);
+        if (nv4) grouped<true,true><<<jobs,256,0,stream>>>(a, input, block);
+        else grouped<false,true><<<jobs,256,0,stream>>>(a, input, block);
+        activate<true><<<dim3(M/128,K,n), 128, 0, stream>>>(s);
+        if (nv4) grouped<true,false><<<jobs,256,0,stream>>>(b, input, block);
+        else grouped<false,false><<<jobs,256,0,stream>>>(b, input, block);
+        combine<false,true><<<dim3(H/128,n),128,0,stream>>>(s,static_cast<BF*>(y),nullptr);
+        return;
+    }
     constexpr unsigned tokens = paired ? 2 : 1;
     const dim3 grid(H/8, K, tokens);
     router<paired><<<dim3(E,tokens), 256, 0, stream>>>(input, input1, gate, s);
@@ -350,4 +439,9 @@ void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int lay
                   const void *x0, const void *x1, void *y0, void *y1,
                   void *scratch, cudaStream_t stream) {
     launch_moe<true>(weights,layer,x0,x1,y0,y1,scratch,stream,nullptr);
+}
+
+void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int layer,
+                   const void *x, void *y, void *scratch, cudaStream_t stream) {
+    launch_moe<false,true>(weights,layer,x,nullptr,y,nullptr,scratch,stream,nullptr);
 }

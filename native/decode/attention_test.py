@@ -16,8 +16,8 @@ import numpy as np
 
 CUDA = Path(os.environ.get("CUDA_HOME", "/usr/local/cuda"))
 HERE = Path(__file__).resolve().parent
-CAPACITY = 32768
-STEPS = (0, 1, 2, 3, 4, 510, 511, 512, 1023, 1024, 1025, 8192, 16384, 32767)
+CAPACITY = 65536
+STEPS = (0, 1, 2, 3, 4, 510, 511, 512, 1023, 1024, 1025, 8192, 16384, 32767, 32768, 65534, 65535)
 
 
 def bits(a):
@@ -144,13 +144,13 @@ def exercise(cuda, lib, rng, full):
 
     # Compare both outputs, the first history snapshot, and the complete final
     # cache against two serial calls using the exact same synthetic inputs.
-    capacity = 8193 if full else 1025
+    capacity = CAPACITY
     cache_bytes = 12288 + (capacity if full else 1024) * 4096
     x, y, pos = allocate(6 * 4608), allocate(4 * 4608), allocate(8)
     history, caches = allocate(2 * 12288), allocate(2 * cache_bytes)
     lib.capture(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch, history)
     pair_rng = np.random.default_rng(849)
-    for step in [0, 2, 511, 1023] + ([8191] if full else []):
+    for step in [0, 2, 511, 1023] + ([8191, 32767, 65534] if full else [65534]):
         if step == 511:
             # Identical nonzero histories and dense rows across the wrap point.
             upload(caches, bits(pair_rng.standard_normal(cache_bytes // 2, dtype=np.float32)))
@@ -166,6 +166,20 @@ def exercise(cuda, lib, rng, full):
                 raise AssertionError(f"layer {layer} pair {step}: nonidentical {name}")
         print("layer", layer, "pair", step, "matches serial output, history and cache")
     lib.release()
+    rows = 8
+    x, y, pos = allocate(3 * rows * 4608), allocate(2 * rows * 4608), allocate(rows * 4)
+    lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch)
+    for step in [0, 1021, capacity - rows]:
+        upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
+        upload(pos, np.arange(step, step + rows, dtype=np.int32))
+        lib.replay()
+        for name, ptr, n in [("output", y, rows * 4608), ("cache", caches, cache_bytes)]:
+            raw = np.empty((2, n), np.uint8)
+            check(cuda.cudaMemcpy(c.c_void_p(raw.ctypes.data), ptr, raw.nbytes, 2))
+            if not np.array_equal(raw[0], raw[1]):
+                raise AssertionError(f"layer {layer} block {step}: nonidentical {name}")
+        print("layer", layer, "block", step, "matches serial output and cache")
+    lib.release()
     for ptr in buffers:
         check(cuda.cudaFree(ptr))
 
@@ -179,7 +193,7 @@ def main():
                         "--compiler-options=-fPIC", "attention.cu", "attention_test.cpp",
                         "-o", target], check=True, cwd=HERE)
         lib = c.CDLL(str(target))
-        lib.capture.restype = lib.replay.restype = lib.release.restype = None
+        lib.capture.restype = lib.capture_block.restype = lib.replay.restype = lib.release.restype = None
         for full in (False, True):
             exercise(cuda, lib, rng, full)
 

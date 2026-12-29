@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Probability Press · Trepannink</title>
+<style>
+:root{color-scheme:dark;--ink:#f4f4ec;--muted:#afc2ba;--mint:#98dcc5;--brass:#ffc46a;--line:#486158;--mono:Consolas,'Courier New',monospace;--serif:Georgia,serif}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;color:var(--ink);background:radial-gradient(ellipse at top,#1b312c,#101e1c 76%);font:14px/1.4 var(--mono)}
+main{max-width:1410px;margin:auto;padding:26px 5vw}
+header,.row,nav,.actions,summary,.source{display:flex;align-items:center;gap:10px}
+header,.row,summary{justify-content:space-between}
+header{align-items:end;padding-bottom:19px;border-bottom:1px solid var(--line)}
+button,select{font:inherit;color:inherit;border:1px solid #60786f;background:#172b27;padding:9px 14px;border-radius:4px;cursor:pointer;min-height:40px}
+button:hover:enabled,select:hover{background:#34534a}
+button:disabled{opacity:.45;cursor:default}
+button[aria-pressed=true],#play{background:var(--mint);color:#101e1c}
+#play:hover{background:#b0ead7}
+:focus-visible{outline:2px solid var(--brass);outline-offset:4px}
+input{accent-color:var(--mint);cursor:pointer}
+h1{font:normal clamp(42px,4.7vw,72px)/1 var(--serif);letter-spacing:-.045em;margin:10px 0 0}
+.tag,small,.row,summary{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.tag{display:flex;gap:14px;align-items:center;color:var(--mint);font-weight:bold}
+.source{padding:12px 0;justify-content:space-between;flex-wrap:wrap}
+#status{color:var(--brass)}#request{max-width:100%}
+#paper{display:flex;overflow:hidden;position:relative;background:linear-gradient(#9d8c69,#eddfbd 10%,#fff1d3 24%,#ebdebd 79%,#aa9976);color:#21271e;border-block:5px solid #081210;box-shadow:0 1px #4d655c,0 -1px #4d655c}
+#paper:before,#paper:after{position:absolute;content:"";left:0;right:0;height:10px;background:radial-gradient(circle at center,#1a2721 3px,transparent 3.5px) 0 0/21px 10px;top:6px;pointer-events:none}
+#paper:after{top:auto;bottom:6px}
+#paper button{flex:1;min-width:0;background:none;border:none;border-left:1px dashed #5e4d3840;padding:20px 0 17px;font-size:12px;color:#554a39;border-radius:0}
+#paper button:focus-visible{outline:2px solid #562922;outline-offset:-3px}
+#paper b{font:700 34px/1.1 var(--serif);display:block;color:#292b25;letter-spacing:-.05em}
+#paper button[aria-current=true],#paper button:hover{background:#aa4e2914;box-shadow:inset 0 0 0 2px #893c26}
+#paper button[aria-current=true] b{color:#9b361e}
+#paper button[aria-current=true] b:after{content:"";display:block;height:3px;margin:2px auto 0;background:#9b361e;width:32px}
+#bank{padding:14px 0 2px}
+#bank svg{display:block;width:100%;height:auto}
+#bank .slug{transition:transform .24s cubic-bezier(.18,.74,.34,1.24)}
+.read{display:grid;grid-template-columns:repeat(5,1fr);padding:16px 0;border-block:1px solid var(--line);gap:8px}
+.read div+div{border-left:1px solid var(--line);padding-left:16px}
+.read strong{font:normal clamp(18px,1.7vw,27px) var(--mono);display:block;margin-top:6px}
+#rank{color:var(--brass)}
+nav{padding:14px 0;border-bottom:1px solid var(--line)}
+#scrub{min-width:45px;flex:1;margin:0 12px}
+#play{min-width:90px}
+#step{font-size:15px;color:var(--ink)}
+#tip{font:normal 20px/1.5 var(--serif);margin:10px 0}
+summary{padding:14px 0;cursor:pointer}
+summary:after{content:"+";font-size:20px}
+details[open] summary:after{content:"−"}
+details p,footer{color:var(--muted);max-width:90ch}
+table{width:100%;table-layout:fixed;border-collapse:collapse}
+td,th{text-align:left;padding:10px 6px;overflow-wrap:anywhere;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:400}
+#error{color:#ff927f;margin:0}
+.sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+[hidden]{display:none!important}
+@media(prefers-reduced-motion:reduce){#bank .slug{transition:none}}
+@media(min-width:961px) and (max-height:990px){
+ main{padding-top:18px}header{padding-bottom:12px}
+ .source{padding:7px 0}.read{padding:12px 0}
+ #bank{padding-top:10px}#tip{margin:7px 0}
+ #paper button{padding:17px 0 14px}nav{padding:9px 0}
+}
+@media(max-width:960px){
+ main{padding:18px 3vw}header{align-items:start;flex-direction:column;gap:16px}
+ small,.row,summary{font-size:11px;letter-spacing:.05em}
+ .read div+div{padding-left:8px}
+ nav{flex-wrap:wrap}button,select{padding:8px 10px}
+}
+@media(max-width:690px){
+ body{font-size:13px}main{padding:16px}h1{font-size:clamp(34px,10vw,56px)}
+ .tag{font-size:10px;gap:9px}.actions{gap:6px;flex-wrap:wrap}
+ .read{grid-template-columns:repeat(3,1fr);gap:14px 4px;padding:12px 0}
+ .read div:nth-child(4){border:none;padding-left:0}
+ .read strong{font-size:16px}.read small{font-size:10px}
+ .source{font-size:12px}.source select{max-width:53%!important;padding:6px}
+ #paper b{font-size:26px}#paper button{font-size:10px}
+ #scrub{order:-1;flex-basis:100%;margin:0 0 10px}
+ nav{gap:5px;justify-content:space-between}#play{min-width:58px}
+ #step{font-size:12px}nav button,nav select{padding:6px}
+ #tip{font-size:16px;line-height:1.28;margin:7px 0}.row{font-size:10px;flex-wrap:wrap}
+ header{gap:11px;padding-bottom:10px}.source{padding:7px 0}
+ #bank{padding-top:8px}.read{padding:9px 0;gap:8px 4px}nav{padding:9px 0}
+ #bank{margin:0 -7px}td,th{font-size:12px;padding:8px 3px}
+}
+</style></head>
+<body><main>
+<header>
+<div><div class="tag"><svg width="42" height="18" viewBox="0 0 42 18" fill="none" stroke-width="1.7" aria-hidden="true"><circle cx="9" cy="9" r="8" stroke="#98dcc5"/><circle cx="21" cy="9" r="8" stroke="#ffc46a"/><circle cx="33" cy="9" r="8" stroke="#bbbcff"/></svg>Trepannink &nbsp; / &nbsp; Instrument 03</div>
+<h1>Probability <em>Press</em></h1></div>
+<div class="actions"><button id="open">↑ Open JSONL</button><button id="follow" aria-pressed="false">Follow file</button><button id="demo">Demo</button></div>
+<input hidden type="file" id="file" accept=".jsonl,.ndjson,.txt,application/json">
+</header>
+<p id="error" role="alert"></p>
+<div class="source"><span id="status"></span><select id="request" aria-label="Request"></select></div>
+<div class="row" style="margin-bottom:8px"><span>Selected rank · paper feed</span><span id="mode"></span></div>
+<div id="paper" aria-label="Selected rank by decision"></div>
+<div id="bank" role="img"></div>
+<div class="row" style="margin:4px 0 12px"><span>Logit offset from leader</span><span id="scale"></span></div>
+<div class="read">
+<div><small>Chosen rank</small><strong id="rank"></strong></div>
+<div><small>Leader gap</small><strong id="gap"></strong></div>
+<div><small>Full softmax</small><strong id="prob"></strong></div>
+<div><small>Retained</small><strong id="retained"></strong></div>
+<div><small>Input position</small><strong id="pos"></strong></div>
+</div>
+<p id="tip"></p>
+<nav aria-label="Playback"><button id="prev" aria-label="Previous decision">◀</button><button id="play">▶ Play</button><button id="next" aria-label="Next decision">▶</button>
+<input type="range" id="scrub" min="1" aria-label="Recorded frame">
+<span id="step"></span>
+<select id="speed" aria-label="Playback speed"><option value=".5">0.5×</option><option selected value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select>
+<button id="tail">Latest</button></nav>
+<details><summary>Inspect the impression</summary>
+<p>Each slug rises in proportion to its score relative to the leader. The copper face marks the actual choice. The paper records the chosen rank at each observed decision. The first five ranks can include ties, ordered by ascending token ID.</p>
+<p><label><input type="checkbox" id="ids"> Reveal private token IDs for this decision</label></p>
+<table id="table" aria-label="Top five candidates"></table>
+<p id="more"></p>
+<p>Full softmax uses the chosen token’s probability over the entire vocabulary at unit temperature. Sampling may use different temperature and filtering. Retained is the recorded support size. These frames do not contain the sampling draw.</p>
+<p>Use Space to play or pause, ← and → to step, and End for the newest observation. Open a local observation JSONL for replay. Follow reads appended complete lines until stopped. Selecting a frame pauses automatic advance while new frames continue to arrive.</p>
+<p id="support"></p></details>
+<div role="status" class="sr" id="live"></div>
+<noscript>Enable JavaScript for local playback.</noscript>
+</main><script>
+'use strict';
+const $=id=>document.getElementById(id),pad=x=>String(x).padStart(2,'0');
+const fmt=x=>x==null?'—':x!==0&&(Math.abs(x)<.00005||Math.abs(x)>999)?x.toExponential(2):x.toFixed(4);
+const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+const canFollow=window.isSecureContext&&typeof window.showOpenFilePicker==='function';
+let groups=new Map(),current,index=0,playing=false,timer,live=false,tracking=false,demo=false,epoch=0;
+const selected=()=>groups.get(current);
+const frame=()=>selected().list[index];
+const gradients=[
+ ['steel','#3e524c','#8b9b8e','#d1d3b8','#838f80','#394b46'],
+ ['copper','#834b2d','#d08e4c','#ffe5a1','#e7a15b','#7d482a'],
+ ['body','#252f2c','#49564f','#7b877b','#4a594f','#19241f'],
+ ['frame','#2b423b','#182c28','#31443e','#172823','#304b42']
+];
+const grad=gradients.map(([id,...colors])=>'<linearGradient id="'+id+'">'+colors.map((c,i)=>'<stop offset="'+i/4+'" stop-color="'+c+'"/>').join('')+'</linearGradient>').join('');
+const repeat=(n,f)=>Array.from({length:n},(_,i)=>f(i)).join('');
+const screw=(x,y)=>`<g transform="translate(${x} ${y})"><circle r="8" fill="#0d1614" stroke="#5b7268"/><circle r="5" fill="#778176"/><path d="M-4 2L4 -2" stroke="#15241f" stroke-width="2"/></g>`;
+function press(){
+ const small=innerWidth<=690,w=small?620:1200,h=small?344:310,dx=(w-98)/5;
+ const width=dx*(small?.85:.72),face=small?69:61,run=h-155;
+ $('bank').innerHTML=`<svg viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+ <defs>${grad}<pattern id="mesh" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.3" fill="#31473e"/></pattern></defs>
+ <rect x="1" y="1" width="${w-2}" height="${h-2}" rx="9" fill="url(#frame)" stroke="#72877b"/>
+ <rect x="32" y="14" width="${w-64}" height="${h-28}" rx="6" fill="#091412" stroke="#718074" stroke-width="2"/>
+ <rect x="34" y="15" width="${w-68}" height="${h-30}" fill="url(#mesh)"/>
+ ${[16,w-16].map(x=>screw(x,17)+screw(x,h-17)).join('')}
+ ${repeat(21,j=>`<path d="M40 ${35+j*run/20}h${j%5?7:16} M${w-40} ${35+j*run/20}h-${j%5?7:16}" stroke="#a9bdb6" stroke-width="2"/>`)}
+ <path d="M46 35H${w-46}" stroke="#ffc46a" stroke-dasharray="5 5"/>
+ ${repeat(5,j=>`<g transform="translate(${49+dx*(j+.5)} 0)">
+ <rect x="${-width/2-3}" y="23" width="${width+6}" height="${h-52}" rx="5" fill="#060e0c" stroke="#435850"/>
+ ${[-1,1].map(k=>`<rect x="${k*(width/2-6)-3}" y="29" width="6" height="${h-54}" fill="url(#steel)"/>`).join('')}
+ <g class="slug" id="slug${j}">
+ <rect x="${-width*.37}" y="16" width="${width*.74}" height="${h}" fill="url(#body)"/>
+ ${repeat(17,n=>`<path d="M${-width*.36} ${face+16+n*14}h${width*.72}" stroke="#1b2823" stroke-opacity=".8" stroke-width="3"/><path d="M${-width*.36} ${face+18+n*14}h${width*.72}" stroke="#c6cec2" stroke-opacity=".5"/>`)}
+ <rect x="${-width/2}" y="5" rx="6" width="${width}" height="${face+6}" fill="#26332d" stroke="#0b1714" stroke-width="2"/>
+ <rect id="plate${j}" x="${-width/2}" y="0" rx="6" width="${width}" height="${face}" stroke="#ecdfba"/>
+ <rect x="${-width/2+5}" y="5" width="${width-10}" height="${face-10}" rx="3" stroke="#272d27" fill="none" opacity=".54"/>
+ <text text-anchor="middle" y="${face*.78}" fill="#ffffff" fill-opacity=".5" font-family="Georgia,serif" font-weight="bold" font-size="${face*.8}">${j+1}</text>
+ <text text-anchor="middle" y="${face*.78-2}" fill="#15221d" font-family="Georgia,serif" font-weight="bold" font-size="${face*.8}">${j+1}</text>
+ </g></g>`)}
+ <rect x="31" y="${h-43}" width="${w-62}" height="33" rx="4" fill="#0e201c" stroke="#697f74"/>
+ ${repeat(5,j=>`<text id="value${j}" x="${49+dx*(j+.5)}" y="${h-19}" text-anchor="middle" font-family="Consolas,monospace" font-size="${small?20:18}"></text>`)}
+ <rect x="0" y="${h-9}" width="${w}" height="9" fill="#1a3029"/>
+ </svg>`;
+ // Clip the long type shanks behind the front register.
+ const svg=$('bank').firstElementChild;
+ svg.style.overflow='hidden';svg.dataset.travel=run;
+}
+
+function render(i,animate=false){
+ const g=selected();if(!g)return;
+ const old=index;index=Math.max(0,Math.min(i,g.list.length-1));
+ const r=frame(),rank=r.chosen_rank,max=g.scale||1,travel=+$('bank').firstElementChild.dataset.travel;
+ const span=Math.max(3,Math.floor($('paper').clientWidth/66)),start=Math.max(0,Math.min(index-Math.floor(span/2),g.list.length-span));
+ const focused=document.activeElement.parentNode===$('paper');
+ $('paper').innerHTML=g.list.slice(start,start+span).map((x,k)=>`<button data-index="${start+k}" aria-current="${index===start+k}" aria-label="Decision ${x.step+1}, rank ${x.chosen_rank}">${pad(x.step+1)}<b style="${x.chosen_rank>999?'font-size:14px':x.chosen_rank>99?'font-size:20px':''}">${x.chosen_rank}</b></button>`).join('');
+ if(focused)$('paper').querySelector('[aria-current=true]').focus({preventScroll:true});
+ if(animate&&!reduced.matches){
+  const active=$('paper').querySelector('[aria-current=true] b');
+  active.animate([{opacity:0,transform:'scale(1.35)'},{opacity:1,transform:'scale(1)'}],{duration:180,delay:130,fill:'backwards'});
+  for(const b of $('paper').children)b.animate([{transform:'translateX('+Math.sign(index-old)*25+'%)'},{transform:'translateX(0)'}],180);
+ }
+ for(let j=0;j<5;j++){
+  const v=r.offsets[j],chosen=j+1===rank,slug=$('slug'+j);
+  slug.style.transform='translateY('+(35+travel*(-v/max))+'px)';
+  slug.style.visibility=v==null?'hidden':'visible';
+  $('plate'+j).setAttribute('fill',chosen?'url(#copper)':'url(#steel)');
+  $('value'+j).setAttribute('fill',chosen?'#ffc46a':'#e0ece1');
+  $('value'+j).textContent=fmt(v);
+ }
+ $('bank').setAttribute('aria-label','Ranked logit offsets '+r.offsets.map(fmt).join(', ')+'. Selected rank '+rank);
+ $('mode').textContent=r.sampled==null?'Mode unknown':r.sampled?'Sampled':'Greedy';
+ $('scale').textContent='Travel 0 to −'+fmt(max);
+ $('rank').textContent='#'+rank;$('pos').textContent=r.position;
+ $('retained').textContent=r.retained??'—';
+ $('gap').textContent=r.margin===0?'Tie':fmt(r.margin);
+ const prob=Math.exp(r.chosen_logprob)*100;
+ $('prob').textContent=prob<.001?'<0.001%':prob.toFixed(3)+'%';
+ $('tip').textContent=rank>5?'The press chose rank '+rank+', outside the five slugs shown.':
+  r.margin===0?'The two leaders tie. The press chose rank '+rank+'.':
+  rank===1?'The highest-scoring candidate took the impression.':'Rank '+rank+' took the impression over the leading candidate.';
+ $('scrub').max=g.list.length;$('scrub').value=index+1;
+ $('step').textContent='Decision '+pad(r.step+1);
+ $('prev').disabled=!index;$('next').disabled=index===g.list.length-1;
+ $('tail').disabled=tracking||(!live&&index===g.list.length-1);
+ const reveal=$('ids').checked&&!demo;
+ $('table').innerHTML='<thead><tr><th>Rank</th><th>Offset</th><th>Selected</th>'+(reveal?'<th>Token ID</th>':'')+'</tr></thead><tbody>'+
+ r.offsets.map((v,j)=>'<tr><th scope="row">'+(j+1)+'</th><td>'+(v??'—')+'</td><td>'+(j+1===rank?'Yes':'')+'</td>'+(reveal?'<td>'+r.top5_ids[j]+'</td>':'')+'</tr>').join('')+'</tbody>';
+ $('more').textContent='Chosen log probability '+r.chosen_logprob+(reveal?' · selected ID '+r.token:'')+
+  (r.offsets[2]==null?' · This frame supplies only the first two offsets.':'')+(g.gaps?' · This request has gaps in its recorded steps.':'');
+ $('live').textContent='Decision '+(r.step+1)+', selected rank '+rank+', leader gap '+r.margin;
+ status();
+}
+function status(){
+ $('status').textContent=(demo?'Synthetic demo':live?(tracking?'Following':'Follow paused'):'Local replay')+
+  (selected()?' · '+selected().list.length+(selected().list.length===1?' frame':' frames'):' · Waiting for complete lines');
+}
+function stop(){
+ playing=false;clearTimeout(timer);$('play').textContent='▶ Play';
+}
+function seek(i){stop();tracking=false;render(i,true)}
+function play(){
+ if(!selected())return;
+ if(playing)return stop();
+ tracking=false;playing=true;$('play').textContent='Ⅱ Pause';
+ render(index===selected().list.length-1?0:index);
+ function tick(){
+  if(index>=selected().list.length-1)return stop();
+  render(index+1,true);timer=setTimeout(tick,900/+$('speed').value);
+ }
+ timer=setTimeout(tick,900/+$('speed').value);
+}
+function choose(id){
+ stop();current=id;tracking=live;$('ids').checked=false;$('ids').disabled=demo;
+ for(const b of ['play','prev','next','tail','scrub'])$(b).disabled=false;
+ render(tracking?selected().list.length-1:0);
+}
+function detach(){
+ live=false;tracking=false;epoch++;
+ $('follow').textContent=canFollow?'Follow file':'Reload file';
+ $('follow').setAttribute('aria-pressed','false');
+ status();
+}
+function reset(isDemo=false){
+ detach();stop();demo=isDemo;current=null;index=0;groups=new Map();
+ $('request').replaceChildren();$('error').textContent='';
+ $('paper').replaceChildren();$('bank').replaceChildren();$('table').replaceChildren();
+ for(const id of ['mode','scale','tip','step','more','live'])$(id).textContent='';
+ for(const id of ['rank','gap','prob','retained','pos'])$(id).textContent='—';
+ for(const id of ['play','prev','next','tail','scrub'])$(id).disabled=true;
+ $('bank').removeAttribute('aria-label');$('ids').checked=false;
+ press();for(let i=0;i<5;i++)$('slug'+i).style.visibility='hidden';status();
+}
+function add(key,r){
+ if(!groups.has(key)){
+  if(groups.size>=1000)throw Error();
+  groups.set(key,{list:[],scale:0,gaps:false});
+  // Use only an ordinal in the UI. The exact request string stays in memory.
+  $('request').add(new Option('Request '+pad(groups.size),String(groups.size-1)));
+ }
+ const g=groups.get(key),previous=g.list.at(-1);
+ if(previous&&(r.step<=previous.step||r.position-previous.position!==r.step-previous.step))throw Error();
+ if(previous&&r.step!==previous.step+1)g.gaps=true;
+ g.list.push(r);g.scale=Math.max(g.scale,-r.offsets.at(-1),r.margin);
+}
+function pick(key){
+ choose(key);$('request').selectedIndex=Array.from(groups.keys()).indexOf(key);
+}
+function example(){
+ reset(true);
+ const samples=[
+ [2,[0,-.384,-1.23,-1.81,-2.88],8],[1,[0,-1.26,-2.23,-2.42,-3.65],5],
+ [1,[0,-.014,-.26,-2.45,-3.78],6],[3,[0,-.12,-.24,-1.02,-2.31],9],
+ [1,[0,-2.46,-3.16,-3.51,-4],3],[2,[0,-.42,-.99,-1.26,-2.31],5],
+ [1,[0,-.82,-1.83,-2.15,-2.99],7],[4,[0,-.07,-.26,-.31,-.85],10],
+ [1,[0,-.66,-2.12,-3.1,-3.61],4],[2,[0,-.02,-1.4,-2.8,-3.75],6],
+ [1,[0,-.24,-.53,-.61,-1.9],8],[1,[0,-1.13,-1.61,-2.6,-2.83],5]
+ ];
+ samples.forEach(([rank,offsets,retained],step)=>add('example',{step,position:step+6,offsets,chosen_rank:rank,
+  chosen_logprob:offsets[rank-1]-Math.log(offsets.reduce((z,x)=>z+Math.exp(x),.35)),sampled:true,retained,margin:-offsets[1]}));
+ pick('example');
+}
+function parse(line){
+ // Legacy observe() reports use JSON integers. Quote the decimal request
+ // before parsing to keep all 64 bits even on browsers without JSON source.
+ const r=JSON.parse(line.replace(/("request"\s*:\s*)(\d+)(?=\s*[,}])/,'$1"$2"'));
+ const int=n=>Number.isSafeInteger(n)&&n>=0,token=n=>int(n)&&n<200058;
+ const offsets=r.top5_offsets;
+ if(!/^\d{1,20}$/.test(r.request)||typeof r.request!=='string'||BigInt(r.request)>18446744073709551615n||
+    !int(r.step)||!int(r.position)||r.step>r.position||!token(r.token)||
+    !int(r.chosen_rank)||r.chosen_rank<1||r.chosen_rank>200058||
+    !Number.isFinite(r.margin)||r.margin<0||!Number.isFinite(r.chosen_logprob)||r.chosen_logprob>0||
+    !Array.isArray(r.top5_ids)||r.top5_ids.length!==5||!r.top5_ids.every(token)||new Set(r.top5_ids).size!==5||
+    r.top5_ids.indexOf(r.token)!==(r.chosen_rank>5?-1:r.chosen_rank-1)||
+    (r.sampled!=null&&typeof r.sampled!=='boolean')||
+    (r.retained!=null&&(!int(r.retained)||r.retained<1||r.retained>200058))||
+    (offsets!=null&&(!Array.isArray(offsets)||offsets.length!==5||offsets[0]!==0||
+    !offsets.every((n,i)=>Number.isFinite(n)&&(!i||n<=offsets[i-1])))))throw Error();
+ const {step,position,chosen_rank,chosen_logprob,margin,sampled,retained,top5_ids,token:chosen}=r;
+ add(r.request,{step,position,chosen_rank,chosen_logprob,margin,sampled,retained,top5_ids,token:chosen,
+  offsets:offsets??[0,-margin,null,null,null]});
+}
+async function read(source,follow){
+ reset();live=follow;
+ const ticket=epoch;
+ let offset=0,count=0;
+ if(live){$('follow').textContent='Stop following';$('follow').setAttribute('aria-pressed','true');status()}
+ async function update(){
+  if(ticket!==epoch)return;
+  try{
+   const file=follow?await source.getFile():source;
+   if(ticket!==epoch)return;
+   if(file.size<offset||file.size>64*1024*1024)throw Error();
+   const before=selected()?.list.length??0;
+   if(file.size>offset){
+    const bytes=new Uint8Array(await file.slice(offset).arrayBuffer());
+    if(ticket!==epoch)return;
+    const end=follow?bytes.lastIndexOf(10)+1:bytes.length;
+    if(bytes.length-end>1024*1024)throw Error();
+    const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes.subarray(0,end));
+    for(const line of text.split('\n')){
+     if(!line.trim())continue;
+     if(++count>50000)throw Error();
+     parse(line);
+    }
+    offset+=end;
+   }
+   if(!groups.size&&!follow)throw Error();
+   if(groups.size&&!selected())pick(groups.keys().next().value);
+   else if(selected()&&before!==selected().list.length)render(tracking?selected().list.length-1:index,tracking);
+   if(follow)setTimeout(update,700);
+  }catch{
+   if(ticket!==epoch)return;
+   detach();
+   if(!selected()&&groups.size)pick(groups.keys().next().value);
+   else if(selected())render(index);
+   $('error').textContent='Reading stopped. Check permissions, file size, record order and JSONL format. Only complete valid frames are shown.';
+  }
+ }
+ await update();
+}
+$('request').onchange=e=>pick(Array.from(groups.keys())[e.target.selectedIndex]);
+$('open').onclick=()=>$('file').click();
+$('file').onchange=e=>{const f=e.target.files[0];if(f)read(f,false);e.target.value=''};
+$('follow').onclick=async()=>{
+ if(live){detach();if(selected())render(index);return}
+ if(!canFollow)return $('file').click();
+ try{const [file]=await window.showOpenFilePicker({multiple:false});read(file,true)}
+ catch(e){if(e.name!=='AbortError')$('error').textContent='File access unavailable. Use Open JSONL for a snapshot.'}
+};
+$('support').textContent=(canFollow?'Follow polls a user-selected append-only file locally.':'This browser lacks live file access. Reload the JSONL to replay an updated snapshot.')+' Limits per file are 64 MiB, 50,000 frames and 1,000 requests. Request labels follow first appearance. No text, token IDs or file contents leave this page.';
+$('ids').onchange=()=>{if(selected())render(index)};
+$('demo').onclick=example;
+$('prev').onclick=()=>seek(index-1);$('next').onclick=()=>seek(index+1);
+$('play').onclick=play;$('scrub').oninput=e=>seek(+e.target.value-1);
+$('tail').onclick=()=>{stop();tracking=live;render(selected().list.length-1,true)};
+$('paper').onclick=e=>{const b=e.target.closest('button');if(b)seek(+b.dataset.index)};
+window.addEventListener('resize',()=>{if(selected()){press();render(index)}});
+window.addEventListener('keydown',e=>{
+ if(!selected()||e.ctrlKey||e.altKey||e.metaKey||e.target.matches('input,select,textarea,[contenteditable]'))return;
+ if(e.key===' '&&!e.target.matches('button,summary'))play();
+ else if(e.key==='ArrowLeft')seek(index-1);
+ else if(e.key==='ArrowRight')seek(index+1);
+ else if(e.key==='End')$('tail').click();
+ else return;
+ e.preventDefault();
+});
+example();
+</script></body></html>

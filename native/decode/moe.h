@@ -24,3 +24,9 @@ void ink_moe(const std::unordered_map<std::string, void*>& weights, int layer,
 void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int layer,
                   const void *x0, const void *x1, void *y0, void *y1,
                   void *scratch, cudaStream_t stream);
+
+// Contiguous BF16[token][2304] input/output, 8 MiB scratch. One block
+// of consecutive tokens from a single request, all at the same visit.
+inline constexpr int InkPromptRows = 32;
+void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int layer,
+                   const void *x, void *y, void *scratch, cudaStream_t stream);

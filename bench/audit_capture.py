@@ -74,14 +74,14 @@ def identity(m):
 
 
 def audit(folder, ids, steps=None):
-    require(0 < len(ids) < 32768 and all(type(t) is int and 0 <= t < VOCAB for t in ids),
+    require(0 < len(ids) < 65536 and all(type(t) is int and 0 <= t < VOCAB for t in ids),
             'invalid prompt IDs')
     receipt = folder / 'complete.json'
     require(receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size <= 4096,
             'missing or invalid completion receipt')
     summary = json.loads(receipt.read_text(encoding='utf-8'), object_pairs_hook=unique)
     n = summary.get('steps') if type(summary) is dict else None
-    require(type(n) is int and 1 <= n <= 32768 - len(ids), 'invalid step count')
+    require(type(n) is int and 1 <= n <= 65536 - len(ids), 'invalid step count')
     source = None
     if 'source' in summary:
         source = summary.pop('source')
@@ -94,7 +94,7 @@ def audit(folder, ids, steps=None):
                 steps in (None, source['requested_steps']), 'requested steps differ')
         steps = source['requested_steps']
     if steps is not None:
-        require(n <= steps <= 32768 - len(ids), 'invalid requested limit or excess rows')
+        require(n <= steps <= 65536 - len(ids), 'invalid requested limit or excess rows')
     require(sum(1 for _ in folder.iterdir()) == n + 1, 'missing, extra or partial files')
     prefix = hashlib.sha256(struct.pack(f'<{len(ids)}I', *ids))
     output = hashlib.sha256()

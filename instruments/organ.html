@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src blob:; base-uri 'none'; form-action 'none'">
+<title>Differential Organ · Trepannink</title>
+<style>
+:root{color-scheme:dark;--paper:#f4f4ec;--ground:#101e1c;--dim:#a9bdb6;--line:#405650;--mint:#98dcc5;--red:#ff927f;--mono:"Space Mono","Cascadia Mono",Consolas,monospace;--serif:"Source Serif 4",Georgia,serif}
+*{box-sizing:border-box}
+body{background:radial-gradient(ellipse at 48% 20%,#1b302b 0%,#101e1c 65%,#0d1918);min-height:100vh;color:var(--paper);margin:0;font:14px/1.4 var(--mono)}
+main{max-width:1400px;margin:auto;padding:clamp(18px,2.7vw,42px) clamp(20px,5vw,80px)}
+header,nav,.flex,.keyrow,.line,summary{display:flex;align-items:center;gap:12px}
+header,.line,summary{justify-content:space-between}
+header{margin-bottom:24px;align-items:end}
+h1,h2,p{margin:0}h1{font:normal clamp(40px,4.7vw,74px)/1 var(--serif);letter-spacing:-.048em;margin-top:11px}
+h1 em{font-weight:400}h2{font:normal 26px var(--serif)}
+.caps,.tag,summary,.read small{font-size:12px;text-transform:uppercase;letter-spacing:.14em;color:var(--dim);font-weight:normal}
+.tag{display:flex;align-items:center;gap:14px;color:var(--mint);font-weight:bold}
+.tag svg{width:42px;height:18px}
+.status{margin-left:auto;display:flex;flex-wrap:wrap;gap:10px;justify-content:flex-end}
+button,select{cursor:pointer;font:inherit;color:inherit;border:1px solid #59716a;padding:9px 15px;border-radius:4px;background:#162724;display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:40px;white-space:nowrap}
+button svg{width:17px;height:17px}
+button:is(:hover,:focus-visible):enabled,select:hover{background:#29433d;border-color:var(--mint)}
+button[aria-pressed=true],.solid{color:#101e1c;background:var(--mint);border-color:var(--mint)}
+button[aria-pressed=true]:enabled:hover,.solid:enabled:hover{background:#c6efdf}
+:focus-visible{outline:2px solid #ffc46a;outline-offset:4px}
+button:disabled{opacity:.4;cursor:default}
+.tapehead{padding:12px 0 8px;border-top:1px solid var(--line)}
+.match{color:var(--mint);letter-spacing:.04em}
+#tape{background:#0b1917;border-block:1px solid #59716a;display:flex;position:relative;box-shadow:inset 0 3px 8px #0005}
+.ab{width:42px;flex:none;align-self:end;line-height:19px;padding:0 0 8px;text-align:center;color:var(--dim)}
+#cells{display:flex;flex:1;min-width:0}
+#cells button{flex:1 1 0;min-width:0;position:relative;padding:7px 0 9px;flex-direction:column;gap:5px;color:var(--dim);border:0;border-left:1px solid #435a535e;border-radius:0;background:transparent;font-size:12px;line-height:1}
+#cells button:before,#cells button:after{content:"";position:absolute;bottom:17px;left:0;right:0;height:1px;background:#526b645f}
+#cells button:before{bottom:36px}
+#cells button[aria-current=true]{background:#98dcc515;outline:1px solid var(--mint);outline-offset:-1px;color:var(--paper)}
+#cells button:hover{background:#98dcc51c}
+#cells b{margin-bottom:4px;font-weight:normal}
+#cells i{height:14px;width:min(32%,24px);background:currentColor;z-index:1;clip-path:polygon(11% 11%,89% 11%,100% 50%,89% 89%,11% 89%,0 50%)}
+#cells button[aria-current=true] i{color:var(--mint)}
+#cells .edit b:after{content:"";border:5px solid transparent;border-top:7px solid var(--red);position:absolute;top:9px;margin-left:5px}
+#cells .different i:last-child{transform:translateX(75%);color:var(--red)}
+#cells .different i:first-of-type{transform:translateX(-75%);color:var(--red)}
+.dials{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0 22px}
+.dials button{display:flex;flex-direction:column;gap:0;background:none!important;border:0;padding:0;margin:auto;width:100%;color:var(--accent)}
+.dials button:hover .label,.dials button[aria-pressed=true] .label{text-decoration:underline;text-underline-offset:5px}
+.dials .label{font:14px var(--mono);letter-spacing:.16em;display:flex;gap:12px;align-items:center}
+.dials .label:before,.dials .label:after{content:"";width:28px;height:1px;background:currentColor;opacity:.65}
+.dials svg{width:100%;height:auto;max-width:340px}
+.dials strong{font:normal clamp(17px,2.3vw,35px)/1.15 var(--mono);letter-spacing:.025em;margin-top:4px}
+.dials .off{opacity:.25}.red{color:var(--red)}
+.read{display:grid;grid-template-columns:1fr 1.2fr 1.35fr;gap:20px;padding:17px 0;border-block:1px solid var(--line)}
+.read>div+div{border-left:1px solid var(--line);padding-left:clamp(15px,3vw,48px)}
+.read span{font-size:clamp(17px,1.7vw,25px);white-space:nowrap}
+.read span small{text-transform:none;letter-spacing:0;font-size:16px}
+.read .flex{margin-top:4px}
+.ruler{flex:1;height:18px;border-block:1px solid #526b64;position:relative;background:repeating-linear-gradient(90deg,#748b82 0 1px,transparent 1px 10%) center/100% 6px no-repeat}
+.ruler i{position:absolute;top:-2px;bottom:-2px;width:3px;background:var(--mint)}
+#caption{font:normal clamp(18px,1.45vw,23px)/1.45 var(--serif);padding:12px 0;min-height:54px}
+nav{padding:13px 0;border-block:1px solid var(--line)}
+nav button{min-width:44px;padding:10px}#play{min-width:94px}
+input{accent-color:var(--mint);cursor:pointer}
+#scrub{flex:1;min-width:40px;margin:0 12px}
+#record svg{color:var(--red)}
+.foot{margin:14px 0;display:flex;flex-wrap:wrap;gap:8px 22px;font-size:13px;color:var(--dim)}
+.foot span:last-child{margin-left:auto}
+details{border-block:1px solid var(--line)}
+summary{padding:14px 0;color:var(--paper);cursor:pointer}
+summary:after{content:"+";font-size:22px}details[open] summary:after{content:"−"}
+.keyrow{flex-wrap:wrap;margin:16px 0}
+kbd{color:var(--mint);font:inherit}
+.columns{display:grid;grid-template-columns:1fr 1fr;gap:32px;margin:24px 0}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
+td,th{padding:8px 4px;border-bottom:1px solid var(--line);text-align:right;overflow-wrap:anywhere;font-weight:normal}
+th:first-child{text-align:left}th,.note{color:var(--dim)}
+.note{line-height:1.65;margin:12px 0;max-width:80ch}
+td{position:relative}td i{position:absolute;bottom:0;height:3px;background:var(--mint)}
+dialog{width:min(94vw,540px);color:var(--paper);background:#152824;border:1px solid var(--line);padding:24px}
+dialog::backdrop{background:#050d0bca}
+dialog input[type=number]{width:86px;padding:8px;font:inherit;color:inherit;background:#0f1e1b;border:1px solid var(--line)}
+dialog .keyrow{gap:10px}
+.sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+[hidden]{display:none!important}
+#exit{position:fixed;right:16px;bottom:16px;opacity:.15}
+#exit:hover,#exit:focus{opacity:1}
+.perform .hide,.perform details,.perform nav,.perform .status{display:none}
+.perform .dials button{pointer-events:none}
+@media(min-width:921px) and (max-height:1000px){
+ main{padding-top:22px}header{margin-bottom:16px}
+ .dials{margin:12px 0 15px}.dials svg{max-width:clamp(210px,35vh,330px)}
+ .read{padding:11px 0}nav{padding:9px 0}
+ #caption{padding:10px 0;min-height:48px}.foot{margin:10px 0}
+}
+@media(max-width:920px){
+ main{padding:22px}header{align-items:start;flex-direction:column;gap:16px;margin-bottom:18px}
+ .status{margin:0;justify-content:start}nav{flex-wrap:wrap;gap:8px}
+ .read{gap:8px}.read>div+div{padding-left:10px}.read small,.caps{font-size:11px;letter-spacing:.075em}
+ .dials{gap:5px}.dials .label{font-size:12px}
+ .columns{grid-template-columns:1fr}.foot span:last-child{margin-left:0}
+}
+@media(max-width:670px){
+ body{font-size:13px}main{padding:16px}h1{font-size:clamp(30px,9.6vw,54px)}
+ .tag{font-size:10px;gap:9px}.status{gap:7px}button,select{padding:8px 10px}
+ .dials{margin:18px -6px}.dials .label{letter-spacing:.05em;gap:5px;font-size:11px}
+ .dials .label:before,.dials .label:after{width:10px}.dials strong{font-size:clamp(13px,3.7vw,20px)}
+ #cells button{font-size:10px}.ab{width:22px}#cells .edit b:after{top:0;left:48%;margin:0;border-width:3px}
+ .read{grid-template-columns:1fr 1.6fr;gap:12px}
+ .read>div:last-child{grid-column:1/-1;border:0;border-top:1px solid var(--line);padding:10px 0 0;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap}
+ .read span small{font-size:13px}.read .flex{gap:6px}
+ #scrub{flex-basis:100%;order:-1;margin:5px 0 14px}#play{min-width:62px}nav button,nav select{padding:8px;min-width:30px}
+ nav{justify-content:space-between;gap:7px 4px}#record{flex:none;min-width:max-content}
+ #loop svg,#record svg,#play svg{display:none}nav{font-size:12px}#play{min-width:52px}nav button,nav select{padding:6px}
+ .foot{font-size:12px;gap:4px 12px}.match{font-size:11px}#caption{font-size:17px}
+ .read small,.caps,summary{font-size:10px}.note{font-size:12px}
+ .keyrow{gap:6px}#all{font-size:11px}#all :is(td,th){padding:7px 2px}
+}
+</style></head>
+<body><main>
+<header><div>
+<div class="tag"><svg viewBox="0 0 42 18" fill="none" stroke-width="1.7" aria-hidden="true"><circle cx="9" cy="9" r="8" stroke="#98dcc5"/><circle cx="21" cy="9" r="8" stroke="#ffc46a"/><circle cx="33" cy="9" r="8" stroke="#bbbcff"/></svg>Trepannink &nbsp; / &nbsp; Instrument 01</div>
+<h1>Differential <em>Organ</em></h1></div>
+<div class="status"><button id="load">Open comparison</button><button id="perform">Perform</button></div>
+<input id="file" type="file" hidden accept=".json,.html,application/json,text/html"></header>
+<div class="line tapehead"><span class="caps">Decision tape</span><span class="match" id="match"></span></div>
+<div id="tape"><div class="ab">A<br>B</div><div id="cells"></div></div>
+<div class="dials" id="dials" role="group" aria-label="Isolate a pass. Press again to show all."></div>
+<div class="read">
+<div><small>Decision</small><div class="flex"><span id="position"></span></div></div>
+<div><small>Total variation</small><div class="flex"><span id="tv"></span><div class="ruler" aria-hidden="true"><i id="needle"></i></div></div></div>
+<div><small>Winning gap</small><div class="flex"><span id="gap"></span></div></div>
+</div>
+<p id="caption"></p>
+<nav aria-label="Decision time">
+<button id="prev" title="Previous decision (←)" aria-label="Previous decision"></button>
+<button id="play" class="solid"></button>
+<button id="next" title="Next decision (→)" aria-label="Next decision"></button>
+<input type="range" min="1" id="scrub" aria-label="Decision">
+<select id="speed" aria-label="Playback speed"><option value=".5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select>
+<button id="loop" aria-pressed="false" title="Loop playback">Loop</button>
+<button id="record">Export</button>
+</nav>
+<div class="foot"><span id="source"></span><span>Decision time</span><span id="scales"></span></div>
+<details id="inspect"><summary>Inspect measurements &amp; shortcuts</summary>
+<div class="keyrow">
+<button id="first"><kbd>D</kbd> Internal change</button><button id="split"><kbd>T</kbd> Choice split</button>
+<button id="back"><kbd>⇧ ←</kbd> Previous change</button><button id="ahead"><kbd>⇧ →</kbd> Next change</button>
+<button id="mark"><kbd>R</kbd> Mark range</button><button id="example">Restore example</button>
+</div>
+<p class="note">Space plays or pauses. Use ← and → for one decision, 1–3 to isolate a pass, or Escape to exit performance. The opening area shows the RMS difference at each pass endpoint on a shared scale. Hatching marks missing data.</p>
+<div class="columns"><section><h2>Endpoint differences</h2><table id="metrics" aria-label="Precise endpoint values"></table><p id="provenance" class="note"></p></section>
+<section><h2>Candidate comparison</h2><table id="candidates" aria-label="Candidate logits and gaps"></table><p class="note" id="candidateNote"></p></section></div>
+<h2>Shared input history</h2>
+<table id="all" aria-label="All measured decisions"></table>
+<p class="note">Total variation is half the summed absolute difference between both full softmax distributions. The winning gap compares each arm’s highest score with its own runner-up. A zero gap indicates a tie. Missing measurements appear as dashes.</p>
+</details>
+<div id="live" class="sr" role="status"></div><p role="alert" id="notice"></p>
+<button id="exit" hidden>Exit · Esc</button>
+<dialog id="exports" aria-labelledby="exportTitle">
+<div class="line"><h2 id="exportTitle">Silent recording</h2><button id="close" aria-label="Close">×</button></div>
+<p class="note">Redacted exports omit token IDs, raw scores, run labels, prompts and file metadata. Treat aggregate results as private until cleared.</p>
+<div class="keyrow"><label>From <input type="number" id="from" min="1"></label><label>To <input type="number" id="to" min="1"></label></div>
+<label><input type="checkbox" id="captions" checked> Include captions during performance and export</label>
+<div class="keyrow"><button id="still">SVG still</button><button id="frames">PNG sequence</button><button id="film">WebM</button><button id="cue">Cue sheet</button></div>
+<p class="note">The still uses the current decision. The PNG ZIP contains one 1920 × 1080 frame per decision. WebM uses the selected speed and a longer hold at the edit. All exports show all three passes.</p>
+<p role="status" id="progress"></p><button id="cancel" hidden>Cancel</button>
+</dialog>
+<noscript>This offline instrument needs JavaScript for playback.</noscript>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const palette=['#98dcc5','#ffc46a','#bbbcff'], ink='#f4f4ec', muted='#a9bdb6', red='#ff927f';
+const pad=x=>String(x).padStart(2,'0');
+const fmt=x=>x==null?'—':x!==0&&(Math.abs(x)<.000005||Math.abs(x)>999)?x.toExponential(2):x.toFixed(5);
+const exact=x=>x==null?'—':String(x);
+const icons={
+  prev:'M5 4v16M19 5L9 12l10 7z',next:'M19 4v16M5 5l10 7-10 7z',
+  play:'M6 4l13 8-13 8z',pause:'M7 4v16M17 4v16',
+  loop:'M5 6h13l-3-3m3 3-3 3M19 18H6l3 3m-3-3 3-3M3 9v5m18-4v5',
+  load:'M4 18v3h16v-3M12 16V3m-5 5 5-5 5 5',perform:'M3 9V3h6m6 0h6v6m0 6v6h-6m-6 0H3v-6'
+};
+const icon=k=>'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="'+(k==='pause'?4:2)+'" stroke-linejoin="round" aria-hidden="true"><path d="'+icons[k]+'"/></svg>';
+for(const k of ['prev','next','loop','load','perform']) $(k).insertAdjacentHTML('afterbegin',icon(k));
+$('record').insertAdjacentHTML('afterbegin','<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="5" fill="currentColor"/></svg>');
+// Published synthetic comparison, rounded as reported in bench/native-results.md.
+const example=[[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,1.00006,.56755,.02225],
+ [0,0,.27928,.01440],[0,0,.17946,.01321],[0,0,.19168,.00895],[0,0,.17264,.00666]]
+ .map((r,i)=>({rms:r.slice(0,3),tv:r[3],same:true,gaps:i===3?[.08505,.04350]:[null,null],edit:i===3?2:null}));
+let rows,index,demo,peak,tvScale,choice,change,solo=-1,looping=false,playing=false,timer,mark=null;
+const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+
+// Each blade spans 30 degrees. Its inner edge follows the same measured
+// radius, so the illuminated area, not the diameter, encodes RMS.
+function dial(pass,rms,edit){
+ const c=palette[pass],id='p'+pass, r=rms==null?0:107*Math.sqrt(Math.min(1,rms/peak));
+ const turn=(n,f)=>Array.from({length:n},(_,i)=>'<g transform="rotate('+360*i/n+')">'+f(i)+'</g>').join('');
+ const point=(a,b)=>[Math.sin(a*Math.PI/180)*b,-Math.cos(a*Math.PI/180)*b].map(x=>x.toFixed(3)).join(' ');
+ const angle=44-32*r/107;
+ const a=point(0,r),b=point(angle,117),d=point(30,r),e=point(angle+30,117);
+ const p=point(angle*.42,(r+117)/2),q=point(angle*.42+30,(r+117)/2);
+ const pattern=['M0 2H8','M-2 2L2 -2M0 8L8 0M6 10L10 6','M2 0V8M6 0V8'][pass];
+ return `<g transform="translate(165 165)">
+ <defs>
+ <linearGradient id="${id}rim" x1=".12" y1="0" x2=".85" y2="1">
+ <stop stop-color="#739087"/><stop offset=".15" stop-color="#394e48"/><stop offset=".45" stop-color="#182724"/><stop offset=".75" stop-color="#10201e"/><stop offset="1" stop-color="#51675e"/></linearGradient>
+ <linearGradient id="${id}blade" x1=".15" y1="0" x2=".85" y2=".8"><stop stop-color="#4d645e"/><stop offset=".55" stop-color="#2b413b"/><stop offset="1" stop-color="#192a27"/></linearGradient>
+ <radialGradient id="${id}light"><stop stop-color="${c}"/><stop offset=".8" stop-color="${c}"/><stop offset="1" stop-color="${c}" stop-opacity=".78"/></radialGradient>
+ <pattern id="${id}pattern" patternUnits="userSpaceOnUse" width="8" height="8"><path d="${pattern}" stroke="#0b1715" opacity=".2"/></pattern>
+ <pattern id="${id}missing" patternUnits="userSpaceOnUse" width="8" height="8"><path d="M0 8L8 0" stroke="#71847c"/></pattern>
+ </defs>
+ <circle r="157" cy="3" fill="#06100e" stroke="#384d47"/>
+ <circle r="156" fill="url(#${id}rim)" stroke="#738981"/>
+ <circle r="152" fill="#142420" stroke="#06100e" stroke-width="2"/>
+ <circle r="148" fill="none" stroke="#768e84" stroke-width=".7"/>
+ ${turn(120,i=>`<path d="M0 -145v${i%10===0?13:i%5===0?10:5}" stroke="${i%10===0?c:'#849890'}" stroke-width="${i%5===0?1.7:.85}"/>`)}
+ <circle r="128" fill="url(#${id}rim)" stroke="#070f0e" stroke-width="2"/>
+ <circle r="124" fill="#0b1513" stroke="#869790"/>
+ <circle r="120" fill="#253530" stroke="#405751"/>
+ ${turn(12,()=>`<path d="M${a} Q${p} ${b} A117 117 0 0 1 ${e} Q${q} ${d} A${r} ${r} 0 0 0 ${a}Z" fill="url(#${id}blade)" stroke="#081513" stroke-width="1.15"/><path d="M${a} Q${p} ${b}" fill="none" stroke="#9ab9ad" stroke-opacity=".42" transform="translate(1 -.7)" stroke-width=".85"/>`)}
+ ${r?`<circle r="${r}" fill="url(#${id}light)" stroke="#0b1513" stroke-width="1.5"/><circle r="${r}" fill="url(#${id}pattern)"/>`:''}
+ <circle r="117" fill="none" stroke="#0b1412" stroke-width="4"/>
+ <circle r="115" fill="none" stroke="#0c1513" stroke-opacity=".56" stroke-width="3"/>
+ ${rms==null?`<circle r="114" fill="#13221f"/><circle r="114" fill="url(#${id}missing)"/><rect x="-84" y="-18" width="168" height="36" fill="#101e1c"/><text text-anchor="middle" y="6" font-family="monospace" font-size="19" fill="${ink}">No capture</text>`:''}
+ ${edit?`<path d="M-9 -162H9L0 -143Z" fill="${red}" stroke="#101e1c"/>`:''}
+ ${rms>peak?'<text y="6" fill="#101e1c" text-anchor="middle">OVER</text>':''}
+ </g>`;
+}
+function load(data,isExample=false){
+ stop();rows=data;demo=isExample;solo=-1;mark=null;
+ choice=rows.findIndex(r=>r.same===false);
+ change=rows.findIndex(r=>r.tv>0||r.rms.some(x=>x>0));
+ peak=rows.reduce((m,r)=>Math.max(m,...r.rms),0)||1;
+ tvScale=rows.reduce((m,r)=>Math.max(m,r.tv),0)||1;
+ index=Math.max(0,choice<0?change:choice);
+ $('from').value=1;
+ $('to').value=$('from').max=$('to').max=$('scrub').max=rows.length;
+ $('split').disabled=choice<0;$('first').disabled=change<0;
+ $('example').disabled=demo;
+ $('notice').textContent='';
+ $('source').textContent=demo?'TML-d24  /  Greedy  /  Published example':'Local comparison  /  Greedy';
+ $('scales').textContent='Area · RMS 0–'+fmt(peak)+'   /   TV 0–'+fmt(tvScale);
+ $('match').textContent=choice<0?rows.length+' / '+rows.length+' choices agree':'Split at '+pad(choice+1);
+ $('match').style.color=choice<0?palette[0]:red;
+ $('dials').innerHTML=palette.map((c,j)=>`<button style="--accent:${c}" aria-label="Isolate pass ${j+1}" title="Isolate pass ${j+1}"><svg viewBox="0 0 330 330" aria-hidden="true"></svg><span class="label">PASS 0${j+1}</span><strong></strong></button>`).join('');
+ Array.from($('dials').children).forEach((b,j)=>b.onclick=()=>isolate(j));
+ $('provenance').textContent=demo?'Published synthetic fork · bench/native-results.md. On decision four, arm B added one to each of 2,304 coordinates after pass two. A remained unchanged. Values use the published precision.':'Local comparison report. Imported summary values have not been independently audited here. Only decisions with matching input histories are retained, including the first split.';
+ table('all',['Step','Pass 1','Pass 2','Pass 3','TV','Choice'],rows.map((r,i)=>[i+1,...r.rms.map(exact),exact(r.tv),r.same?'Same':'Split']));
+ show(index);
+}
+function table(id,headers,content){
+ $(id).innerHTML='<thead><tr>'+headers.map(h=>'<th scope="col">'+h+'</th>').join('')+'</tr></thead><tbody>'+
+ content.map(row=>'<tr>'+row.map((x,j)=>j?'<td>'+x+'</td>':'<th scope="row">'+x+'</th>').join('')+'</tr>').join('')+'</tbody>';
+}
+function caption(i){
+ const r=rows[i];
+ if(!r.same)return 'The choices diverge here. Later decisions would have different input histories.';
+ if(demo){
+  if(i<3)return 'Both runs agree on every measured endpoint and on the next choice.';
+  if(i===3)return 'At decision four, arm B adds one to every coordinate after pass two. The choice stays the same.';
+  if(i===7)return 'Eight identical choices. A difference remains in the third pass through the final decision.';
+  return i===6?'The third-pass difference rises slightly. Both runs still choose the same token.':'Only the third pass still differs. Both runs choose the same token.';
+ }
+ return r.rms.some(x=>x>0)||r.tv>0?'The choices agree despite a measurable internal difference.':'The choices agree on this shared input history.';
+}
+function tape(){
+ const span=Math.max(4,Math.floor($('cells').clientWidth/37)),start=Math.max(0,Math.min(index-Math.floor(span/2),rows.length-span));
+ const active=document.activeElement.parentNode===$('cells');
+ $('cells').innerHTML=rows.slice(start,start+span).map((r,n)=>{
+  const i=start+n;
+  return `<button data-i="${i}" class="${r.edit?'edit ':''}${r.same?'':'different'}" aria-current="${i===index}" aria-label="Decision ${i+1}, ${r.same?'agreed':'split'}${r.edit?', edited':''}"><b>${pad(i+1)}</b><i></i><i></i></button>`
+ }).join('');
+ if(active)$('cells').querySelector('[aria-current=true]').focus({preventScroll:true});
+}
+function show(i){
+ index=Math.max(0,Math.min(rows.length-1,i));const r=rows[index];
+ tape();
+ $('position').innerHTML=pad(index+1)+' <small>/ '+pad(rows.length)+'</small>';
+ $('tv').textContent=fmt(r.tv);
+ $('needle').hidden=r.tv==null;
+ $('needle').style.left=(100*r.tv/tvScale)+'%';
+ $('gap').innerHTML='<small>A</small> '+fmt(r.gaps[0])+' <small>→ B</small> '+fmt(r.gaps[1]);
+ $('caption').textContent=caption(index);
+ $('scrub').value=index+1;$('prev').disabled=index===0;$('next').disabled=index===rows.length-1;
+ Array.from($('dials').children).forEach((b,j)=>{
+  const s=b.querySelector('svg');
+  const key=r.rms[j]+'-'+r.edit;
+  if(s.dataset.key!==key){
+   s.dataset.key=key;s.innerHTML=dial(j,r.rms[j],r.edit===j+1);
+   if(playing&&!reduced.matches)s.animate([{opacity:.75},{opacity:1}],{duration:180,delay:j*50,fill:'backwards'});
+  }
+  b.querySelector('strong').textContent=fmt(r.rms[j]);
+  b.setAttribute('aria-label','Isolate pass '+(j+1)+', RMS '+(r.rms[j]??'unavailable'));
+  b.classList.toggle('off',solo!==-1&&solo!==j);
+  b.setAttribute('aria-pressed',solo===j);
+ });
+ $('live').textContent='Decision '+(index+1)+'. '+(r.same?'Choices agree.':'Choices split.')+' RMS '+r.rms.map(fmt).join(', ')+'. Total variation '+fmt(r.tv);
+ table('metrics',['Pass','RMS','Cosine'],r.rms.map((x,j)=>[j+1,exact(x),exact(r.cos?.[j])]));
+ const scores=r.scores;
+ const extra=[];
+ if(scores){
+  const ref=scores[0][0], dist=Math.max(...scores.flat().map(x=>Math.abs(x-ref)))||1;
+  for(let j=0;j<2;j++)extra.push(['Row '+(j+1),...scores.map(s=>{
+    const offset=48*(s[j]-ref)/dist;
+    return exact(s[j])+'<i style="left:'+(50+Math.min(offset,0))+'%;width:'+Math.abs(offset)+'%"></i>';
+  })]);
+  extra.push(['Signed margin',...scores.map(s=>exact(s[0]-s[1]))]);
+ }
+ if(r.ties)extra.push(['Tied winners',...r.ties]);
+ table('candidates',['Measure','Arm A','Arm B'],[...extra,['Winning gap',...r.gaps.map(exact)],['TV',exact(r.tv),'']]);
+ $('candidateNote').textContent=scores?'Softcapped logits. Bars show signed distance from A’s first score, with zero at center. '+(r.same?'Row two is the closer runner-up.':'The rows follow the winners of A and B.'):'Individual candidate scores were not supplied.';
+}
+function isolate(j){solo=solo===j?-1:j;show(index)}
+function seek(i){stop();show(i)}
+function stop(){
+ playing=false;clearTimeout(timer);
+ $('play').innerHTML=icon('play')+' Play';
+}
+function hold(i){return (rows[i].edit?2400:1200)/Number($('speed').value)}
+function play(){
+ if(playing)return stop();
+ if(index===rows.length-1)show(0);
+ playing=true;$('play').innerHTML=icon('pause')+' Pause';
+ function advance(){
+   if(index===rows.length-1&&!looping)return stop();
+   show((index+1)%rows.length);
+   timer=setTimeout(advance,hold(index));
+ }
+ timer=setTimeout(advance,hold(index));
+}
+function jump(dir){
+ const key=r=>[r.same,r.tv,...r.rms,...r.gaps].join('|');
+ for(let i=index+dir;rows[i];i+=dir)if(key(rows[i])!==key(rows[index]))return seek(i);
+}
+function perform(on){
+ stop();document.body.classList.toggle('perform',on);$('exit').hidden=!on;
+ $('caption').hidden=on&&!$('captions').checked;
+ if(on){solo=-1;show(0);play();$('exit').focus({preventScroll:true})}
+}
+function markRange(){
+ stop();
+ if(mark==null){mark=index;$('notice').textContent='Range starts at '+(index+1)+'. Move to another decision and press R again.'}
+ else{
+  $('from').value=Math.min(mark,index)+1;$('to').value=Math.max(mark,index)+1;mark=null;
+  $('notice').textContent='';$('record').click();
+ }
+}
+$('perform').onclick=()=>perform(true);$('exit').onclick=()=>perform(false);
+$('prev').onclick=()=>seek(index-1);$('next').onclick=()=>seek(index+1);
+$('cells').onclick=e=>{const b=e.target.closest('button');if(b)seek(+b.dataset.i)};
+$('scrub').oninput=e=>seek(+e.target.value-1);
+$('loop').onclick=()=>$('loop').setAttribute('aria-pressed',looping=!looping);
+$('play').onclick=play;
+$('first').onclick=()=>seek(change);$('split').onclick=()=>seek(choice);
+$('back').onclick=()=>jump(-1);$('ahead').onclick=()=>jump(1);
+$('mark').onclick=markRange;$('example').onclick=()=>load(example,true);
+window.addEventListener('resize',tape);
+window.addEventListener('keydown',e=>{
+ if($('exports').open||e.altKey||e.ctrlKey||e.metaKey||e.target.matches('input,select,textarea,[contenteditable]'))return;
+ const k=e.key.toLowerCase();
+ if(k===' '&&e.target.matches('button')&&$('exit').hidden)return;
+ if(k===' ')play();
+ else if(k==='escape')perform(false);
+ else if(k==='arrowleft'||k==='arrowright'){
+  const dir=k==='arrowleft'?-1:1;e.shiftKey?jump(dir):seek(index+dir)
+ }else if(['1','2','3'].includes(k))isolate(+k-1);
+ else if(k==='d'&&change>=0)seek(change);
+ else if(k==='t'&&choice>=0)seek(choice);
+ else if(k==='r')markRange();
+ else return;
+ e.preventDefault();
+});
+// Read only JSON. Even an HTML report is treated strictly as inert text.
+function parseReport(text){
+ const payload=text.trimStart().startsWith('<')?text.match(/const d=(\{[^\n]*\}), el=id=>/)?.[1]:text;
+ const d=JSON.parse(payload);
+ const valid=b=>{if(!b)throw Error()};
+ const vector=(a,n,check)=>Array.isArray(a)&&a.length===n&&a.every(check);
+ const metric=x=>x===null||Number.isFinite(x)&&x>=0;
+ const id=x=>Number.isSafeInteger(x)&&x>=0;
+ valid(Array.isArray(d.rows)&&d.rows.length>0&&d.rows.length<=10000);
+ const result=[];
+ for(const [i,r] of d.rows.entries()){
+  if(r.same_input_prefix===false)break;
+  valid(vector(r.winners,2,id)&&vector(r.passes,3,p=>p===null||vector(p,2,x=>x===null||Number.isFinite(x))&&metric(p[1])));
+  valid(metric(r.tv)&&r.tv<=1);
+  valid(r.gaps==null||vector(r.gaps,2,metric));
+  valid(r.scores==null||vector(r.scores,2,s=>vector(s,2,Number.isFinite)));
+  valid(r.ties==null||vector(r.ties,2,id));
+  const same=r.winners[0]===r.winners[1];
+  result.push({rms:r.passes.map(p=>p?.[1]??null),cos:r.passes.map(p=>p?.[0]??null),
+   tv:r.tv,same,scores:r.scores,ties:r.ties,gaps:r.gaps??[null,null],edit:d.demo===true&&i===3?2:null});
+  if(!same)break;
+ }
+ valid(result.length);return result;
+}
+$('load').onclick=()=>{stop();$('file').click()};
+$('file').onchange=async e=>{
+ const file=e.target.files[0];if(!file)return;
+ try{
+  if(file.size>16*1024*1024)throw Error();
+  load(parseReport(await file.text()));
+ }catch{$('notice').textContent='Could not open this comparison. Choose a bench/compare.py report or its JSON payload up to 16 MiB.'}
+ e.target.value='';
+};
+function still(i){
+ const r=rows[i];
+ const label=(x,y,s,size=25,color=ink,anchor='start',font='Consolas,monospace')=>
+  `<text x="${x}" y="${y}" text-anchor="${anchor}" fill="${color}" font-size="${size}" font-family="${font}">${s}</text>`;
+ const n=Math.min(32,rows.length),start=Math.max(0,Math.min(i-16,rows.length-n)),w=1650/n;
+ let s='<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080"><rect width="1920" height="1080" fill="#101e1c"/>';
+ s+=label(90,69,'TREPANNINK   /   INSTRUMENT 01',22,palette[0])+label(88,150,'Differential Organ',76,ink,'start','Georgia,serif');
+ s+=label(1830,69,demo?'TML-d24   /   GREEDY':'LOCAL COMPARISON',22,muted,'end');
+ s+=label(1830,140,'DECISION  '+pad(i+1)+' / '+pad(rows.length),34,ink,'end');
+ s+='<rect x="90" y="185" width="1740" height="98" fill="#0b1917"/>'+label(114,237,'A',20)+label(114,267,'B',20);
+ rows.slice(start,start+n).forEach((row,j)=>{
+  const x=164+j*w,c=j+start===i?palette[0]:muted;
+  if(j+start===i)s+=`<rect x="${x}" y="186" width="${w}" height="96" stroke="${c}" stroke-width="2" fill="#1d3731"/>`;
+  s+=label(x+w/2,211,pad(start+j+1),rows.length>999?15:19,row.edit?red:c,'middle');
+  for(let t=0;t<2;t++)s+=`<rect x="${x+w/2-10+(row.same?0:t?12:-12)}" y="${223+t*30}" width="20" height="15" fill="${row.same?c:red}"/>`;
+ });
+ palette.forEach((c,j)=>{
+  const x=370+590*j;
+  s+=`<g transform="translate(${x-231} 304) scale(1.4)">${dial(j,r.rms[j],r.edit===j+1)}</g>`;
+  s+=label(x,792,'PASS 0'+(j+1),23,c,'middle')+label(x,843,fmt(r.rms[j]),47,c,'middle');
+ });
+ s+='<path d="M90 875H1830" stroke="#58726a"/>';
+ s+=label(90,924,'RMS  0–'+fmt(peak),25,muted)+label(574,924,'TV  '+fmt(r.tv),25);
+ s+=label(1830,924,'WINNING GAP   A '+fmt(r.gaps[0])+'  →  B '+fmt(r.gaps[1]),25,ink,'end');
+ if($('captions').checked)s+=label(90,1010,caption(i),34,ink,'start','Georgia,serif');
+ return s+'</svg>';
+}
+function save(blob,name){
+ const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='organ-'+name;
+ a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+}
+function svg(i){return new Blob([still(i)],{type:'image/svg+xml;charset=utf-8'})}
+function cues(){
+ const a=$('from').valueAsNumber,b=$('to').valueAsNumber;
+ if(![a,b].every(Number.isInteger)||a<1||b>rows.length||a>b)throw Error('Choose a valid inclusive decision range.');
+ return {schema:'trepannink.organ.cues.v1',redacted:true,source:demo?'published-experiment-excerpt':'local-comparison',
+  decision_range:[a,b],speed:+$('speed').value,rms_max:peak,tv_max:tvScale,captions:$('captions').checked,
+  time:'decision',frames:rows.slice(a-1,b).map((r,j)=>({decision:a+j,hold_ms:hold(a+j-1),edited_pass:r.edit}))};
+}
+// Store the already-compressed PNGs without recompression in a standard ZIP.
+function zip(){
+ const files=[],dir=[],crcTable=Array.from({length:256},(_,k)=>{
+  for(let i=0;i<8;i++)k=k&1?0xedb88320^(k>>>1):k>>>1;return k;
+ });
+ let offset=0;
+ function bytes(...values){
+  const a=[];
+  for(const [n,v] of values)for(let j=0;j<n;j++)a.push(v>>>(j*8)&255);
+  return new Uint8Array(a);
+ }
+ return {
+  async add(name,blob){
+   const data=new Uint8Array(await blob.arrayBuffer()),path=new TextEncoder().encode(name);
+   let sum=-1;for(const v of data)sum=crcTable[(sum^v)&255]^(sum>>>8);
+   const h=bytes([2,20],[2,0],[2,0],[2,0],[2,33],[4,~sum],[4,data.length],[4,data.length],[2,path.length],[2,0]);
+   files.push(bytes([4,0x04034b50]),h,path,data);
+   dir.push(bytes([4,0x02014b50],[2,20]),h,bytes([2,0],[2,0],[2,0],[4,0],[4,offset]),path);
+   offset+=30+path.length+data.length;
+   if(offset>320*1024*1024)throw Error('Select a shorter range under 320 MiB.');
+  },
+  finish(){
+   const n=dir.length/4,size=dir.reduce((sum,x)=>sum+x.length,0);
+   return new Blob([...files,...dir,bytes([4,0x06054b50],[2,0],[2,0],[2,n],[2,n],[4,size],[4,offset],[2,0])],{type:'application/zip'});
+  }
+ };
+}
+const webm=window.MediaRecorder&&HTMLCanvasElement.prototype.captureStream&&MediaRecorder.isTypeSupported('video/webm');
+let busy=false,cancelled=false;
+function controls(disabled){
+ busy=disabled;
+ for(const b of $('exports').querySelectorAll('button,input'))b.disabled=disabled;
+ $('film').disabled=!webm||busy;
+ $('cancel').disabled=false;$('cancel').hidden=!disabled;
+}
+async function exportRun(kind){
+ const status=$('progress');status.textContent='';
+ let stream,rec;
+ try{
+  if(kind==='still')return save(svg(index),'decision-'+pad(index+1)+'.svg');
+  const sheet=cues(),meta=new Blob([JSON.stringify(sheet,null,2)],{type:'application/json'});
+  if(kind==='cue')return save(meta,'cues.json');
+  const movie=kind==='film';
+  if(movie&&sheet.frames.reduce((s,f)=>s+f.hold_ms,0)>600000)throw Error('Select a range up to ten minutes.');
+  cancelled=false;controls(true);
+  const canvas=document.createElement('canvas');canvas.width=1920;canvas.height=1080;
+  const ctx=canvas.getContext('2d'),archive=zip(),chunks=[];
+  let done;
+  if(movie){
+   stream=canvas.captureStream(24);
+   rec=new MediaRecorder(stream,{mimeType:'video/webm',videoBitsPerSecond:8000000});
+   rec.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
+   done=new Promise(resolve=>{rec.onstop=resolve});
+  }else await archive.add('cues.json',meta);
+  for(const frame of sheet.frames){
+   if(cancelled)break;
+   const i=frame.decision-1;
+   status.textContent=(movie?'Recording':'Rendering')+' decision '+(i+1)+' of '+sheet.decision_range[1]+'…';
+   const img=new Image(),url=URL.createObjectURL(svg(i));
+   try{img.src=url;await img.decode()}finally{URL.revokeObjectURL(url)}
+   if(movie&&rec.state==='inactive')rec.start();
+   ctx.drawImage(img,0,0);
+   if(movie){
+    const until=performance.now()+frame.hold_ms;
+    while(!cancelled&&performance.now()<until){
+     await new Promise(resolve=>setTimeout(resolve,40));
+     ctx.drawImage(img,0,0);
+    }
+   }else{
+    const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
+    await archive.add('decision-'+String(i+1).padStart(5,'0')+'.png',png);
+   }
+  }
+  if(movie&&rec.state==='recording'){rec.stop();await done}
+  if(!cancelled){
+   const out=movie?new Blob(chunks,{type:'video/webm'}):archive.finish();
+   if(!out.size)throw Error();
+   save(out,movie?'recording.webm':'frames.zip');
+  }
+  status.textContent=cancelled?'Cancelled.':'Redacted export ready.';
+ }catch(e){status.textContent=e.message?.startsWith('Choose ')||e.message?.startsWith('Select ')?e.message:'This browser could not finish the export. Try the SVG still.'}
+ finally{
+  if(rec?.state==='recording')rec.stop();
+  stream?.getTracks().forEach(t=>t.stop());controls(false);
+ }
+}
+$('record').onclick=()=>{stop();$('progress').textContent=webm?'':'WebM unavailable in this browser.';$('exports').showModal()};
+$('exports').oncancel=e=>{if(busy){e.preventDefault();cancelled=true}};
+$('close').onclick=()=>$('exports').close();
+$('cancel').onclick=()=>{cancelled=true};
+for(const k of ['still','film','frames','cue'])$(k).onclick=()=>exportRun(k);
+controls(false);load(example,true);
+</script></body></html>

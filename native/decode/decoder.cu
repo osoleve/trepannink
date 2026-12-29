@@ -9,8 +9,11 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <memory>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -65,12 +68,20 @@ struct Memory {
 } // namespace
 
 struct ink_decoder {
+    Byte *mapping=nullptr;
+    size_t mapping_bytes=0;
     std::unordered_map<std::string,void*> weights;
-    Memory model, arena, cache, prefix, packed_head, packed_attn;
-    int saved=-1;
+    Memory model, arena, cache, prefix, packed_head, packed_attn, prompt;
+    Memory second_cache;
+    int lane_pos[2]{};
+    bool lanes=false;
+    int saved=-1, tap_count=0;
     std::array<size_t,48> offset{};
     cudaStream_t st{};
-    cudaGraphExec_t graphs[4]{};
+    // [0,1] single, [2,3] consecutive pair, [4] prompt block,
+    // [5,6] second slot alone, [7,8] independent slots together.
+    // [9,10] second slot prompt block and consecutive prompt pair.
+    cudaGraphExec_t graphs[11]{};
     ink_ring *ring{};
     cudaEvent_t ready[Depth]{};
     // Counters track the transport's lifetime sequence, including serial
@@ -87,7 +98,7 @@ struct ink_decoder {
     float *scores{};
     size_t cache_bytes{};
     int cap{}, pos{}, edit{};
-    bool failed=false;
+    bool failed=false, has_embedding=false;
 
     ~ink_decoder() {
         if(st) abort_work();
@@ -95,15 +106,32 @@ struct ink_decoder {
         for(auto g: graphs) if(g) cudaGraphExecDestroy(g);
         if(ring) ink_destroy(ring);
         if(st) cudaStreamDestroy(st);
+        if(mapping) munmap(mapping,mapping_bytes);
     }
 
-    void load(int fd, const ink_tensor *table, size_t n) {
+    void load(int fd, const ink_tensor *table, size_t n, bool mapped) {
         require(fd>=0 && table && n==822, "expected pinned Inkling-2-Mini text tensors");
+        struct stat meta{};
+        require(!fstat(fd,&meta) && S_ISREG(meta.st_mode) && meta.st_size>0,"invalid model file");
+        if(mapped) {
+            int coherent=0, pageable=0;
+            gpu(cudaDeviceGetAttribute(&coherent,cudaDevAttrPageableMemoryAccessUsesHostPageTables,0));
+            gpu(cudaDeviceGetAttribute(&pageable,cudaDevAttrPageableMemoryAccess,0));
+            require(coherent && pageable,"GPU cannot use host page tables");
+            auto file=mmap(nullptr,meta.st_size,PROT_READ,MAP_PRIVATE,fd,0);
+            require(file!=MAP_FAILED,"could not map immutable model");
+            mapping=static_cast<Byte*>(file);
+            mapping_bytes=meta.st_size;
+        }
+        // Keep small or insufficiently aligned tensors in the normal arena.
+        // Vectorized matrix loads require at most 16-byte alignment.
+        auto direct=[&](const ink_tensor& t) { return mapped && t.bytes>=MiB && !(t.offset%16); };
         size_t need=0;
         for(size_t i=0;i<n;++i) {
             const auto& t=table[i];
             require(t.key && t.bytes && t.bytes <= 1024*MiB && t.offset < 24*1024*MiB, "invalid shard entry");
-            need+=align_up(t.bytes);
+            require(t.offset+t.bytes<=size_t(meta.st_size),"short weight file");
+            if(!direct(t)) need+=align_up(t.bytes);
         }
         require(need < 22*1024*MiB, "invalid text size");
         model.reserve(need);
@@ -112,6 +140,10 @@ struct ink_decoder {
         auto dst=model.p;
         for(size_t i=0;i<n;++i) {
             const auto& t=table[i];
+            if(direct(t)) {
+                require(weights.emplace(t.key,mapping+t.offset).second,"duplicate tensor");
+                continue;
+            }
             require(weights.emplace(t.key,dst).second, "duplicate tensor");
             for(size_t j=0;j<t.bytes;) {
                 size_t count=std::min<size_t>(staging.size(),t.bytes-j);
@@ -123,10 +155,28 @@ struct ink_decoder {
             }
             dst+=align_up(t.bytes);
         }
+        // Pageable uploads can return before the last DMA completes. The
+        // nonblocking inference stream will not implicitly wait on stream 0.
+        gpu(cudaStreamSynchronize(nullptr));
+    }
+
+    template<class F> void capture(int index, F emit) {
+        cudaGraph_t graph{};
+        gpu(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal));
+        try { emit(); }
+        catch (...) {
+            cudaStreamEndCapture(st,&graph);
+            if(graph) cudaGraphDestroy(graph);
+            throw;
+        }
+        gpu(cudaStreamEndCapture(st,&graph));
+        auto status=cudaGraphInstantiate(&graphs[index],graph,0);
+        cudaGraphDestroy(graph);
+        gpu(status);
     }
 
     void init(int capacity, int options) {
-        require(capacity>0 && capacity<=32768,"invalid capacity");
+        require(capacity>0 && capacity<=InkMaxCapacity,"invalid capacity");
         cap=capacity;
         gpu(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
         arena.reserve(26*MiB);
@@ -169,35 +219,76 @@ struct ink_decoder {
         if(options & 1) {
             // Single or paired positions, with or without the output head.
             for(int t=0;t<(cap>=2 ? 4 : 2);t++) {
-                cudaGraph_t g{};
-                gpu(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal));
-                try { forward(t&1,false,nullptr,t>=2); }
-                catch (...) {
-                    cudaStreamEndCapture(st,&g);
-                    if(g) cudaGraphDestroy(g);
-                    throw;
-                }
-                gpu(cudaStreamEndCapture(st,&g));
-                auto e=cudaGraphInstantiate(&graphs[t],g,0);
-                cudaGraphDestroy(g);
-                gpu(e);
+                capture(t,[&] { forward(t&1,false,nullptr,t>=2); });
             }
         }
         reset();
     }
 
+    void enable_lanes() {
+        require(!lanes && !failed && !chain && !edit && !has_embedding && !pos &&
+                saved < 0 && submitted==consumed, "lanes require an idle reset decoder without snapshots");
+        second_cache.reserve(cache_bytes);
+        gpu(cudaMemsetAsync(second_cache.p,0,cache_bytes,st));
+        gpu(cudaStreamSynchronize(st));
+        lanes=true;
+    }
+
+    void reset_lane(int slot) {
+        require(lanes && !failed && (slot==0 || slot==1), "invalid lane reset");
+        gpu(cudaMemsetAsync(slot ? second_cache.p : cache.p,0,cache_bytes,st));
+        gpu(cudaStreamSynchronize(st));
+        lane_pos[slot]=0;
+    }
+
+    void lane_step(ink_lane *slots) {
+        require(lanes && !failed && slots && submitted==consumed, "lanes unavailable");
+        Input host[2]{};
+        int mask=0, count=0;
+        bool predict=false;
+        for(int i=0;i<2;++i) {
+            auto& item=slots[i];
+            if(item.token==-1 && !item.record) continue;
+            require(item.token>=0 && item.token<int(V) && lane_pos[i]<cap, "invalid lane input");
+            mask|=1<<i;
+            host[count++]={item.token,lane_pos[i],0};
+            predict |= item.record!=nullptr;
+        }
+        require(count && (!slots[0].record || slots[0].record!=slots[1].record),
+                "empty batch or aliased outputs");
+        const int g=(mask==1 ? 0 : mask==2 ? 5 : 7)+int(predict);
+        if(graphs[0] && !graphs[g])
+            capture(g,[&] { forward(predict,false,nullptr,count==2,mask); });
+        gpu(cudaMemcpyAsync(in,host,count*sizeof(Input),cudaMemcpyHostToDevice,st));
+        if(graphs[g]) gpu(cudaGraphLaunch(graphs[g],st));
+        else forward(predict,false,nullptr,count==2,mask);
+        // When slot one runs alone its data is in the first workspace.
+        // Keep publication and read order identical for mixed prompt steps.
+        for(int i=0;i<2;++i) {
+            auto& item=slots[i];
+            if(item.record) publish(item.request,item.step,count==2 && i==1);
+        }
+        gpu(cudaStreamSynchronize(st));
+        for(int i=0;i<2;++i) {
+            auto& item=slots[i];
+            if(item.record) receive(item.request,item.step,item.record,&item.selected);
+            if(mask & (1<<i)) ++lane_pos[i];
+        }
+    }
+
     void reset() {
-        require(!failed, "discard decoder after a failed step");
+        require(!failed && !lanes, "cannot reset failed or lane decoder");
         if(chain) discard();
         // Attention addresses only positions <= pos. Unwritten KV tails
         // never participate. Clear histories for all independent visits.
         gpu(cudaMemsetAsync(cache.p,0,cache_bytes,st));
         gpu(cudaStreamSynchronize(st));
-        pos=edit=0;
+        pos=edit=tap_count=0;
+        has_embedding=false;
     }
 
     void checkpoint(bool save) {
-        require(!failed && !chain && !edit, "finish the request before checkpointing");
+        require(!lanes && !failed && !chain && !edit && !has_embedding, "finish the request before checkpointing");
         if(save) {
             require(pos > 0 && pos < cap, "prefix must leave space for a prediction");
             if(!prefix.p) prefix.reserve(cache_bytes);
@@ -208,6 +299,7 @@ struct ink_decoder {
             copy(cache.p,prefix.p,cache_bytes);
         }
         gpu(cudaStreamSynchronize(st));
+        tap_count=0;
         if(save) saved=pos;
         else pos=saved;
     }
@@ -216,7 +308,11 @@ struct ink_decoder {
         gpu(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,st));
     }
 
-    void forward(bool predict, bool isolated, Byte *routes=nullptr, bool pair=false) {
+    void forward(bool predict, bool isolated, Byte *routes=nullptr, bool pair=false,
+                 int lane_mask=0) {
+        auto primary = lane_mask==2 ? second_cache.p : cache.p;
+        const bool independent = lane_mask==3;
+        const bool undo_pair = pair && predict && !independent;
         int mark=0;
         auto tick=[&]() { if(timer) stamp<<<1,1,0,st>>>(timer+mark++); };
         tick();
@@ -231,7 +327,7 @@ struct ink_decoder {
         auto y=[&](int i){return reference+i*Row;};
         auto x=[&](int i){return states+i*Row;};
         auto used=[&](int i){return (isolated?reference:states)+i*Row;};
-        ink_embed(weights,&in->token,x(0),st);
+        if(!has_embedding) ink_embed(weights,&in->token,x(0),st);
         if(pair) ink_embed(weights,&in[1].token,y(0),st);
         tick();
         int before=0;
@@ -250,7 +346,8 @@ struct ink_decoder {
                 before=6*7;
             }
             int first=1+visit*7;
-            auto postcache=cache.p+offset[visit];
+            auto postcache=primary+offset[visit];
+            auto other=independent ? second_cache.p+offset[visit] : postcache;
             auto save=undo+visit*Saved;
             ink_pre(weights,layer,blocks,used(before),repeat?prev:nullptr,
                     x(first),x(first+1),x(first+2),residual,st);
@@ -261,15 +358,16 @@ struct ink_decoder {
                 ink_attention_pair(weights,layer,x(first),x(first+1),x(first+2),
                                    y(first),y(first+1),y(first+2),x(first+3),y(first+3),
                                    postcache+Post,cap,&in->position,&in[1].position,scratch,st,
-                                   predict ? save+2*History : nullptr);
+                                   undo_pair ? save+2*History : nullptr,
+                                   independent ? other+Post : nullptr);
             else
                 ink_attention(weights,layer,used(first),used(first+1),used(first+2),x(first+3),
                               postcache+Post,cap,&in->position,scratch,st);
             tick();
             ink_mid(weights,layer,blocks,used(before),used(first+3),postcache,x(first+4),residual,st);
             if(pair) {
-                if(predict) copy(save,postcache,History);
-                ink_mid(weights,layer,blocks2,y(before),y(first+3),postcache,y(first+4),residual2,st);
+                if(undo_pair) copy(save,postcache,History);
+                ink_mid(weights,layer,blocks2,y(before),y(first+3),other,y(first+4),residual2,st);
             }
             tick();
             if(pair)
@@ -281,8 +379,8 @@ struct ink_decoder {
             ink_post(weights,layer,used(first+5),postcache,x(first+6),residual,st);
             if(layer%6==0) copy(blocks+(layer/6)*Row,used(before));
             if(pair) {
-                if(predict) copy(save+History,postcache+History,History);
-                ink_post(weights,layer,y(first+5),postcache,y(first+6),residual2,st);
+                if(undo_pair) copy(save+History,postcache+History,History);
+                ink_post(weights,layer,y(first+5),other,y(first+6),residual2,st);
                 if(layer%6==0) copy(blocks2+(layer/6)*Row,y(before));
             }
             before=first+6;
@@ -355,7 +453,8 @@ struct ink_decoder {
     }
 
     int queue(int token, uint64_t request, uint64_t step) {
-        require(!failed && !edit,"queued mode requires a healthy decoder without edits");
+        require(!lanes && !failed && !edit && !has_embedding,"queued mode requires a healthy decoder without edits");
+        tap_count=0;
         if(submitted-consumed==Depth) return INK_AGAIN;
         require(pos<cap,"position exceeds decoder capacity");
         if(chain) {
@@ -384,8 +483,107 @@ struct ink_decoder {
         receive(request,step,record,chosen);
     }
 
+    // Prompt-only execution uses the same visit-local caches, in increasing
+    // position order within every convolution and sliding-window update.
+    void prompt_forward(Byte *sequence) {
+        constexpr int N = InkPromptRows;
+        constexpr size_t slab = N*Row;
+        static_assert(N % InkAttentionRows == 0 && 16*slab <= 4*MiB);
+        auto tokens = reinterpret_cast<int*>(prompt.p);
+        auto positions = tokens + N;
+        auto scratch = arena.p+5*MiB;
+        auto residual = arena.p+MiB;
+        static_assert(N*(128<<10) <= 4*MiB);
+        auto blocks = prompt.p+256;
+        auto previous = blocks+4*slab;
+        auto entrance = previous+2*slab;
+        auto endpoint = entrance+slab;
+        auto hidden = endpoint+slab;
+        auto next = hidden+slab;
+        auto q = next+slab, k = q+slab, v = k+slab;
+        auto attn = v+slab, input = attn+slab, output = input+slab;
+        ink_embed(weights,tokens,hidden,st,N);
+        for(int visit=0;visit<48;++visit) {
+            int layer=logical(visit);
+            bool repeat=visit>=18 && visit<42;
+            auto postcache=sequence+offset[visit];
+            if(visit==6) copy(entrance,hidden,slab);
+            if(layer==6 && repeat) {
+                for(int t=0;t<N;++t) {
+                    copy(previous+2*t*Row,endpoint+t*Row);
+                    copy(previous+(2*t+1)*Row,hidden+t*Row);
+                }
+                copy(hidden,entrance,slab);
+            }
+            ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,q,k,v,residual,st,N);
+            for(int t=0;t<N;t+=InkAttentionRows) {
+                size_t i=t*Row;
+                ink_attention_block(weights,layer,q+i,k+i,v+i,attn+i,postcache+Post,
+                                    cap,positions+t,scratch,st);
+            }
+            ink_mid(weights,layer,blocks,hidden,attn,postcache,input,residual,st,N);
+            ink_moe_block(weights,layer,input,output,scratch,st);
+            ink_post(weights,layer,output,postcache,next,residual,st,N);
+            if(layer%6==0)
+                for(int t=0;t<N;++t) copy(blocks+(4*t+layer/6)*Row,hidden+t*Row);
+            std::swap(hidden,next);
+            if(layer==11) copy(endpoint,hidden,slab);
+        }
+        gpu(cudaGetLastError());
+    }
+
+    void prefill(const int32_t *ids,int count,int slot=-1) {
+        require(!chain && !edit && !has_embedding && !failed,"prefill unavailable");
+        tap_count=0;
+        require(lanes ? (slot==0 || slot==1) : slot==-1,"wrong prefill mode");
+        int& position=lanes ? lane_pos[slot] : pos;
+        require(ids && count>0 && count<=cap-position,"invalid prompt length");
+        for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(V),"invalid prompt token");
+        const int g=slot==1 ? 9 : 4;
+        auto sequence=slot==1 ? second_cache.p : cache.p;
+        constexpr int N=InkPromptRows;
+        if(count>=N) {
+            if(!prompt.p) prompt.reserve(4*MiB+256);
+            if(graphs[0] && !graphs[g]) capture(g,[&] { prompt_forward(sequence); });
+        }
+        while(count>=N) {
+            int host[2*N];
+            for(int i=0;i<N;++i) { host[i]=ids[i]; host[N+i]=position+i; }
+            gpu(cudaMemcpyAsync(prompt.p,host,sizeof(host),cudaMemcpyHostToDevice,st));
+            if(graphs[g]) gpu(cudaGraphLaunch(graphs[g],st));
+            else prompt_forward(sequence);
+            gpu(cudaStreamSynchronize(st));
+            position+=N;
+            ids+=N;
+            count-=N;
+        }
+        if(!lanes) {
+            for(;count>=2;count-=2,ids+=2) pair(ids[0],ids[1],0,0,nullptr,nullptr);
+            if(count) step(*ids,0,0,nullptr,nullptr,nullptr,nullptr);
+            return;
+        }
+        // Consecutive positions within ONE lane for the partial block.
+        const int pg=slot ? 10 : 2;
+        for(;count>=2;count-=2,ids+=2) {
+            if(graphs[0] && !graphs[pg])
+                capture(pg,[&] { forward(false,false,nullptr,true,1<<slot); });
+            Input host[]={{ids[0],position,0},{ids[1],position+1,0}};
+            gpu(cudaMemcpyAsync(in,host,sizeof(host),cudaMemcpyHostToDevice,st));
+            if(graphs[pg]) gpu(cudaGraphLaunch(graphs[pg],st));
+            else forward(false,false,nullptr,true,1<<slot);
+            gpu(cudaStreamSynchronize(st));
+            position+=2;
+        }
+        if(count) {
+            ink_lane slots[2]{};
+            slots[slot].token=*ids;
+            slots[1-slot].token=-1;
+            lane_step(slots);
+        }
+    }
+
     int pair(int a, int b, uint64_t request, uint64_t step, void *records, uint32_t *tokens) {
-        require(!chain && !edit && !failed && pos+1<cap,"paired step unavailable");
+        require(!lanes && !chain && !edit && !has_embedding && !failed && pos+1<cap,"paired step unavailable");
         require(a>=0 && b>=0 && a<int(V) && b<int(V),"invalid paired input");
         const bool predict=records!=nullptr;
         require(predict==(tokens!=nullptr) && step!=UINT64_MAX,"invalid paired outputs");
@@ -425,16 +623,16 @@ struct ink_decoder {
 
     void step(int token, uint64_t request, uint64_t step, void *record, uint32_t *chosen,
               void *debug, const void *oracle, void *routes=nullptr) {
-        require(!chain,"discard queued chain before serial stepping");
+        require(!lanes && !chain,"serial stepping unavailable");
         require(!failed && pos < cap && token>=0 && token<int(V), "invalid token or position");
         require((record==nullptr)==(chosen==nullptr), "incomplete output buffers");
-        require(!oracle || !edit, "isolated replay cannot be steered");
+        require(!oracle || (!edit && !has_embedding), "isolated replay cannot be steered");
         Input host{token,pos,edit};
         gpu(cudaMemcpyAsync(in,&host,sizeof(host),cudaMemcpyHostToDevice,st));
         const bool predict=record!=nullptr;
         if(oracle) gpu(cudaMemcpyAsync(reference,oracle,Debug,cudaMemcpyHostToDevice,st));
         Byte *trace=routes ? arena.p+96*1024 : nullptr;
-        if(!oracle && !routes && graphs[predict]) gpu(cudaGraphLaunch(graphs[predict],st));
+        if(!oracle && !routes && !has_embedding && graphs[predict]) gpu(cudaGraphLaunch(graphs[predict],st));
         else forward(predict,oracle!=nullptr,trace);
         if(routes) gpu(cudaMemcpyAsync(routes,trace,Routes,cudaMemcpyDeviceToHost,st));
         if(debug) gpu(cudaMemcpyAsync(debug,states,Debug,cudaMemcpyDeviceToHost,st));
@@ -443,10 +641,15 @@ struct ink_decoder {
         if(predict) receive(request,step,record,chosen);
         ++pos;
         edit=0;
+        has_embedding=false;
     }
 };
 
 extern "C" const char *ink_failure() { return failure.c_str(); }
+extern "C" int ink_prepare_device() {
+    try { gpu(cudaSetDevice(0)); return 0; }
+    catch(const std::exception& e) { failure=e.what(); return -1; }
+}
 extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int capacity,int graph) {
     try {
         auto d=std::make_unique<ink_decoder>();
@@ -454,12 +657,50 @@ extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int cap
         gpu(cudaGetDeviceProperties(&p,0));
         require(p.major==12 && p.minor==1 && p.integrated && p.canMapHostMemory, "expected a GB10");
         gpu(cudaSetDevice(0));
-        d->load(fd,table,n);
+        require(!((graph & 32) && (graph & 4)),"mapped weights are immutable");
+        // On a shared-memory machine the just-verified shard can occupy
+        // the pages CUDA needs to allocate the model and packed matrices.
+        // Only advise on the caller's file, never the system page cache.
+        require(!((graph & 32) && (graph & 64)),"incompatible file options");
+        if(graph & 64) posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
+        d->load(fd,table,n,graph & 32);
+        if(graph & 64) posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
         d->init(capacity,graph);
         return d.release();
     } catch(const std::exception& e) { failure=e.what(); return nullptr; }
 }
 extern "C" void ink_close(ink_decoder *d) { delete d; }
+extern "C" int ink_lanes_enable(ink_decoder *d) {
+    try { require(d,"null decoder"); d->enable_lanes(); return 0; }
+    catch(const std::exception& e) { failure=e.what(); return -1; }
+}
+extern "C" int ink_lane_prefill(ink_decoder *d,int slot,const int32_t *ids,int count) {
+    try { require(d && d->lanes,"lanes unavailable"); d->prefill(ids,count,slot); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_lane_reset(ink_decoder *d,int slot) {
+    try { require(d,"null decoder"); d->reset_lane(slot); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_lanes_step(ink_decoder *d,ink_lane slots[2]) {
+    try { require(d,"null decoder"); d->lane_step(slots); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_input_embedding(ink_decoder *d,const void *row) {
+    try {
+        require(d && !d->lanes && !d->chain && !d->failed,"embedding replacement unavailable");
+        if(row) {
+            gpu(cudaMemcpyAsync(d->states,row,Row,cudaMemcpyHostToDevice,d->st));
+            gpu(cudaStreamSynchronize(d->st));
+        }
+        d->has_embedding=row!=nullptr;
+        return 0;
+    } catch(const std::exception& e) { failure=e.what(); return -1; }
+}
+extern "C" int ink_prefill(ink_decoder *d,const int32_t *ids,int count) {
+    try { require(d,"null decoder"); d->prefill(ids,count); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
 extern "C" int ink_save_prefix(ink_decoder *d) {
     try { require(d,"null decoder"); d->checkpoint(true); return 0; }
     catch(const std::exception& e) { failure=e.what(); return -1; }
@@ -470,7 +711,7 @@ extern "C" int ink_restore_prefix(ink_decoder *d) {
 }
 extern "C" int ink_profile(ink_decoder *d, uint64_t *out) {
     try {
-        require(d && d->timer && out,"decoder built without timing markers");
+        require(d && !d->lanes && d->timer && out,"decoder built without timing markers");
         require(d->submitted==d->consumed,"read queued decisions before profiling");
         gpu(cudaMemcpy(out,d->timer,244*sizeof(uint64_t),cudaMemcpyDeviceToHost));
         return 0;
@@ -483,8 +724,11 @@ extern "C" int ink_reset(ink_decoder *d) {
 extern "C" int ink_edit(ink_decoder *d,int pass,const float *delta) {
     try {
         require(d && pass>=0 && pass<=3 && (!pass || delta),"invalid edit");
-        require(!d->chain && !d->failed,"edits unavailable during queued decoding");
-        if(pass) gpu(cudaMemcpy(d->delta,delta,H*sizeof(float),cudaMemcpyHostToDevice));
+        require(!d->lanes && !d->chain && !d->failed,"edits unavailable during queued decoding");
+        if(pass) {
+            gpu(cudaMemcpyAsync(d->delta,delta,H*sizeof(float),cudaMemcpyHostToDevice,d->st));
+            gpu(cudaStreamSynchronize(d->st));
+        }
         d->edit=pass;
         return 0;
     } catch(const std::exception& e) { failure=e.what(); return -1; }
@@ -494,6 +738,7 @@ extern "C" int ink_step_routes(ink_decoder *d,int token,uint64_t request,uint64_
     try {
         require(d,"null decoder");
         d->step(token,request,step,record,selected,debug,reference,routes);
+        d->tap_count=1;
         return 0;
     } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
@@ -511,8 +756,24 @@ extern "C" int ink_pair(ink_decoder *d,int a,int b,uint64_t request,uint64_t ste
                         void *records,uint32_t *tokens) {
     try {
         require(d,"null decoder");
-        return d->pair(a,b,request,step,records,tokens);
+        int n=d->pair(a,b,request,step,records,tokens);
+        d->tap_count=records ? n : 0;
+        return n;
     } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_last_taps(ink_decoder *d,int count,void *out) {
+    try {
+        require(d && !d->failed && !d->lanes && !d->chain && out &&
+                (count==1 || count==2) && count==d->tap_count,"unavailable MTP taps");
+        // Gather pre-visit partials 5,23,41 and final norm in one transfer.
+        constexpr int rows[]={35,161,287,337};
+        Byte *tmp=d->arena.p+5*MiB;
+        for(int i=0;i<count;++i) for(int t=0;t<4;++t)
+            d->copy(tmp+(4*i+t)*Row,(i ? d->reference : d->states)+rows[t]*Row);
+        gpu(cudaMemcpyAsync(out,tmp,count*4*Row,cudaMemcpyDeviceToHost,d->st));
+        gpu(cudaStreamSynchronize(d->st));
+        return 0;
+    } catch(const std::exception& e) { failure=e.what(); return -1; }
 }
 extern "C" int ink_read(ink_decoder *d,uint64_t request,uint64_t step,
                         void *record,uint32_t *selected) {
@@ -524,7 +785,7 @@ extern "C" int ink_read(ink_decoder *d,uint64_t request,uint64_t step,
 }
 extern "C" int ink_discard(ink_decoder *d) {
     try {
-        require(d,"null decoder");
+        require(d && !d->lanes,"discard unavailable");
         d->discard();
         return 0;
     } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }

@@ -4,6 +4,7 @@ import hashlib
 import json
 import random
 import struct
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -63,6 +64,7 @@ def _library():
     lib.ink_close.restype = None
     lib.ink_failure.argtypes = []
     lib.ink_failure.restype = C.c_char_p
+    lib.ink_prepare_device.argtypes = []
     lib.ink_reset.argtypes = [ptr]
     lib.ink_save_prefix.argtypes = [ptr]
     lib.ink_restore_prefix.argtypes = [ptr]
@@ -70,6 +72,11 @@ def _library():
     lib.ink_step.argtypes = [ptr, integer, u64, u64, ptr, ptr, ptr, ptr]
     lib.ink_step_routes.argtypes = lib.ink_step.argtypes + [ptr]
     lib.ink_pair.argtypes = [ptr, integer, integer, u64, u64, ptr, ptr]
+    if hasattr(lib, "ink_prefill"):
+        lib.ink_prefill.argtypes = [ptr, ptr, integer]
+    if hasattr(lib, "ink_input_embedding"):
+        lib.ink_input_embedding.argtypes = [ptr, ptr]
+    lib.ink_last_taps.argtypes = [ptr, integer, ptr]
     lib.ink_edit.argtypes = [ptr, integer, ptr]
     lib.ink_queue.argtypes = [ptr, integer, u64, u64]
     lib.ink_read.argtypes = [ptr, u64, u64, ptr, ptr]
@@ -116,27 +123,42 @@ class _Lookup:
 class Decoder:
     """One owner and one request at a time. Reset before reusing a cache."""
     def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
-                 paired_prefill=True, packing="both"):
-        if type(capacity) is not int or not 0 < capacity <= 32768:
+                 paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
+                 release_file_cache=False):
+        if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
         modes = {"none": 0, "head": 8, "attention": 16, "both": 24}
         if packing not in modes:
             raise ValueError("unknown packing mode")
+        if mapped_weights and (hf_scales or release_file_cache):
+            raise ValueError("mapped weights require immutable, retained backing")
         self.packing = packing
         self.paired_prefill = paired_prefill
+        self.block_prefill = block_prefill
         root = Path(path).resolve(strict=True)
-        _verify_checkpoint(root)
         self.lib = _library()
+        if mapped_weights:
+            warnings.warn("Experimental file mapping has produced inconsistent cold traces. "
+                          "Use copied weights for measurements.", RuntimeWarning, stacklevel=2)
+        if mapped_weights or release_file_cache:
+            self._check(self.lib.ink_prepare_device())
+        _verify_checkpoint(root)
         with (root / _SHARD).open("rb") as f:
             table = _table(f)
             flags = int(bool(graph)) + 2*int(bool(profile)) + 4*int(bool(hf_scales)) + modes[packing]
+            if mapped_weights:
+                flags |= 32
+            if release_file_cache:
+                flags |= 64
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
         self._check(not self.handle)
         self._out = C.create_string_buffer(ROW_BYTES)
         self._two = C.create_string_buffer(2*ROW_BYTES)
         self._active = False
         self._prefix = None
+        self._live = ()
+        self.cached_tokens = 0
 
     def _check(self, error):
         if error:
@@ -156,6 +178,7 @@ class Decoder:
     def reset(self):
         if self._active:
             raise RuntimeError("finish or close the previous trajectory")
+        self._live = ()
         self._check(self.lib.ink_reset(self.handle))
 
     def save_prefix(self, ids):
@@ -181,6 +204,7 @@ class Decoder:
         """Consume one token. Supply np.empty(48, ROUTE) for an expert trace."""
         if self._active:
             raise RuntimeError("finish or close the previous trajectory")
+        self._live = ()
         return self._step(token, request=request, step=step, predict=predict, debug=debug,
                           reference=reference, edit=edit, routes=routes)
 
@@ -220,6 +244,10 @@ class Decoder:
 
     def _prefill(self, ids):
         start = 0
+        if self.block_prefill and len(ids) >= 32:
+            block = np.ascontiguousarray(ids, dtype=np.int32)
+            self._check(self.lib.ink_prefill(self.handle, block.ctypes.data, len(block)))
+            return
         if self.paired_prefill:
             for i in range(0, len(ids)-1, 2):
                 count = self.lib.ink_pair(self.handle, ids[i], ids[i+1], 0, 0, None, None)
@@ -227,6 +255,32 @@ class Decoder:
                 start += 2
         for token in ids[start:]:
             self._step(token, predict=False)
+
+    def _ingest(self, ids, images, cancelled):
+        # Bound disconnect latency even during a long prompt. A vision row is
+        # consumed exactly once, without entering the text prefix cache.
+        start = row = 0
+        while start < len(ids):
+            if cancelled and cancelled():
+                raise ConnectionAbortedError("cancelled during prefill")
+            end = min(start + 32, len(ids))
+            if images is not None and 200054 in ids[start:end]:
+                end = ids.index(200054, start, end)
+                self._prefill(ids[start:end])
+                self._check(self.lib.ink_input_embedding(self.handle, images[row].ctypes.data))
+                self._step(ids[end], predict=False)
+                row += 1
+                end += 1
+            else:
+                self._prefill(ids[start:end])
+            start = end
+
+    def _last_taps(self, count):
+        if count not in (1, 2):
+            raise ValueError("invalid tap count")
+        taps = np.empty((count, 4, WIDTH), dtype=np.uint16)
+        self._check(self.lib.ink_last_taps(self.handle, count, taps.ctypes.data))
+        return taps
 
     def _verify_pair(self, token, guess, request, step):
         chosen = (C.c_uint32 * 2)()
@@ -249,41 +303,76 @@ class Decoder:
 
     def generate(self, ids, *, steps, seed=77, request=0, stop_ids=(200006,199999),
                  edit=None, intervention="none", settings=Settings(0,1), pipeline=False, reuse=False,
-                 lookahead=False):
+                 lookahead=False, sampler=None, incremental=False, cancelled=None,
+                 image_embeddings=None):
         """edit(step) may return (1-based pass, additive vector). Queue only pure greedy runs."""
         ids = list(ids)
         if self._active:
             raise RuntimeError("finish or close the previous trajectory")
         if (not ids or any(type(t) is not int or not 0 <= t < VOCAB for t in ids)
                 or type(steps) is not int or steps < 1 or len(ids)+steps-1 > self.capacity
-                or len(ids)+steps > 32768 or type(seed) is not int
+                or len(ids)+steps > 65536 or type(seed) is not int
                 or type(request) is not int or not 0 <= request < 2**64):
             raise ValueError("invalid generation length or IDs")
         if (pipeline or lookahead) and (edit is not None or settings.temperature):
             raise ValueError("pipeline and lookahead require unedited greedy selection")
         if pipeline and lookahead:
             raise ValueError("choose pipeline or lookahead")
+        if incremental and (reuse or edit is not None or lookahead):
+            raise ValueError("incremental cache requires an independent unedited stream")
+        if image_embeddings is not None:
+            if (not isinstance(image_embeddings, np.ndarray) or image_embeddings.dtype != np.uint16
+                    or not image_embeddings.flags.c_contiguous or ids[-1] == 200054
+                    or image_embeddings.shape != (ids.count(200054), WIDTH)
+                    or not len(image_embeddings) or reuse
+                    or ((image_embeddings & 0x7f80) == 0x7f80).any()):
+                raise ValueError("invalid image embeddings")
+            incremental = False
         if not intervention or (edit is None) != (intervention == "none"):
             raise ValueError("edited runs require an intervention label")
         start = 0
+        live = getattr(self, "_live", ())
+        self._live = ()
+        self.cached_tokens = 0
+        if incremental:
+            if live and len(live) < len(ids) and tuple(ids[:len(live)]) == live:
+                start = len(live)
+            elif self._prefix and len(self._prefix) < len(ids) and tuple(ids[:len(self._prefix)]) == self._prefix:
+                reuse = True
         if reuse:
             if (not self._prefix or len(self._prefix) >= len(ids)
                     or tuple(ids[:len(self._prefix)]) != self._prefix):
                 raise ValueError("no matching prefix before the decision token")
             self._check(self.lib.ink_restore_prefix(self.handle))
             start = len(self._prefix)
-        else:
+        elif not start:
             self.reset()
+        self.cached_tokens = start
         self._active = True
         try:
-            self._prefill(ids[start:-1])
+            if cancelled or image_embeddings is not None:
+                self._ingest(ids[start:-1], image_embeddings, cancelled)
+            else:
+                self._prefill(ids[start:-1])
+            if incremental and len(ids) > 1 and start != len(ids)-1:
+                self._prefix = None
+                self._check(self.lib.ink_save_prefix(self.handle))
+                self._prefix = tuple(ids[:-1])
             token = ids[-1]
             prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids))
+            if image_embeddings is not None:
+                # Distinct images share placeholder IDs. A media digest prevents
+                # treating them as identical input histories in fork comparisons.
+                prefix.update(b"\x00image-rows-v1\x00")
+                prefix.update(image_embeddings.tobytes())
             rng = random.Random(seed)
             lookup = _Lookup(ids) if lookahead else None
             pending = None
             sent = 0
+            history = []
             for i in range(steps):
+                if cancelled and cancelled():
+                    raise ConnectionAbortedError("cancelled during decode")
                 if pending is not None:
                     token, payload = pending
                     pending = None
@@ -306,8 +395,10 @@ class Decoder:
                                                    edit=None if edit is None else edit(i))
                 u, retained = rng.random(), 1
                 if settings.temperature:
-                    token, retained = select(np.frombuffer(payload, "<f4", offset=3*WIDTH*2),
-                                             u, settings)
+                    token, retained = (sampler or select)(
+                        np.frombuffer(payload, "<f4", offset=3*WIDTH*2), u, settings)
+                if incremental:
+                    history.append(token)
                 yield Record(request, i, len(ids)+i-1, prefix.hexdigest(), settings,
                              seed, u, token, payload, retained, intervention, "cuda")
                 if token in stop_ids:
@@ -315,6 +406,11 @@ class Decoder:
                 if lookup:
                     lookup.push(token)
                 prefix.update(struct.pack("<I", token))
+            # Only cache the exact input history the device has consumed.
+            # Queued predictions may have continued past a stop. In that case
+            # reuse the prompt snapshot, never the speculative tail.
+            if incremental and (not pipeline or sent == len(history)):
+                self._live = tuple(ids + history[:-1])
         finally:
             self._active = False
             if pipeline and self.handle:

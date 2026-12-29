@@ -5,6 +5,9 @@
 #include <string>
 #include <unordered_map>
 
+inline constexpr int InkMaxCapacity = 65536;
+inline constexpr int InkAttentionRows = 8;
+
 // Per layer invocation, including a separate cache for each recurrent pass.
 // The one-argument form accommodates either type of layer. The two-argument
 // form limits sliding layers to a 1024-token ring. Zero before each sequence.
@@ -20,7 +23,7 @@ void ink_prepare_attention(std::unordered_map<std::string, void*>& weights,
                            void* packed, cudaStream_t stream);
 
 // Queue one token on stream. Device position is in [0,capacity), advancing
-// sequentially from zero. Capacity is 1..32768. Cache and 8 MiB scratch are
+// sequentially from zero. Capacity is 1..65536. Cache and 8 MiB scratch are
 // 256-byte aligned device buffers. Inputs are normalized BF16[2304], output
 // is BF16[2304]. Projection matrices and input vectors are 16-byte aligned.
 // The caller supplies raw checkpoint names and handles the post-attention conv.
@@ -34,9 +37,17 @@ void ink_attention(const std::unordered_map<std::string, void*>& weights, int la
 // 8 MiB scratch contract as ink_attention, with *pos1 == *pos0 + 1 < capacity.
 // Optional history_after_first receives 12,288 bytes from cache offset zero
 // on device. Restore these bytes to replay pos1, overwriting its KV slot.
+// With second_cache, positions belong to independent sequences and may
+// differ arbitrarily. Supply two disjoint equal-size caches and no undo.
 void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, int layer,
                         const void* q0, const void* k0, const void* v0,
                         const void* q1, const void* k1, const void* v1,
                         void* out0, void* out1, void* cache, int capacity,
                         const int* pos0, const int* pos1, void* scratch, cudaStream_t stream,
-                        void* history_after_first = nullptr);
+                        void* history_after_first = nullptr, void* second_cache = nullptr);
+
+// Contiguous BF16[InkAttentionRows][2304] inputs/output and consecutive
+// device positions. Shared scratch remains 8 MiB.
+void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
+                         const void* q, const void* k, const void* v, void* out, void* cache,
+                         int capacity, const int* positions, void* scratch, cudaStream_t stream);

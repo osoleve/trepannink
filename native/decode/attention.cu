@@ -10,8 +10,8 @@
 
 namespace {
 using B = __nv_bfloat16;
-constexpr int H = 24, KV = 8, D = 128, R = 16, Window = 1024, MaxLen = 32768;
-constexpr int QWidth = H * D, KVWidth = KV * D, MaxParts = 64;
+constexpr int H = 24, KV = 8, D = 128, R = 16, Window = 1024, MaxLen = InkMaxCapacity;
+constexpr int QWidth = H * D, KVWidth = KV * D, Chunk = 512, MaxParts = MaxLen / Chunk;
 constexpr int History = 6 * KVWidth;
 constexpr int Threads = 256, Warps = Threads / 32;
 
@@ -21,13 +21,17 @@ enum Offset {
     Rel = Gate + QWidth, Sink = Rel + H * R, KTap = Sink + H,
     VTap = KTap + 4 * KV, End = VTap + 4 * KV
 };
-struct alignas(16) Scratch {
+struct alignas(16) Projected {
     B projections[End];
     B gated[QWidth];
+};
+// Scores and partial sums are consumed before the next position writes KV.
+struct Scratch {
+    Projected projected[InkAttentionRows];
     float logits[H][MaxLen];
     float parts[MaxParts][QWidth];
 };
-static_assert(2 * sizeof(Scratch) <= 8 * 1024 * 1024);
+static_assert(sizeof(Scratch) <= 8 * 1024 * 1024);
 struct Token {
     const B *q, *k, *v;
     B* out;
@@ -98,7 +102,7 @@ __device__ __forceinline__ float warp_sum(float x) {
     return __shfl_sync(0xffffffff, x, 0);
 }
 
-// Use one weight load for both tokens. Each token keeps the same eight lane
+// Use one weight load for all tokens. Each token keeps the same eight lane
 // accumulators and reduction order as the one-token kernel.
 template<int Width, bool Packed, int Count>
 __device__ __forceinline__ void project(Matrix w, unsigned row, const B* (&x)[Count], B* (&out)[Count]) {
@@ -129,7 +133,7 @@ __device__ __forceinline__ void project(Matrix w, unsigned row, const B* (&x)[Co
 }
 
 template<bool Packed, int Count>
-__global__ void project_inputs(Matrices w, Batch<Count> batch, Scratch* s) {
+__global__ void project_inputs(Matrices w, Batch<Count> batch, Projected* s) {
     const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     Matrix mat;
     const B* input[Count];
@@ -154,7 +158,7 @@ __global__ void project_inputs(Matrices w, Batch<Count> batch, Scratch* s) {
 }
 
 template<bool Packed, int Count>
-__global__ void project_output(Matrix w, Batch<Count> batch, const Scratch* s) {
+__global__ void project_output(Matrix w, Batch<Count> batch, const Projected* s) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const B* input[Count];
     B* output[Count];
@@ -240,21 +244,21 @@ __device__ int slot_at(int first, int i) { return Full ? i : (first + i) % Windo
 // Chronological score order, regardless of the physical wrap point. The
 // eager BF16 reference rounds dot, scaled dot, relative bias, and sum.
 template<bool Full>
-__global__ void scores(const B* keys, const B* bias, const int* position, Scratch* s) {
+__global__ void scores(const B* keys, const B* bias, const int* position, Scratch* s, Projected* p) {
     int head = blockIdx.y, lane = threadIdx.x & 31;
     int pos = *position, n = count_at<Full>(pos);
     int first = pos + 1 - n;
     for (int i = blockIdx.x * Warps + threadIdx.x / 32; i < n; i += gridDim.x * Warps) {
         int slot = slot_at<Full>(first, i);
         const B* key = keys + slot * KVWidth + (head / 3) * D;
-        const B* q = s->projections + Q + head * D;
+        const B* q = p->projections + Q + head * D;
         float dot = 0;
         #pragma unroll
         for (int d = lane; d < D; d += 32) dot += float(q[d]) * float(key[d]);
         dot = bf(bf(warp_sum(dot)) * 0.08838834764831845f);
         int lag = n - 1 - i;
         if (lag < Window) {
-            float rel = lane < R ? float(s->projections[Rel + head * R + lane]) *
+            float rel = lane < R ? float(p->projections[Rel + head * R + lane]) *
                                    float(bias[lane * Window + lag]) : 0.0f;
             dot = bf(dot + bf(warp_sum(rel)));
         }
@@ -283,11 +287,11 @@ __device__ float reduce_block(float x, float* shared) {
 }
 
 template<bool Full>
-__global__ void probabilities(Scratch* s, const int* position) {
+__global__ void probabilities(Scratch* s, const int* position, Projected* p) {
     __shared__ float shared[Warps];
     int n = count_at<Full>(*position);
     float* a = s->logits[blockIdx.x];
-    float sink = float(s->projections[Sink + blockIdx.x]);
+    float sink = float(p->projections[Sink + blockIdx.x]);
     float peak = sink;
     for (int i = threadIdx.x; i < n; i += Threads) peak = fmaxf(peak, a[i]);
     peak = reduce_block<true>(peak, shared);
@@ -303,7 +307,7 @@ __global__ void probabilities(Scratch* s, const int* position) {
 
 // Each partition processes 512 rows. Short sequences exit unused blocks
 // without reading scratch. Long sequences need no position-dependent launches.
-constexpr int Chunk = MaxLen / MaxParts;
+static_assert(MaxLen % Chunk == 0);
 template<bool Full>
 __global__ void mix_values(const B* values, const int* position, Scratch* s) {
     int pos = *position, n = count_at<Full>(pos), begin = blockIdx.x * Chunk;
@@ -329,19 +333,19 @@ __global__ void mix_values(const B* values, const int* position, Scratch* s) {
 }
 
 template<bool Full>
-__global__ void apply_gate(Scratch* s, const int* position) {
+__global__ void apply_gate(Scratch* s, const int* position, Projected* p) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int n = count_at<Full>(*position);
     float sum = 0;
     for (int i = 0; i * Chunk < n; ++i) sum += s->parts[i][idx];
-    float gate = 1.0f / (1.0f + expf(-float(s->projections[Gate + idx])));
-    s->gated[idx] = __float2bfloat16_rn(bf(sum) * gate);
+    float gate = 1.0f / (1.0f + expf(-float(p->projections[Gate + idx])));
+    p->gated[idx] = __float2bfloat16_rn(bf(sum) * gate);
 }
 
 template<bool Full, int Count>
 void run_attention(const std::unordered_map<std::string, void*>& weights, int layer,
                    Batch<Count> batch, B* cache, int capacity, Scratch* s, cudaStream_t stream,
-                   void* history_after_first) {
+                   void* history_after_first, B* second_cache) {
     const auto& key = names[layer];
     auto get = [&](const std::string& name) {
         auto p = weights.at(name);
@@ -362,31 +366,32 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
     const B *kc = get(key.kc), *vc = get(key.vc);
     const B *bias = get(key.bias);
     int rows = Full ? capacity : std::min(capacity, Window);
-    B* keys = cache + History;
-    B* values = keys + rows * KVWidth;
     dim3 score_grid(std::min(64, (rows + Warps - 1) / Warps), H);
     dim3 mix_grid((rows + Chunk - 1) / Chunk, H);
     constexpr int blocks = (Full ? End : KTap) / Warps;
-    if (packed) project_inputs<true><<<blocks, Threads, 0, stream>>>(w, batch, s);
-    else project_inputs<false><<<blocks, Threads, 0, stream>>>(w, batch, s);
+    if (packed) project_inputs<true><<<blocks, Threads, 0, stream>>>(w, batch, s->projected);
+    else project_inputs<false><<<blocks, Threads, 0, stream>>>(w, batch, s->projected);
     // Complete each token's cache reads before preparing the next. This also
     // protects the oldest live slot when a sliding window wraps mid-pair.
     for (int t = 0; t < Count; ++t) {
+        B* history = t == 1 && second_cache ? second_cache : cache;
+        B* keys = history + History;
+        B* values = keys + rows * KVWidth;
         const int* position = batch.token[t].position;
-        prepare<Full><<<2 * (H + KV), 32, 0, stream>>>(s[t].projections, qs, rs, kc, vc,
-                                                        cache, keys, values, position);
-        scores<Full><<<score_grid, Threads, 0, stream>>>(keys, bias, position, s + t);
-        probabilities<Full><<<H, Threads, 0, stream>>>(s + t, position);
-        mix_values<Full><<<mix_grid, Threads, 0, stream>>>(values, position, s + t);
-        apply_gate<Full><<<QWidth / Threads, Threads, 0, stream>>>(s + t, position);
+        prepare<Full><<<2 * (H + KV), 32, 0, stream>>>(s->projected[t].projections, qs, rs, kc, vc,
+                                                        history, keys, values, position);
+        scores<Full><<<score_grid, Threads, 0, stream>>>(keys, bias, position, s, s->projected + t);
+        probabilities<Full><<<H, Threads, 0, stream>>>(s, position, s->projected + t);
+        mix_values<Full><<<mix_grid, Threads, 0, stream>>>(values, position, s);
+        apply_gate<Full><<<QWidth / Threads, Threads, 0, stream>>>(s, position, s->projected + t);
         if (Count == 2 && t == 0 && history_after_first) {
             auto status = cudaMemcpyAsync(history_after_first, cache, sizeof(B) * History,
                                           cudaMemcpyDeviceToDevice, stream);
             if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
         }
     }
-    if (packed) project_output<true><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s);
-    else project_output<false><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s);
+    if (packed) project_output<true><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s->projected);
+    else project_output<false><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s->projected);
 }
 
 Token token(const void* q, const void* k, const void* v, void* out, const int* position) {
@@ -401,13 +406,16 @@ Token token(const void* q, const void* k, const void* v, void* out, const int* p
 template<int Count>
 void dispatch(const std::unordered_map<std::string, void*>& weights, int layer,
               Batch<Count> batch, void* cache, int capacity, void* scratch, cudaStream_t stream,
-              void* history_after_first = nullptr) {
+              void* history_after_first = nullptr, void* second_cache = nullptr) {
     ink_attention_bytes(capacity, layer);
-    if (capacity < Count || !cache || !scratch || ((uintptr_t(cache) | uintptr_t(scratch)) & 255))
+    if (second_cache && (Count != 2 || history_after_first || cache == second_cache ||
+                         (uintptr_t(second_cache) & 255)))
+        throw std::invalid_argument("invalid second attention cache");
+    if (capacity < (second_cache ? 1 : Count) || !cache || !scratch || ((uintptr_t(cache) | uintptr_t(scratch)) & 255))
         throw std::invalid_argument("invalid attention cache or scratch");
     auto run = layer % 6 == 5 ? run_attention<true, Count> : run_attention<false, Count>;
     run(weights, layer, batch, static_cast<B*>(cache), capacity, static_cast<Scratch*>(scratch),
-        stream, history_after_first);
+        stream, history_after_first, static_cast<B*>(second_cache));
 }
 } // namespace
 
@@ -437,7 +445,7 @@ void ink_prepare_attention(std::unordered_map<std::string, void*>& weights,
 
 size_t ink_attention_bytes(int capacity) {
     if (capacity < 1 || capacity > MaxLen) throw std::invalid_argument("attention capacity");
-    return sizeof(B) * (History + 2 * KVWidth * capacity);
+    return sizeof(B) * (History + 2 * size_t(KVWidth) * capacity);
 }
 
 size_t ink_attention_bytes(int capacity, int layer) {
@@ -459,7 +467,19 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
                         const void* q1, const void* k1, const void* v1,
                         void* out0, void* out1, void* cache, int capacity,
                         const int* pos0, const int* pos1, void* scratch, cudaStream_t stream,
-                        void* history_after_first) {
+                        void* history_after_first, void* second_cache) {
     Batch<2> batch{{token(q0, k0, v0, out0, pos0), token(q1, k1, v1, out1, pos1)}};
-    dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_after_first);
+    dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_after_first, second_cache);
+}
+
+void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
+                         const void* q, const void* k, const void* v, void* out, void* cache,
+                         int capacity, const int* positions, void* scratch, cudaStream_t stream) {
+    Batch<InkAttentionRows> batch{};
+    for (int t = 0; t < InkAttentionRows; ++t) {
+        int i = t*2304;
+        batch.token[t] = token(static_cast<const B*>(q)+i, static_cast<const B*>(k)+i,
+                               static_cast<const B*>(v)+i, static_cast<B*>(out)+i, positions+t);
+    }
+    dispatch(weights, layer, batch, cache, capacity, scratch, stream);
 }

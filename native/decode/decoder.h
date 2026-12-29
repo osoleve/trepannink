@@ -11,14 +11,39 @@ extern "C" {
 typedef struct { const char *key; uint64_t offset, bytes; } ink_tensor;
 typedef struct ink_decoder ink_decoder;
 const char *ink_failure(void);
+/* Initialize the primary CUDA context before hashing a large shard. */
+int ink_prepare_device(void);
 ink_decoder *ink_open(int fd, const ink_tensor *tensors, size_t n, int capacity, int graph);
 void ink_close(ink_decoder *);
+/* Exclusive mode for two independent causal streams. Enable on an idle,
+ * reset decoder without a saved prefix. Once enabled use only these lane
+ * calls and ink_close. Each array index denotes a fixed physical slot.
+ * token=-1 means inactive. A null record consumes a prompt token only.
+ * Otherwise provide one 814056-byte host output buffer per prediction.
+ * Serialize calls, reset before changing slot ownership. */
+typedef struct {
+    int32_t token;
+    uint32_t selected;
+    uint64_t request, step;
+    void *record;
+} ink_lane;
+int ink_lanes_enable(ink_decoder *);
+int ink_lane_reset(ink_decoder *, int slot);
+int ink_lane_prefill(ink_decoder *, int slot, const int32_t *ids, int count);
+int ink_lanes_step(ink_decoder *, ink_lane slots[2]);
 /* With option bit 2 set, return the last step's 244 GPU timestamps in ns. */
 int ink_profile(ink_decoder *, uint64_t *out);
 int ink_reset(ink_decoder *);
 /* One immutable warm prefix per decoder. Replaced only on explicit save. */
 int ink_save_prefix(ink_decoder *);
 int ink_restore_prefix(ink_decoder *);
+/* Prefix only. Consume count consecutive IDs from host memory synchronously.
+ * Leave the final prompt ID to a prediction call. No queued chain or edit.
+ * Returns 0 on success, -1 on error. */
+int ink_prefill(ink_decoder *, const int32_t *ids, int count);
+/* Replace lookup and embed_norm for one serial step. Host BF16[2304]
+ * copied immediately. Pass NULL to clear a pending replacement. */
+int ink_input_embedding(ink_decoder *, const void *row);
 /* Pass=0 clears a previous edit. Otherwise add a 2304-float vector to the
  * requested pass endpoint on the next step only. */
 int ink_edit(ink_decoder *, int pass, const float *delta);
@@ -45,6 +70,9 @@ int ink_queue(ink_decoder *, int token, uint64_t request, uint64_t step);
 int ink_read(ink_decoder *, uint64_t request, uint64_t step,
              void *record, uint32_t *selected);
 int ink_discard(ink_decoder *);
+/* Fetch [count,4,2304] host BF16 taps immediately after a completed
+ * single step or speculative pair. count includes committed inputs only. */
+int ink_last_taps(ink_decoder *, int count, void *out);
 /* Consecutive positions. Both outputs null consumes two prompt IDs.
  * Otherwise provide 2*814056 bytes and two uint32s. The second ID is
  * speculative. Return the number of valid decisions (1 or 2), -1 on error. */

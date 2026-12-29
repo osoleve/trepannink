@@ -43,6 +43,27 @@ extern "C" void capture(int layer, int capacity, char** names, void** addresses,
     check(cudaGraphDestroy(captured));
 }
 
+extern "C" void capture_block(int layer, int capacity, char** names, void** addresses, int n,
+                              char* inputs, char* output, char* cache, int* position, void* scratch) {
+    std::unordered_map<std::string, void*> weights;
+    for (int i = 0; i < n; ++i)
+        weights["model.llm.layers." + std::to_string(layer) + ".attn." + names[i]] = addresses[i];
+    constexpr int row = 4608, slab = InkAttentionRows*row;
+    check(cudaStreamCreate(&stream));
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    for (int i=0; i<InkAttentionRows; ++i) {
+        auto q = inputs + i*row;
+        ink_attention(weights, layer, q, q+slab, q+2*slab, output+i*row, cache,
+                      capacity, position+i, scratch, stream);
+    }
+    ink_attention_block(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
+                        cache+ink_attention_bytes(capacity, layer), capacity, position, scratch, stream);
+    cudaGraph_t captured;
+    check(cudaStreamEndCapture(stream, &captured));
+    check(cudaGraphInstantiate(&graph, captured, 0));
+    check(cudaGraphDestroy(captured));
+}
+
 extern "C" void replay() {
     check(cudaGraphLaunch(graph, stream));
     check(cudaStreamSynchronize(stream));

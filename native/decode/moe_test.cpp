@@ -88,6 +88,8 @@ void test(bool nv4) {
         std::string key = p + "experts." + (first ? "w13_weight" : "w2_weight");
         auto *w = static_cast<Byte*>(weights[key] = storage.alloc(E*H*row_bytes));
         auto *sc = static_cast<Byte*>(weights[key+"_scale"] = storage.alloc(E*H*groups));
+        gpu(cudaMemset(w, 0, E*H*row_bytes));
+        gpu(cudaMemset(sc, 0, E*H*groups));
         std::vector<Byte> data(H*row_bytes), scale(H*groups);
         std::vector<float> out(K*H), amax(E);
         float denom = first ? 203.f : 331.f;
@@ -182,6 +184,33 @@ void test(bool nv4) {
     std::printf(" graph_replays=%d mean_us=%.2f\n", repeats, 1000*ms/repeats);
     gpu(cudaEventDestroy(start));
     gpu(cudaEventDestroy(end));
+    gpu(cudaGraphExecDestroy(exec));
+    gpu(cudaGraphDestroy(graph));
+
+    // Vary the first component to change expert overlap and sorted ranks.
+    // The unmaterialized experts contribute zero. Compare all rows bitwise.
+    constexpr int N = InkPromptRows;
+    std::vector<BF> batch(N*H), serial(N*H), grouped(N*H);
+    for (auto &v : batch) v = bf((int(random() % 17)-8) / 16.f);
+    for (int i = 0; i < N; ++i) batch[i*H] = bf((i-6)*.125f);
+    auto bx = static_cast<BF*>(storage.copy(batch));
+    auto by = static_cast<BF*>(storage.alloc(batch.size()*2));
+    auto work = storage.alloc(8u<<20);
+    for (int i = 0; i < N; ++i)
+        ink_moe(weights, layer, bx+i*H, by+i*H, work, stream);
+    gpu(cudaStreamSynchronize(stream));
+    gpu(cudaMemcpy(serial.data(), by, serial.size()*2, cudaMemcpyDeviceToHost));
+    gpu(cudaMemset(by, 0xff, batch.size()*2));
+    gpu(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    ink_moe_block(weights, layer, bx, by, work, stream);
+    gpu(cudaGetLastError());
+    gpu(cudaStreamEndCapture(stream, &graph));
+    gpu(cudaGraphInstantiate(&exec, graph, 0));
+    gpu(cudaGraphLaunch(exec, stream));
+    gpu(cudaStreamSynchronize(stream));
+    gpu(cudaMemcpy(grouped.data(), by, grouped.size()*2, cudaMemcpyDeviceToHost));
+    if (serial != grouped) throw std::runtime_error("grouped MoE mismatch");
+    std::printf("%d grouped MoE rows match serial\n", N);
     gpu(cudaGraphExecDestroy(exec));
     gpu(cudaGraphDestroy(graph));
     gpu(cudaStreamDestroy(stream));

@@ -61,30 +61,56 @@ def main():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--pipeline", action="store_true", help="native greedy, three outstanding records")
     mode.add_argument("--lookahead", action="store_true", help="native greedy, verify a repeated suffix in pairs")
+    mode.add_argument("--mtp", action="store_true", help="CUDA DSpark proposals verified by native greedy decisions")
+    p.add_argument("--gpu-sampling", action="store_true", help="CUDA sampler for nonzero temperatures")
+    p.add_argument("--block-prefill", action="store_true", help="consume prompt IDs in blocks of 32")
     p.add_argument("--serial-prefill", action="store_true", help="native baseline, process one prompt ID at a time")
     p.add_argument("--packing", choices=("none", "head", "attention", "both"),
                    help="cache losslessly packed BF16 weights on the native backend")
     p.add_argument("--temperature", type=float, default=0.)
     p.add_argument("--top-p", type=float, default=1.)
     args = p.parse_args()
+    capacity = 65536 if args.backend == "native" else 32768
+    if args.block_prefill and args.serial_prefill:
+        p.error("choose one prefill mode")
+    if args.mtp and (args.block_prefill or args.serial_prefill):
+        p.error("MTP collects taps during its own serial prefill")
+    if args.gpu_sampling and args.temperature == 0:
+        p.error("--gpu-sampling requires nonzero temperature")
     if (args.output.exists() or not args.output.parent.is_dir() or args.steps < 1
-            or len(args.ids)+args.steps > 32768 or not all(0 <= t < VOCAB for t in args.ids)):
-        p.error("expected a new output directory, valid tokens and a request that fits in 32768 positions")
+            or len(args.ids)+args.steps > capacity or not all(0 <= t < VOCAB for t in args.ids)):
+        p.error(f"expected a new output directory, valid tokens and a request that fits in {capacity} positions")
     settings = Settings(args.temperature, args.top_p)
     from .loop import _digest, _WEIGHTS_BY_CONFIG, load_model
     source = dict(backend=args.backend, requested_steps=args.steps,
                   checkpoint=_WEIGHTS_BY_CONFIG.get(_digest(args.model/"config.json")))
     if args.backend == "native":
-        if args.readout == "eager" or ((args.pipeline or args.lookahead) and args.temperature):
+        if args.readout == "eager" or ((args.pipeline or args.lookahead or args.mtp) and args.temperature):
             p.error("native uses CUDA readout and only greedy generation supports pipeline or lookahead")
         from .native import Decoder
-        with Decoder(args.model, len(args.ids)+args.steps-1,
-                     paired_prefill=not args.serial_prefill, packing=args.packing or "both") as decoder:
-            rows = decoder.generate(args.ids, steps=args.steps, seed=args.seed,
-                                    settings=settings, pipeline=args.pipeline, lookahead=args.lookahead)
+        from contextlib import ExitStack
+        with ExitStack() as stack:
+            sampler = proposer = None
+            if args.gpu_sampling:
+                from .gpu_sampling import GpuSampler
+                sampler = stack.enter_context(GpuSampler())
+            if args.mtp:
+                from .mtp import Proposer
+                from .mtp_cuda import GpuProposer
+                from .speculative import generate as speculative_generate
+                proposer = stack.enter_context(GpuProposer(Proposer(args.model)))
+            decoder = stack.enter_context(Decoder(
+                args.model, len(args.ids)+args.steps-1, paired_prefill=not args.serial_prefill,
+                block_prefill=args.block_prefill, packing=args.packing or "both"))
+            if proposer is not None:
+                rows = speculative_generate(decoder, proposer, args.ids, steps=args.steps, seed=args.seed)
+            else:
+                rows = decoder.generate(args.ids, steps=args.steps, seed=args.seed, sampler=sampler,
+                                        settings=settings, pipeline=args.pipeline, lookahead=args.lookahead)
             print(json.dumps(archive(args.output, args.ids, rows, provenance=source)))
         return
-    if args.pipeline or args.lookahead or args.serial_prefill or args.packing:
+    if (args.pipeline or args.lookahead or args.mtp or args.serial_prefill or args.block_prefill
+            or args.gpu_sampling or args.packing):
         p.error("pipeline, lookahead, packing and serial prefill require --backend native")
     from native.transport import Ring
 

@@ -1,0 +1,136 @@
+"""Host checks, plus opt-in full trace comparison on a GB10."""
+import ctypes as C
+import os
+import unittest
+from unittest.mock import Mock
+
+from trepannink.engine import VOCAB
+from trepannink.lanes import Lanes
+from trepannink.native import Decoder
+
+
+def _fake():
+    d = Mock(handle=1, capacity=8, _active=False, _prefix=None)
+
+    def run(handle, slots):
+        for slot in slots:
+            if slot.record:
+                slot.selected = slot.token + 1
+                C.c_uint32.from_address(slot.record).value = slot.token
+        return 0
+
+    d.lib.ink_lanes_step.side_effect = run
+    d._verified.side_effect = lambda token, row: C.c_uint32.from_buffer_copy(row).value
+    return Lanes(d), d
+
+
+class LaneTests(unittest.TestCase):
+    def test_mixed_single_and_reset(self):
+        lanes, d = _fake()
+        lanes.prefill(1, [11, 12], 9)
+        result = lanes.step({1: (13, 9, 7, True), 0: (1, 4, 0, False)})
+        self.assertEqual(result, {1: (14, 13), 0: None})
+        self.assertEqual(lanes.step({1: (14, 9, 8, True)}), {1: (15, 14)})
+        lanes.reset(1)
+        self.assertEqual(lanes.prefix(0), (1,))
+        self.assertEqual(lanes.prefix(1), ())
+        self.assertEqual(lanes.step({1: (2, 8, 0, True), 0: (3, 4, 5, True)}),
+                         {0: (4, 3), 1: (3, 2)})
+        self.assertEqual(d.lib.ink_lanes_step.call_count, 3)
+
+    def test_exact_rebind(self):
+        lanes, _ = _fake()
+        lanes.step({0: (1, 5, 0, True), 1: (2, 6, 0, True)})
+        for ids, request in (([], 7), ([1, 2], 7), ([2], 7), ([1], 6), ([1], 5)):
+            with self.assertRaises(ValueError):
+                lanes.rebind(0, ids, request)
+        lanes.rebind(0, [1], 7)
+        lanes.step({0: (3, 7, 0, True)})
+        self.assertEqual(lanes.prefix(0), (1, 3))
+
+    def test_reject_before_launch(self):
+        lanes, d = _fake()
+        lanes.step({0: (0, 3, 0, True)})
+        for batch in ({}, {True: (0, 5, 0, True)}, {2: (0, 1, 0, False)},
+                      {0: (1, 4, 1, True)}, {1: (1, 3, 0, True)},
+                      {0: (1, 3, 0, True)}, {0: (1, 3, 1, 1)},
+                      {1: (0, -1, 0, True)}, {1: (0, 0, 2**64, True)},
+                      {0: (0, 3, 1, True), 1: (VOCAB, 5, 0, True)}):
+            with self.assertRaises(ValueError):
+                lanes.step(batch)
+        with self.assertRaises(ValueError):
+            lanes.prefill(0, [1]*8, 3)
+        self.assertEqual(d.lib.ink_lanes_step.call_count, 1)
+        self.assertEqual(lanes.prefix(0), (0,))
+        lanes.reset(0)
+        with self.assertRaises(ValueError):
+            lanes.step({0: (0, 5, 0, True), 1: (1, 5, 0, True)})
+
+    def test_corrupt_trace_retires_both(self):
+        lanes, d = _fake()
+        d._verified.side_effect = [3, RuntimeError("bad trace")]
+        with self.assertRaises(RuntimeError):
+            lanes.step({0: (3, 5, 0, True), 1: (4, 6, 0, True)})
+        with self.assertRaises(RuntimeError):
+            lanes.reset(0)
+        with self.assertRaises(RuntimeError):
+            lanes.step({1: (7, 6, 1, True)})
+        self.assertEqual(d.lib.ink_lanes_step.call_count, 1)
+
+    @unittest.skipUnless(os.getenv("TREPANNINK_LANES_MODEL"), "opt-in release CUDA lane test")
+    def test_serial_equivalence(self):
+        # A single loaded checkpoint. Collect serial oracle bytes before
+        # permanently switching this decoder into independent lane mode.
+        with Decoder(os.environ["TREPANNINK_LANES_MODEL"], 64) as d:
+            a, b, c = list(range(40)), list(range(80, 125)), [901, 907, 903, 902]
+
+            def serial(ids, start):
+                d.reset()
+                return [d.step(t, predict=i >= start)[:2] for i, t in enumerate(ids)]
+
+            aa, bb, cc = serial(a, 35), serial(b, 41), serial(c, 1)
+            d.reset()
+            lanes = Lanes(d)
+            lanes.prefill(0, a[:35], 10)
+            lanes.prefill(1, b[:39], 20)
+
+            def check(batch, expected):
+                actual = lanes.step(batch)
+                self.assertEqual(actual.keys(), expected.keys())
+                for slot, oracle in expected.items():
+                    if oracle is None:
+                        self.assertIsNone(actual[slot])
+                    else:
+                        token, payload = actual[slot]
+                        self.assertEqual(token, oracle[0])
+                        # Do not dump 814056-byte private traces on a mismatch.
+                        self.assertTrue(payload == oracle[1], f"trace differs for slot {slot}")
+
+            check({1: (b[39], 20, 0, False),
+                   0: (a[35], 10, 0, True)},
+                  {0: aa[35], 1: None})
+            lanes.step({1: (b[40], 20, 0, False)})
+            check({1: (b[41], 20, 0, True),
+                   0: (a[36], 10, 1, True)},
+                  {0: aa[36], 1: bb[41]})
+            check({0: (a[37], 10, 2, True)}, {0: aa[37]})
+            check({1: (b[42], 20, 1, True)}, {1: bb[42]})
+            lanes.reset(0)
+            check({0: (c[0], 30, 0, False),
+                   1: (b[43], 20, 2, True)},
+                  {0: None, 1: bb[43]})
+            lanes.rebind(1, b[:44], 40)
+            check({0: (c[1], 30, 0, True),
+                   1: (b[44], 40, 0, True)},
+                  {0: cc[1], 1: bb[44]})
+            lanes.reset(1)
+            check({0: (c[2], 30, 1, True),
+                   1: (c[0], 50, 0, False)},
+                  {0: cc[2], 1: None})
+            check({0: (c[3], 30, 2, True),
+                   1: (c[1], 50, 0, True)},
+                  {0: cc[3], 1: cc[1]})
+            lanes.reset(0)
+            lanes.reset(1)
+            check({0: (c[0], 0, 0, False), 1: (c[0], 1, 0, False)}, {0: None, 1: None})
+            check({0: (c[1], 0, 0, True), 1: (c[1], 1, 0, True)}, {0: cc[1], 1: cc[1]})

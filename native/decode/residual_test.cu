@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 using B = __nv_bfloat16;
@@ -127,5 +128,50 @@ int main() {
         check(cudaGraphDestroy(graph));
     }
     puts("synthetic residual graph: 16 replays passed");
+    // Compare varied token-major rows, including both shared four-tap histories.
+    constexpr int N = 32;
+    std::vector<int> ids(N);
+    for (int i = 0; i < N; ++i) ids[i] = i%3;
+    auto tokens = upload(ids);
+    unsigned seed = 123;
+    auto random_rows = [&](int count) {
+        std::vector<B> data(count*N*D);
+        for (auto &v : data) {
+            seed = 1664525u*seed + 1013904223u;
+            v = B(float(int(seed>>24)-128)/64.f);
+        }
+        return upload(data);
+    };
+    blocks = random_rows(4);
+    previous = random_rows(2);
+    att = random_rows(1);
+    mlp = random_rows(1);
+    constexpr size_t count = 6*N*D;
+    auto rows = upload(std::vector<B>(count));
+    std::vector<B> expected(count), got(count);
+    std::vector<unsigned char> saved(256*1024), after(saved.size());
+    for (int layer : {6,11}) for (bool gated : {false,true}) {
+        for (int n : {1,N}) {
+            check(cudaMemsetAsync(cache, 0, saved.size(), s));
+            check(cudaMemsetAsync(rows, 0xff, count*sizeof(B), s));
+            for (int t = 0; t < N; t += n) {
+                int i = t*D;
+                auto h = rows+i;
+                ink_embed(w,tokens+t,h,s,n);
+                ink_pre(w,layer,blocks+4*i,h,gated?previous+2*i:nullptr,
+                        h+N*D,h+2*N*D,h+3*N*D,work,s,n);
+                ink_mid(w,layer,blocks+4*i,h,att+i,cache,h+4*N*D,work,s,n);
+                ink_post(w,layer,mlp+i,cache,h+5*N*D,work,s,n);
+            }
+            check(cudaStreamSynchronize(s));
+            check(cudaMemcpy((n==1?expected:got).data(), rows, count*sizeof(B), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy((n==1?saved:after).data(), cache, saved.size(), cudaMemcpyDeviceToHost));
+        }
+        if (std::memcmp(expected.data(), got.data(), count*sizeof(B)) || saved != after) {
+            fprintf(stderr, "layer %d gated %d residual block mismatch\n", layer, int(gated));
+            return 1;
+        }
+    }
+    puts("32-row residuals and histories match serial at both layers with and without gates");
     check(cudaDeviceReset());
 }
