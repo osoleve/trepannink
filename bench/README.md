@@ -19,7 +19,11 @@ Exit 0 means eligible for evidence review, 1 means valid but ineligible, and
 2 means malformed or incomparable input. The JSON report includes the plan,
 the SHA-256 of the input file, per-case metrics and reasons for ineligibility.
 
-## Collection contract
+## v1: exact replay
+
+This narrower screen requires both arms to reproduce a prevalidated greedy
+sequence exactly. It does not establish that a different decision is wrong.
+Use v2 below to compare decisions at the same prefixes after a divergence.
 
 Use UTF-8 JSONL with exactly the keys shown in the example. All counts and
 timestamps are nonnegative integers below 2^63. Digests are lowercase hex.
@@ -72,6 +76,50 @@ Exclude setup between requests. Intervals cannot overlap.
   checks a minimum of 814,060 bytes per ID for three 2,304-wide BF16 layer-17
   endpoints, 200,058 FP32 logits and a uint32 ID. Metadata is additional.
 
+## v2: teacher-forced decisions, not free generation
+
+Keep v1's JSONL layout, greedy selection, pairing, clock ordering and trace
+checks with these changes (see `forced_run` in `test_score.py`):
+
+- Plan: `schema: "trepannink.paired.v2"`, `scope: "teacher_forced_end_to_end"`.
+  Add `boundary` (`in_process` or `service`), `oracle_build` (immutable ID
+  distinct from both arms) and `tolerances` (both metrics below). Before
+  timing, freeze the plan and an independent reference implementation, e.g.
+  high-precision full-prefix evaluation of the pinned model. Never use one
+  arm as the other's oracle or fit tolerances to the observed differences.
+- Case: replace `expected_sha256` with `trajectory_sha256` and `oracle_sha256`.
+  The former hashes the entire prompt including cached IDs followed by the
+  N−1 forced inputs, using the ID encoding above. N is `decode_tokens`.
+  The latter hashes the frozen reference artifact tying the oracle build,
+  model, tokenizer and ordered prefixes to their full reference scores.
+- Request: add the actual `boundary`, `trajectory_sha256` computed from the
+  logical IDs actually consumed (not copied from the plan), and the digest
+  `oracle_sha256` of the artifact used. All must match the plan. Record
+  `incremental_calls` = N−1: prefill selects the first ID, then feed one
+  prescribed ID per cached forward, never the arm's choice. No bulk scoring
+  or speculative steps. Hash all N actual greedy choices in `output_sha256`.
+  `ok` means the forced request succeeded; tool prefixes do not imply a
+  coherent generated call. `different_output_pairs` counts unequal request
+  digests, not positions. It never gates eligibility.
+- Each arm reports `checked_steps` = N and `errors` with the two measured
+  maxima over **all** positions. For oracle probabilities p and arm q from
+  full softcapped logits (unit-temperature softmax, no filtering), and
+  actual chosen ID y, use `max_tv` = maximum of ½ Σ |p−q| and `max_regret` =
+  maximum of max(p) − p[y]. Reject nonfinite tensors before reduction.
+  Errors must be finite numbers in [0,1]; limits in [0,1). Each arm's
+  `worst_errors` across repeats must be at or below both declared limits.
+
+Time submission through synchronization including prefill, forcing, selections,
+candidate capture, verification and final drain. Include transport and parsing
+on both sides for `service`. Keep independent scoring outside both clocks:
+use captured records or a matched untimed validation replay for the untraced
+baseline; require the same build, cache setup, trajectory and arm-local
+decision digest. Retain the per-step evidence privately. If replay cannot
+be matched, do not qualify the run. The scorer cannot authenticate summaries,
+oracle independence, preregistration or actual execution. Report only
+`forced_steps_per_s` and speedup for this fixed workload, not free-generation
+throughput, tool success or general model quality.
+
 ## Decision and limitations
 
 Require measured data, cold text and warm tool cases, and at least 12 pairs
@@ -86,7 +134,7 @@ per case. Every planned case must pass both checks below.
    when no rank qualifies. With six blocks, even the slowest must win.
 
 This bound assumes independent, identically distributed blocks. Inspect raw
-timings for thermal drift, cache leakage and correlated noise. Time to first
+timings for thermal drift, cache leakage and correlated noise. For v1, time to first
 token (median and nearest-rank p95), post-first throughput (remaining IDs
 divided by first-to-last time), and time after the last ID are diagnostics.
 
