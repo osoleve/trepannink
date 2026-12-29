@@ -166,20 +166,33 @@ def exercise(cuda, lib, rng, full):
                 raise AssertionError(f"layer {layer} pair {step}: nonidentical {name}")
         print("layer", layer, "pair", step, "matches serial output, history and cache")
     lib.release()
-    rows = 8
-    x, y, pos = allocate(3 * rows * 4608), allocate(2 * rows * 4608), allocate(rows * 4)
-    lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch)
-    for step in [0, 1021, capacity - rows]:
-        upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
-        upload(pos, np.arange(step, step + rows, dtype=np.int32))
-        lib.replay()
-        for name, ptr, n in [("output", y, rows * 4608), ("cache", caches, cache_bytes)]:
-            raw = np.empty((2, n), np.uint8)
-            check(cuda.cudaMemcpy(c.c_void_p(raw.ctypes.data), ptr, raw.nbytes, 2))
-            if not np.array_equal(raw[0], raw[1]):
-                raise AssertionError(f"layer {layer} block {step}: nonidentical {name}")
-        print("layer", layer, "block", step, "matches serial output and cache")
-    lib.release()
+    # Compare all rows and both sides of the undo point. The dense old
+    # slots distinguish a valid wrapped read from a newly overwritten one.
+    x, y, pos = allocate(3 * 32 * 4608), allocate(2 * 32 * 4608), allocate(32 * 4)
+    extra = allocate(1 << 20)
+    packed = c.c_void_p(lib.pack(layer, names, addrs, len(w), allocate(lib.packed_bytes())))
+    for packing in (None, packed):
+        for capacity, lengths in [(2048, (1, 2, 3, 7, 8, 9, 14, 15, 16, 17, 18, 19, 31, 32)),
+                                  (4097, (15, 29, 32)), (8193, (17, 32)), (CAPACITY, (8, 17, 32))]:
+            size = 12288 + (capacity if full else 1024)*4096
+            # Keep duplicate cache copies adjacent for this capacity.
+            upload(caches, bits(pair_rng.standard_normal(size // 2, dtype=np.float32)))
+            check(cuda.cudaMemcpy(c.c_void_p(caches.value+size), caches, size, 3))
+            for rows in lengths:
+                lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
+                                  rows, history, extra if rows > 16 else None, packing)
+                for step in (0, 1021, capacity - rows):
+                    upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
+                    upload(pos, np.arange(step, step + rows, dtype=np.int32))
+                    lib.replay()
+                    for name, ptr, n in [("output", y, rows * 4608), ("history", history, 12288),
+                                         ("cache", caches, size)]:
+                        raw = np.empty((2, n), np.uint8)
+                        check(cuda.cudaMemcpy(c.c_void_p(raw.ctypes.data), ptr, raw.nbytes, 2))
+                        if not np.array_equal(raw[0], raw[1]):
+                            raise AssertionError(f"layer {layer} cap {capacity} block {rows} at {step}: {name}")
+                print("packed" if packing else "raw", "layer", layer, "capacity", capacity, "rows", rows, "matches serial, history and cache")
+                lib.release()
     for ptr in buffers:
         check(cuda.cudaFree(ptr))
 
@@ -193,6 +206,8 @@ def main():
                         "--compiler-options=-fPIC", "attention.cu", "attention_test.cpp",
                         "-o", target], check=True, cwd=HERE)
         lib = c.CDLL(str(target))
+        lib.packed_bytes.restype = c.c_size_t
+        lib.pack.restype = c.c_void_p
         lib.capture.restype = lib.capture_block.restype = lib.replay.restype = lib.release.restype = None
         for full in (False, True):
             exercise(cuda, lib, rng, full)

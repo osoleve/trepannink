@@ -9,6 +9,7 @@ from random import Random
 import secrets
 from threading import Thread
 
+from bench.prefill import prompt
 from bench.matched import counters, need, stream
 from bench.sequences import cases
 from bench.token_stream import digest, handler, packed
@@ -70,6 +71,8 @@ def main():
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--baseline-build", required=True)
     p.add_argument("--repeats", type=int, default=12)
+    p.add_argument("--long", action="store_true",
+                   help="run the two long prefill prompts with an empty prefix cache")
     args = p.parse_args()
     need(args.repeats > 0 and args.repeats % 2 == 0, "use a positive even number of pairs")
     os.umask(0o077)
@@ -78,9 +81,12 @@ def main():
     args.out.mkdir(mode=0o700)
     tok = Tokenizer.from_file(str(args.model/"tokenizer.json"))
     tok.encode_special_tokens = True
-    prompts = list(prefixes(cases(args.model)))
+    if args.long:
+        prompts = [("prefill", prompt()[:n]) for n in (1024, 2048)]
+    else:
+        prompts = list(prefixes(cases(args.model)))
     root = Path(__file__).resolve().parents[1]
-    with Decoder(args.model, 512, packing="both", block_prefill=True,
+    with Decoder(args.model, 2049 if args.long else 512, packing="both", block_prefill=True,
                  release_file_cache=True, head_dtype="float32") as d:
         with (args.out/"sweep.jsonl").open("x") as results:
             plan = dict(schema="cold-first-id-v1", repeats=args.repeats,

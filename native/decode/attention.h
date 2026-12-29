@@ -6,7 +6,10 @@
 #include <unordered_map>
 
 inline constexpr int InkMaxCapacity = 65536;
-inline constexpr int InkAttentionRows = 8;
+inline constexpr int InkAttentionRows = 8;  // Default call width.
+inline constexpr int InkAttentionTile = 16;
+inline constexpr int InkAttentionMaxRows = 32;
+inline constexpr size_t InkAttentionExtra = 1u << 20;
 
 // Per layer invocation, including a separate cache for each recurrent pass.
 // The one-argument form accommodates either type of layer. The two-argument
@@ -46,10 +49,13 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
                         const int* pos0, const int* pos1, void* scratch, cudaStream_t stream,
                         void* history_after_first = nullptr, void* second_cache = nullptr);
 
-// Contiguous BF16[rows][2304], 1..InkAttentionRows consecutive
+// Contiguous BF16[rows][2304], 1..InkAttentionTile consecutive
 // device positions. Shared scratch remains 8 MiB. Optional history receives
 // the 12,288 bytes of K/V convolution state before the last position.
+// History must be BF16-aligned. To process up to InkAttentionMaxRows
+// positions, provide a disjoint 16-byte-aligned InkAttentionExtra buffer.
 void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
                          const void* q, const void* k, const void* v, void* out, void* cache,
                          int capacity, const int* positions, void* scratch, cudaStream_t stream,
-                         int rows = InkAttentionRows, void* history_before_last = nullptr);
+                         int rows = InkAttentionRows, void* history_before_last = nullptr,
+                         void* extra = nullptr);

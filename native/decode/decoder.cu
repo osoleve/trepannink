@@ -515,8 +515,8 @@ struct ink_decoder {
     // position order within every convolution and sliding-window update.
     void prompt_forward(Byte *sequence, int N) {
         const size_t slab = N*Row;
-        static_assert(InkPromptRows == 32 && InkAttentionRows == 8);
-        static_assert(16*InkPromptRows*Row <= 4*MiB);
+        static_assert(InkPromptRows == 32 && InkPromptRows <= InkAttentionMaxRows);
+        static_assert(16*InkPromptRows*Row + InkAttentionExtra <= 4*MiB);
         auto tokens = reinterpret_cast<int*>(prompt.p);
         auto positions = tokens + N;
         auto scratch = arena.p+5*MiB;
@@ -550,12 +550,10 @@ struct ink_decoder {
             ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,q,k,v,residual,st,N);
             tick();
             auto save=undo+visit*Saved;
-            for(int t=0;t<N;t+=InkAttentionRows) {
-                size_t i=t*Row;
-                ink_attention_block(weights,layer,q+i,k+i,v+i,attn+i,postcache+Post,
-                                    cap,positions+t,scratch,st,std::min(InkAttentionRows,N-t),
-                                    t+InkAttentionRows>=N ? save+2*History : nullptr);
-            }
+            // The final MiB of the existing prompt buffer can hold all
+            // projections while attention consumes smaller causal tiles.
+            ink_attention_block(weights,layer,q,k,v,attn,postcache+Post,cap,positions,
+                                scratch,st,N,save+2*History,prompt.p+256+4*MiB-InkAttentionExtra);
             tick();
             ink_mid(weights,layer,blocks,hidden,attn,postcache,input,residual,st,N,save);
             tick();

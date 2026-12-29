@@ -43,21 +43,47 @@ extern "C" void capture(int layer, int capacity, char** names, void** addresses,
     check(cudaGraphDestroy(captured));
 }
 
+extern "C" size_t packed_bytes() { return ink_attention_pack_bytes(); }
+
+// Reuse one synthetic layer's matrices to exercise the production packer.
+// Only the tested layer is read back. The other layers need valid inputs
+// during packing, including the two extra 32-row projections of full layers.
+extern "C" void* pack(int layer, char** names, void** addresses, int n, void* storage) {
+    std::unordered_map<std::string, void*> weights;
+    for (int i = 0; i < 24; ++i) {
+        auto p = "model.llm.layers." + std::to_string(i) + ".attn.";
+        for (int j = 0; j < n; ++j) weights[p + names[j]] = addresses[j];
+        if (i % 6 == 5 && layer % 6 != 5) {
+            weights[p+"k_sconv.weight_proj"] = weights.at(p+"wq_du.weight");
+            weights[p+"v_sconv.weight_proj"] = weights.at(p+"wq_du.weight");
+        }
+    }
+    ink_prepare_attention(weights, storage, nullptr);
+    check(cudaDeviceSynchronize());
+    return weights.at("model.llm.layers." + std::to_string(layer) + ".attn._packed12");
+}
+
 extern "C" void capture_block(int layer, int capacity, char** names, void** addresses, int n,
-                              char* inputs, char* output, char* cache, int* position, void* scratch) {
+                              char* inputs, char* output, char* cache, int* position, void* scratch,
+                              int rows, char* histories, void* extra, void* packed) {
     std::unordered_map<std::string, void*> weights;
     for (int i = 0; i < n; ++i)
         weights["model.llm.layers." + std::to_string(layer) + ".attn." + names[i]] = addresses[i];
-    constexpr int row = 4608, slab = InkAttentionRows*row;
+    constexpr int row = 4608, history = 12288;
+    const int slab = rows*row;
     check(cudaStreamCreate(&stream));
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    for (int i=0; i<InkAttentionRows; ++i) {
+    for (int i=0; i<rows; ++i) {
+        if (i == rows-1)
+            check(cudaMemcpyAsync(histories, cache, history, cudaMemcpyDeviceToDevice, stream));
         auto q = inputs + i*row;
         ink_attention(weights, layer, q, q+slab, q+2*slab, output+i*row, cache,
                       capacity, position+i, scratch, stream);
     }
+    if (packed) weights["model.llm.layers." + std::to_string(layer) + ".attn._packed12"] = packed;
     ink_attention_block(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
-                        cache+ink_attention_bytes(capacity, layer), capacity, position, scratch, stream);
+                        cache+ink_attention_bytes(capacity, layer), capacity, position, scratch, stream,
+                        rows, histories+history, extra);
     cudaGraph_t captured;
     check(cudaStreamEndCapture(stream, &captured));
     check(cudaGraphInstantiate(&graph, captured, 0));

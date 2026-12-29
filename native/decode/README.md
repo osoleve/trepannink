@@ -45,9 +45,21 @@ groups can reuse weights. Every valid slot has one writer. Mixing still
 uses sorted expert IDs. The [replay diagnostic](../../bench/expert-traffic.md)
 compares the grouped result with serial evaluation on all 48 visits.
 
-Block prefill accepts exact lengths up to 32. Each attention call takes
-one to eight consecutive rows. A new shape runs eagerly while the host
-records the same operations for reuse. No padding enters the state. The
+Block prefill accepts exact lengths up to 32. Each prompt projection
+shares a decoded weight row across warps in one CUDA block. A warp computes
+two positions through length 16 and four above it. Only live rows are
+written. The largest projection uses a spare MiB in the prompt workspace.
+
+Attention consumes those projections in tiles of at most 16 positions.
+Each position reads earlier raw projections for convolution and only the
+causal prefix of the tile's new keys and values. Delaying writes to the
+ring until those reads complete keeps old keys alive across a wrap.
+The commit also reconstructs the pre-final history for a fork. Large
+context limits reduce the number of simultaneous full-attention positions
+to fit the same 8 MiB scratch space. See [measurements and tests](../../bench/attention-tiles.md).
+
+A new shape runs eagerly while the host records the same operations
+for reuse. No padding enters the state. The
 graph for each length and physical lane is shared by ordinary prefill and
 first predictions on that lane. There is no first-block prediction in
 two-lane mode. CUDA graphs stay allocated until decoder close.
