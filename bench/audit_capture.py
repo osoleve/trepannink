@@ -1,0 +1,144 @@
+"""Audit a saved greedy capture without importing the producer."""
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import random
+import struct
+import sys
+import zipfile
+
+import numpy as np
+
+VOCAB = 200058
+FIELDS = set('request step position prefix_sha256 settings seed uniform token retained intervention readout'.split())
+
+
+class Invalid(ValueError):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Invalid(reason)
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), 'duplicate JSON field')
+    return obj
+
+
+def array(z, name, shape, dtype):
+    # Only the producer's uncompressed NPY 1.0 members. Bound before allocating.
+    info = z.getinfo(name + '.npy')
+    require(info.compress_type == zipfile.ZIP_STORED and info.file_size <= 820000,
+            'unsupported member encoding or size')
+    data = io.BytesIO(z.read(info))
+    fmt = np.lib.format
+    require(fmt.read_magic(data) == (1, 0), 'unsupported NPY version')
+    actual, fortran, dt = fmt.read_array_header_1_0(data)
+    valid = dt == dtype if dtype else dt.kind == 'U' and 0 < dt.itemsize <= 65536
+    require(valid and actual == shape and not fortran, name + ' dtype or shape')
+    # No pickle loader, even for metadata. Reject trailing or truncated data.
+    return np.frombuffer(data.read(), dtype=dt).reshape(shape)
+
+
+def decision(path):
+    with zipfile.ZipFile(path) as z:
+        require(sorted(z.namelist()) == ['logits.npy', 'meta.npy', 'passes_bf16.npy'],
+                'unexpected NPZ members')
+        meta = json.loads(array(z, 'meta', (), None).item(), object_pairs_hook=unique)
+        states = array(z, 'passes_bf16', (3, 2304), '<u2')
+        logits = array(z, 'logits', (VOCAB,), '<f4')
+    require(not np.any((states & 0x7f80) == 0x7f80), 'nonfinite BF16')
+    require(np.isfinite(logits).all(), 'nonfinite logits')
+    winner = int(np.argmax(logits))
+    require(type(meta) is dict and meta.keys() == FIELDS, 'metadata fields')
+    require(type(meta['token']) is int and meta['token'] == winner, 'greedy argmax mismatch')
+    return meta, int(np.count_nonzero(logits == logits[winner]) > 1)
+
+
+def identity(m):
+    s = m['settings']
+    require(type(s) is dict and s.keys() == {'temperature', 'top_p'}, 'unsupported settings')
+    require(type(s['temperature']) in (int, float) and s['temperature'] == 0,
+            'unsupported sampler: greedy only')
+    require(type(s['top_p']) in (int, float) and 0 < s['top_p'] <= 1, 'invalid top_p')
+    require(m['readout'] in ('cuda', 'eager'), 'unsupported readout')
+    require(type(m['intervention']) is str and m['intervention'].strip(), 'invalid intervention')
+    require(type(m['request']) is int and 0 <= m['request'] < 2**64, 'invalid request')
+    require(type(m['seed']) is int, 'invalid seed')
+    return s, m['seed'], m['request'], m['readout'], m['intervention']
+
+
+def audit(folder, ids, steps=None):
+    require(0 < len(ids) < 32768 and all(type(t) is int and 0 <= t < VOCAB for t in ids),
+            'invalid prompt IDs')
+    receipt = folder / 'complete.json'
+    require(receipt.is_file() and not receipt.is_symlink() and receipt.stat().st_size <= 4096,
+            'missing or invalid completion receipt')
+    summary = json.loads(receipt.read_text(encoding='utf-8'), object_pairs_hook=unique)
+    n = summary.get('steps') if type(summary) is dict else None
+    require(type(n) is int and 1 <= n <= 32768 - len(ids), 'invalid step count')
+    if steps is not None:
+        require(n <= steps <= 32768 - len(ids), 'invalid requested limit or excess rows')
+    require(sum(1 for _ in folder.iterdir()) == n + 1, 'missing, extra or partial files')
+    prefix = hashlib.sha256(struct.pack(f'<{len(ids)}I', *ids))
+    output = hashlib.sha256()
+    ties = 0
+    for i in range(n):
+        path = folder / f'{i:05d}.npz'
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 900000,
+                f'step {i}: missing or invalid file')
+        try:
+            m, tied = decision(path)
+            key = identity(m)
+            if i == 0:
+                initial = key
+                rng = random.Random(m['seed'])
+            require(key == initial, 'changed run identity')
+            for field, expected in [('step', i), ('position', len(ids)+i-1), ('retained', 1)]:
+                require(type(m[field]) is int and m[field] == expected, 'invalid ' + field)
+            require(m['prefix_sha256'] == prefix.hexdigest(), 'wrong prefix')
+            require(type(m['uniform']) is float and m['uniform'] == rng.random(), 'wrong uniform')
+            stopped = m['token'] in (200006, 199999)
+            require(i == n-1 or not stopped, 'row after stop')
+        except Invalid as exc:
+            raise Invalid(f'step {i}: {exc}') from None
+        except Exception:
+            raise Invalid(f'step {i}: unreadable decision') from None
+        token = struct.pack('<I', m['token'])
+        prefix.update(token)
+        output.update(token)
+        ties += tied
+    require(steps is None or n == steps or stopped, 'short capture without stop')
+    require(summary == dict(steps=n, output_sha256=output.hexdigest(),
+                            final_prefix_sha256=prefix.hexdigest()), 'completion receipt mismatch')
+    return dict(steps=n, tied_steps=ties)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error('invalid arguments; see --help')  # Never echo IDs.
+
+
+def main():
+    parser = Parser(description=__doc__)
+    parser.add_argument('folder', type=Path)
+    parser.add_argument('--steps', type=int, help='original generation limit')
+    parser.add_argument('--ids', nargs='+', required=True)
+    args = parser.parse_args()
+    try:
+        print(json.dumps(audit(args.folder, list(map(int, args.ids)), args.steps)))
+        return 0
+    except Invalid as exc:
+        print('audit failed:', exc, file=sys.stderr)
+    except Exception:
+        print('audit failed: invalid IDs, directory or receipt', file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
