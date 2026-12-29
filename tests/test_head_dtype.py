@@ -1,0 +1,97 @@
+"""Head precision is a run setting, independent of the FP32 logit storage."""
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+from io import StringIO
+import json
+from pathlib import Path
+import random
+import struct
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from bench.audit_capture import audit, Invalid
+from trepannink import __main__ as cli, serve
+from trepannink.engine import Record, ROW_BYTES
+from trepannink.sampling import Settings
+
+
+def decision():
+    prefix = hashlib.sha256(struct.pack("<I", 11)).hexdigest()
+    return Record(0, 0, 0, prefix, Settings(0, 1), 77, random.Random(77).random(),
+                  0, bytes(ROW_BYTES), 1, "none", "cuda")
+
+
+class PrecisionTest(unittest.TestCase):
+    def setUp(self):
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def test_native_cli_and_bound_receipts(self):
+        hashes = set()
+        for dtype, options in [("bfloat16", []), ("float32", ["--head-dtype", "float32"])]:
+            path = self.root / dtype
+            argv = ["trepannink", str(self.root), str(path), "--backend", "native",
+                    "--ids", "11", "--steps", "1", *options]
+            with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()),
+                  patch("trepannink.loop._digest", return_value=serve.RELEASE),
+                  patch("trepannink.native.Decoder") as decoder):
+                decoder.return_value.__enter__.return_value.generate.return_value = [decision()]
+                cli.main()
+            self.assertEqual(decoder.call_args.kwargs["head_dtype"], dtype)
+            self.assertEqual(audit(path, [11])["head_dtype"], dtype)
+            receipt = path / "complete.json"
+            summary = json.loads(receipt.read_bytes())
+            self.assertEqual(summary["source"]["head_dtype"], dtype)
+            hashes.add(summary["source"]["records_sha256"])
+            with np.load(path / "00000.npz", allow_pickle=False) as data:
+                self.assertEqual(json.loads(data["meta"].item())["head_dtype"], dtype)
+                self.assertEqual(data["logits"].dtype, np.dtype("<f4"))
+            for label in ["float32" if dtype == "bfloat16" else "bfloat16", "fp16", None]:
+                summary["source"]["head_dtype"] = label
+                receipt.write_text(json.dumps(summary))
+                with self.assertRaisesRegex(Invalid, "head dtype"):
+                    audit(path, [11])
+            del summary["source"]["head_dtype"]
+            receipt.write_text(json.dumps(summary))
+            with self.assertRaisesRegex(Invalid, "head dtype"):
+                audit(path, [11])
+        self.assertEqual(len(hashes), 2)
+
+    def test_new_native_capture_requires_explicit_precision(self):
+        with self.assertRaisesRegex(ValueError, "head dtype"):
+            cli.archive(self.root / "unlabeled", [11], [decision()],
+                        provenance=dict(backend="native"))
+
+    def test_reference_rejects_native_precision(self):
+        argv = ["trepannink", str(self.root), str(self.root/"case"), "--ids", "11",
+                "--head-dtype", "bfloat16"]
+        with (patch.object(sys, "argv", argv), redirect_stderr(StringIO()) as stderr,
+              self.assertRaises(SystemExit)):
+            cli.main()
+        self.assertIn("--backend native", stderr.getvalue())
+        with self.assertRaises(ValueError):
+            cli.archive(self.root / "invalid", [11], [decision()],
+                        provenance=dict(backend="reference", head_dtype="float32"))
+
+    def test_service_startup_and_observation(self):
+        for dtype, options in [("float32", []), ("bfloat16", ["--head-dtype", "bfloat16"])]:
+            path = self.root / (dtype + ".jsonl")
+            argv = ["serve", str(self.root), "--cpu-sampling", "--observe", str(path), *options]
+            with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as stdout,
+                  patch.dict(sys.modules, {"tokenizers": Mock()}),
+                  patch.object(serve, "_digest", return_value=serve.RELEASE),
+                  patch.object(serve, "Decoder") as decoder,
+                  patch.object(serve, "Server") as server):
+                def emit():
+                    chat = server.call_args.args[0]
+                    chat.observer(decision())
+                server.return_value.__enter__.return_value.serve_forever.side_effect = emit
+                serve.main()
+            self.assertEqual(decoder.call_args.kwargs["head_dtype"], dtype)
+            self.assertIn("head_dtype=" + dtype, stdout.getvalue())
+            self.assertEqual(json.loads(path.read_bytes())["head_dtype"], dtype)

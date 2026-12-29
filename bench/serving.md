@@ -5,6 +5,11 @@ The only served model name is `inkling-2-mini`. A pinned release checkpoint
 is required. Keep experimental checkpoints in a separate offline environment.
 The chat server contains no tools and never executes a generated call.
 
+The server keeps the output projection in FP32 through the softcap.
+Use `--head-dtype bfloat16` to reproduce the earlier server setting.
+Startup and observation frames identify the setting. The timing screens
+below predate the change. See the [numerical comparison](numerics.md).
+
 ## Start a disposable client test
 
 Build on a DGX Spark from the repository root. Supply the release directory
@@ -93,11 +98,10 @@ These are small engineering checks. No user conversations were used.
   agreed. One 61-decision seeded sampling check matched between GPU and CPU.
 * We also supplied the ten successive prefixes of
   `11 22 33 11 220 15 13 20 33 11` to a separate release vLLM instance
-  and the native target. Greedy winners agreed at 9 of 10 positions, with
-  47 of 50 top-five IDs in common. At the first position native chose 198
-  and vLLM chose 220. This cross-machine diagnostic leaves the numerical
-  difference unresolved. It cannot determine which computation is closer
-  to the model specification.
+  and the native target. Greedy winners originally agreed at 9 of 10
+  positions. At the first position native chose 198 and vLLM chose 220.
+  The [repeat with both precisions](numerics.md) explains the change
+  and corrects the original top-five overlap count to 46 of 50.
 
 ## Draft verification
 
@@ -170,6 +174,7 @@ from replay. A single-stream routing capture also disagreed with its replay
 starting at visit 12, with different expert sets in 180 of 1,008 visits.
 Subsequent probes sometimes matched completely, including one comparison
 of mapped and copied weights across 12 inputs and all 338 debug rows.
-The cause is unresolved. The low-level `mapped_weights=True` experiment
-warns at startup and is unavailable to the chat server. Use copied weights
-for research. The ordinary CPU/GPU trace ring remains shared in both modes.
+A later capture localized a first difference to the expert output
+([details](numerics.md)). The trigger is unresolved. The decoder now
+rejects `mapped_weights=True` and always copies weights. The ordinary
+CPU/GPU trace ring remains shared.

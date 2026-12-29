@@ -14,7 +14,7 @@ def example(d, root, model):
     root.mkdir(mode=0o700)
     prompt, steps = [11, 22, 33], 8
     d.save_prefix(prompt[:-1])
-    source = dict(backend="native", requested_steps=steps,
+    source = dict(backend="native", head_dtype=d.head_dtype, requested_steps=steps,
                   checkpoint=_WEIGHTS_BY_CONFIG[_digest(model/"config.json")])
     delta = np.ones(2304, dtype=np.float32)
     def branch(i):

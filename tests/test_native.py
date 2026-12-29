@@ -119,7 +119,7 @@ class NativeTest(unittest.TestCase):
         data = bytes(ROW_BYTES)
         prefix = hashlib.sha256(struct.pack("<I",42)).hexdigest()
         row = Record(0,0,0,prefix,Settings(0,1),0,0.8444218515250481,0,data,1,"none","cuda")
-        source = dict(backend="native", requested_steps=1, checkpoint="1"*64)
+        source = dict(backend="native", head_dtype="bfloat16", requested_steps=1, checkpoint="1"*64)
         with TemporaryDirectory() as root:
             path, other = Path(root)/"a", Path(root)/"b"
             archive(path,[42],[row],provenance=source)

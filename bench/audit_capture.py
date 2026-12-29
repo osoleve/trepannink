@@ -55,7 +55,9 @@ def decision(path):
     require(not np.any((states & 0x7f80) == 0x7f80), 'nonfinite BF16')
     require(np.isfinite(logits).all(), 'nonfinite logits')
     winner = int(np.argmax(logits))
-    require(type(meta) is dict and meta.keys() == FIELDS, 'metadata fields')
+    require(type(meta) is dict and meta.keys() in (FIELDS, FIELDS | {'head_dtype'}), 'metadata fields')
+    if 'head_dtype' in meta:
+        require(meta['head_dtype'] in ('bfloat16', 'float32'), 'invalid head dtype')
     require(type(meta['token']) is int and meta['token'] == winner, 'greedy argmax mismatch')
     return meta, int(np.count_nonzero(logits == logits[winner]) > 1)
 
@@ -83,11 +85,17 @@ def audit(folder, ids, steps=None):
     n = summary.get('steps') if type(summary) is dict else None
     require(type(n) is int and 1 <= n <= 65536 - len(ids), 'invalid step count')
     source = None
+    head_dtype = None  # Legacy receipts do not assert precision.
     if 'source' in summary:
         source = summary.pop('source')
-        require(type(source) is dict and source.keys() ==
-                {'backend','checkpoint','requested_steps','records_sha256'}, 'invalid provenance')
+        fields = {'backend', 'checkpoint', 'requested_steps', 'records_sha256'}
+        require(type(source) is dict and source.keys() in (fields, fields | {'head_dtype'}),
+                'invalid provenance')
         require(source['backend'] in ('native','reference'), 'invalid backend')
+        if 'head_dtype' in source:
+            head_dtype = source['head_dtype']
+            require(source['backend'] == 'native' and head_dtype in ('bfloat16', 'float32'),
+                    'invalid head dtype provenance')
         require(type(source['checkpoint']) is str and len(source['checkpoint']) == 64
                 and all(c in '0123456789abcdef' for c in source['checkpoint']), 'checkpoint digest')
         require(type(source['requested_steps']) is int and
@@ -109,6 +117,7 @@ def audit(folder, ids, steps=None):
                 with path.open('rb') as src:
                     files.update(hashlib.file_digest(src, 'sha256').digest())
             m, tied = decision(path)
+            require(m.get('head_dtype') == head_dtype, 'head dtype differs from receipt')
             if source and source['backend'] == 'native':
                 require(m['readout'] == 'cuda', 'native run with non-native readout')
             key = identity(m)
@@ -134,7 +143,10 @@ def audit(folder, ids, steps=None):
     require(not source or files.hexdigest() == source['records_sha256'], 'record hash mismatch')
     require(summary == dict(steps=n, output_sha256=output.hexdigest(),
                             final_prefix_sha256=prefix.hexdigest()), 'completion receipt mismatch')
-    return dict(steps=n, tied_steps=ties)
+    result = dict(steps=n, tied_steps=ties)
+    if head_dtype is not None:
+        result['head_dtype'] = head_dtype
+    return result
 
 
 class Parser(argparse.ArgumentParser):

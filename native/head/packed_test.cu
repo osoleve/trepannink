@@ -1,6 +1,7 @@
 // Standalone test. Include the implementation to check every unpacked bit.
 // nvcc -std=c++17 -O3 -arch=sm_121 packed_test.cu -o packed_test
 #include "inkhead.cu"
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -44,6 +45,58 @@ struct Result {
     float logits[vocab];
     unsigned id;
 };
+
+// Distinct FP32 dots 34.5 and 34.546875 round to the same BF16 value.
+// A negative second component reverses the ordering in the other request.
+// Fill both tiles with nonzero values so packed projections cannot escape
+// to the raw weights. The remaining hidden components are zero.
+__global__ void rounding_fixture(__nv_bfloat16 *w, __nv_bfloat16 *h) {
+    int i = threadIdx.x;
+    w[198*width+i] = i == 0 ? 34.f : .5f;
+    w[220*width+i] = i == 0 ? 34.f : .546875f;
+    if (i < 2) {
+        h[i] = 1.f;
+        h[width+i] = i == 0 ? 1.f : -1.f;
+    }
+}
+
+void check_rounding(unsigned short *w, unsigned short *h, void *packed,
+                    Result *r, cudaStream_t s) {
+    check(cudaMemsetAsync(w,0,2ull*width*vocab,s));
+    check(cudaMemsetAsync(h,0,4*width,s));
+    rounding_fixture<<<1,256,0,s>>>((__nv_bfloat16*)w,(__nv_bfloat16*)h);
+    check(cudaGetLastError());
+    check(ink_head_pack(w,packed,s));
+    std::vector<Result> results(8);
+    for (bool full : {false,true}) {
+        auto single = full ? ink_head_fp32 : ink_head;
+        auto cached = full ? ink_head_packed_fp32 : ink_head_packed;
+        auto pair = full ? ink_head_pair_fp32 : ink_head_pair;
+        auto both = full ? ink_head_pair_packed_fp32 : ink_head_pair_packed;
+        for (int i=0;i<2;++i) {
+            check(single(h+i*width,w,r[i].logits,&r[i].id,s));
+            check(cached(h+i*width,w,packed,r[i+2].logits,&r[i+2].id,s));
+        }
+        check(pair(h,h+width,w,r[4].logits,r[5].logits,&r[4].id,&r[5].id,s));
+        check(both(h,h+width,w,packed,r[6].logits,r[7].logits,&r[6].id,&r[7].id,s));
+        check(cudaStreamSynchronize(s));
+        check(cudaMemcpy(results.data(),r,8*sizeof(Result),cudaMemcpyDeviceToHost));
+        for (int i=0;i<8;++i) {
+            auto& result = results[i];
+            float sign = i%2 ? -1.f : 1.f;
+            float a = 30.f * tanhf((34.f + sign*.5f)/30.f);
+            float b = 30.f * tanhf((34.f + sign*(full ? .546875f : .5f))/30.f);
+            if (result.id != (full && i%2 == 0 ? 220u : 198u) ||
+                !(fabsf(result.logits[198]-a) < 1.e-5f && fabsf(result.logits[220]-b) < 1.e-5f) ||
+                (result.logits[198] == result.logits[220]) == full ||
+                memcmp(&result,&results[i%2],sizeof(Result))) {
+                fprintf(stderr,"softcap rounding mismatch, fp32=%d result=%d id=%u\n",full,i,result.id);
+                std::exit(1);
+            }
+        }
+    }
+    printf("BF16 tie and FP32 separation verified for single/pair and raw/packed heads\n");
+}
 }
 
 int main() {
@@ -121,4 +174,5 @@ int main() {
         printf("ms: raw %.4f, packed %.4f, raw pair (both) %.4f, packed pair (both) %.4f\n",
                ms[0]/(2*repeats),ms[1]/(2*repeats),ms[2]/repeats,ms[3]/repeats);
     }
+    check_rounding(w,h,packed,r,s);
 }

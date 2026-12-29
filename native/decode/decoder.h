@@ -15,6 +15,8 @@ const char *ink_failure(void);
 int ink_prepare_device(void);
 ink_decoder *ink_open(int fd, const ink_tensor *tensors, size_t n, int capacity, int graph);
 void ink_close(ink_decoder *);
+/* ink_open option 128 preserves FP32 head dots before softcapping. */
+int ink_fp32_head(const ink_decoder *);
 /* Exclusive mode for two independent causal streams. Enable on an idle,
  * reset decoder without a saved prefix. Once enabled use only these lane
  * calls and ink_close. Each array index denotes a fixed physical slot.
@@ -58,6 +60,11 @@ int ink_step(ink_decoder *, int token, uint64_t request, uint64_t step,
  * eight FP32 mixing weights. Requests with this diagnostic bypass graphs. */
 int ink_step_routes(ink_decoder *, int token, uint64_t request, uint64_t step,
              void *record, uint32_t *selected, void *debug, const void *reference, void *routes);
+/* Diagnostic only. mask selects rows of a host 48 x 2304 BF16 matrix.
+ * Replace selected MLP outputs before post-convolution, retaining routes. */
+int ink_step_patched(ink_decoder *, int token, uint64_t request, uint64_t step,
+             void *record, uint32_t *selected, void *debug, void *routes,
+             const void *patches, uint64_t mask);
 /* Serialize host calls per decoder. After optional serial prefill, queue one
  * explicit token, then -1 for greedy GPU feedback on consecutive steps of
  * the same request. No pending edits. Up to three outstanding decisions.

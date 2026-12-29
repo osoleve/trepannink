@@ -20,8 +20,11 @@ All buffers are caller-owned, contiguous, disjoint and on the current CUDA devic
 
 Only the first 200,058 rows participate, including when the matrix has
 201,024 padded rows. The projection has no bias. One warp computes each dot
-product using FP32 accumulators, rounds the sum to nearest-even BF16,
-then writes `30.0f * tanhf(float(rounded) * (1.0f / 30.0f))`. A second kernel
+product using FP32 accumulators. The original functions round the sum to
+nearest-even BF16. The `_fp32` variants retain the FP32 sum. Both write
+`30.0f * tanhf(sum * (1.0f / 30.0f))` to the FP32 output. This choice
+applies to both single and paired projections with either weight layout.
+See the [full-vocabulary check](../../bench/numerics.md). A second kernel
 selects the smallest index attaining the maximum stored logit. NaNs outrank
 numeric values, with the first NaN winning.
 

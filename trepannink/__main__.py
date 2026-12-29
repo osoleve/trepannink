@@ -14,6 +14,13 @@ def archive(folder, ids, rows, *, provenance=None):
     """Write a bounded stream of self-contained NPZs and a final receipt."""
     import numpy as np
 
+    # Tag the serialized rows as well as the receipt, so records_sha256
+    # binds head precision even when both modes choose the same tokens.
+    if provenance and provenance.get("backend") == "native":
+        if provenance.get("head_dtype") not in ("bfloat16", "float32"):
+            raise ValueError("invalid native head dtype")
+    elif provenance and "head_dtype" in provenance:
+        raise ValueError("head dtype requires a native capture")
     folder.mkdir(mode=0o700)
     prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids))
     output = hashlib.sha256()
@@ -26,6 +33,8 @@ def archive(folder, ids, rows, *, provenance=None):
         states, logits = row.arrays()
         meta = {k: v for k, v in vars(row).items() if k not in ("payload", "settings")}
         meta["settings"] = vars(row.settings)
+        if provenance and "head_dtype" in provenance:
+            meta["head_dtype"] = provenance["head_dtype"]
         path = folder / f"{count:05d}.npz"
         temp = path.with_suffix(".partial")
         with temp.open("xb") as f:
@@ -58,6 +67,8 @@ def main():
     p.add_argument("--seed", type=int, default=77)
     p.add_argument("--backend", choices=("reference", "native"), default="reference")
     p.add_argument("--readout", choices=("eager", "cuda"))
+    p.add_argument("--head-dtype", choices=("float32", "bfloat16"),
+                   help="native output head precision (default bfloat16)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--pipeline", action="store_true", help="native greedy, three outstanding records")
     mode.add_argument("--lookahead", action="store_true", help="native greedy, verify a repeated suffix in pairs")
@@ -70,6 +81,8 @@ def main():
     p.add_argument("--temperature", type=float, default=0.)
     p.add_argument("--top-p", type=float, default=1.)
     args = p.parse_args()
+    if args.head_dtype and args.backend != "native":
+        p.error("--head-dtype requires --backend native")
     capacity = 65536 if args.backend == "native" else 32768
     if args.block_prefill and args.serial_prefill:
         p.error("choose one prefill mode")
@@ -85,6 +98,7 @@ def main():
     source = dict(backend=args.backend, requested_steps=args.steps,
                   checkpoint=_WEIGHTS_BY_CONFIG.get(_digest(args.model/"config.json")))
     if args.backend == "native":
+        source["head_dtype"] = args.head_dtype or "bfloat16"
         if args.readout == "eager" or ((args.pipeline or args.lookahead or args.mtp) and args.temperature):
             p.error("native uses CUDA readout and only greedy generation supports pipeline or lookahead")
         from .native import Decoder
@@ -101,7 +115,8 @@ def main():
                 proposer = stack.enter_context(GpuProposer(Proposer(args.model)))
             decoder = stack.enter_context(Decoder(
                 args.model, len(args.ids)+args.steps-1, paired_prefill=not args.serial_prefill,
-                block_prefill=args.block_prefill, packing=args.packing or "both"))
+                block_prefill=args.block_prefill, packing=args.packing or "both",
+                head_dtype=source["head_dtype"]))
             if proposer is not None:
                 rows = speculative_generate(decoder, proposer, args.ids, steps=args.steps, seed=args.seed)
             else:

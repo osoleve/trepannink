@@ -60,7 +60,9 @@ def compare_step(a, b):
 
 def compare(a, b, ids):
     # Check the entire archives, even the portions past the last shared prefix.
-    counts = [audit.audit(folder, ids)["steps"] for folder in (a, b)]
+    receipts = [audit.audit(folder, ids) for folder in (a, b)]
+    counts = [r["steps"] for r in receipts]
+    head_dtypes = [r.get("head_dtype") for r in receipts]
     sources = [json.loads((folder / "complete.json").read_bytes()).get("source", {})
                for folder in (a, b)]
     names = [{"native": "native", "reference": "reference"}.get(s.get("backend"), "")
@@ -77,7 +79,7 @@ def compare(a, b, ids):
         if row["winners"][0] != row["winners"][1]:
             split = i
             break
-    return dict(prompt=len(ids), counts=counts, names=names, checkpoint=checkpoint,
+    return dict(prompt=len(ids), counts=counts, names=names, head_dtypes=head_dtypes, checkpoint=checkpoint,
                 split=split, rows=rows)
 
 
@@ -154,7 +156,10 @@ if(d.demo) el('intro').textContent='A is untouched. In B we added 1 to every coo
 el('summary').textContent='Archived decisions · A '+d.counts[0]+' / B '+d.counts[1]+
   ' · '+d.checkpoint+'. '+(split ? 'Later choices would have different prefixes.' :
   equal ? 'Both archives passed the greedy audit.' : 'The remaining decisions have no counterpart.');
-for(let j=0;j<2;j++) el(j?'b':'a').textContent=(j?'B':'A')+(d.names[j]?' · '+d.names[j]:'');
+for(let j=0;j<2;j++){
+  const head=d.names[j]==='native'?' · head '+(d.head_dtypes[j]||'unknown'):'';
+  el(j?'b':'a').textContent=(j?'B':'A')+(d.names[j]?' · '+d.names[j]:'')+head;
+}
 const slider=el('slider'); slider.max=count; slider.disabled=count===1;
 const fmt=x=>x===null?'—':x===0?'0':Number(x.toPrecision(9)).toString();
 const heat=el('heat'), peak=d.rows.reduce((m,r)=>Math.max(m,...r.passes.map(v=>v[1])),0);

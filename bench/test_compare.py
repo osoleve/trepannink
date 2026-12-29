@@ -21,7 +21,7 @@ def digest(ids):
     return hashlib.sha256(np.array(ids, "<u4").tobytes()).hexdigest()
 
 
-def fixture(folder, pairs, backend=None):
+def fixture(folder, pairs, backend=None, head_dtype=None):
     folder.mkdir()
     outputs, files, rng = [], hashlib.sha256(), random.Random(67)
     states = np.zeros((3, 2304), dtype="<u2")
@@ -33,6 +33,8 @@ def fixture(folder, pairs, backend=None):
                     settings=dict(temperature=0, top_p=1), uniform=rng.random(),
                     readout="cuda", intervention="private</script>", retained=1,
                     token=int(logits.argmax()), prefix_sha256=digest(IDS + outputs))
+        if head_dtype:
+            meta["head_dtype"] = head_dtype
         outputs.append(meta["token"])
         path = folder / f"{step:05d}.npz"
         np.savez(path, logits=logits, passes_bf16=states, meta=json.dumps(meta))
@@ -42,6 +44,8 @@ def fixture(folder, pairs, backend=None):
     if backend:
         receipt["source"] = dict(checkpoint="a"*64, backend=backend,
                                  requested_steps=len(outputs), records_sha256=files.hexdigest())
+        if head_dtype:
+            receipt["source"]["head_dtype"] = head_dtype
     (folder / "complete.json").write_text(json.dumps(receipt))
     return folder
 
@@ -82,6 +86,16 @@ class ComparisonTest(unittest.TestCase):
         self.assertIsNone(partial["split"])
         self.assertEqual(len(partial["rows"]), 1)
         self.assertEqual(partial["checkpoint"], "Checkpoint match unknown")
+
+    def test_native_head_precision_and_legacy(self):
+        low = fixture(self.root / "low", [(1, 1)], "native", "bfloat16")
+        high = fixture(self.root / "high", [(1, 1.001)], "native", "float32")
+        result = compare.write_report(low, high, IDS, self.target)
+        self.assertEqual(result["head_dtypes"], ["bfloat16", "float32"])
+        self.assertEqual(result["split"], 0)
+        self.assertIn('"head_dtypes":["bfloat16","float32"]', self.target.read_text(encoding="utf-8"))
+        mixed = compare.compare(self.a, high, IDS)
+        self.assertEqual(mixed["head_dtypes"], [None, "float32"])
 
     def test_invalid_tail_and_wrong_prompt(self):
         with self.assertRaises(compare.audit.Invalid):

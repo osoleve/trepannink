@@ -81,7 +81,12 @@ class LaneTests(unittest.TestCase):
     def test_serial_equivalence(self):
         # A single loaded checkpoint. Collect serial oracle bytes before
         # permanently switching this decoder into independent lane mode.
-        with Decoder(os.environ["TREPANNINK_LANES_MODEL"], 64) as d:
+        for dtype in ("bfloat16", "float32"):
+            with self.subTest(head_dtype=dtype):
+                self._compare_lanes(dtype)
+
+    def _compare_lanes(self, dtype):
+        with Decoder(os.environ["TREPANNINK_LANES_MODEL"], 64, head_dtype=dtype) as d:
             a, b, c = list(range(40)), list(range(80, 125)), [901, 907, 903, 902]
 
             def serial(ids, start):

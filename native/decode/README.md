@@ -5,6 +5,15 @@ to verify the checkpoint and packed schema before calling into C++. The C ABI
 assumes verified pointers, sizes, tensor names and strides. The native process
 requires no PyTorch, Transformers, cuBLAS or Triton.
 
+The loader copies verified weights into the CUDA arena. Direct file-backed
+weight reads were retired after inconsistent cold replays. The shared
+trace ring is independent of weight loading. Optionally set
+`release_file_cache=True` to advise Linux to drop clean shard pages.
+
+`Decoder(..., head_dtype="float32")` keeps the projection in FP32 through
+softcapping. The default `"bfloat16"` rounds once before softcapping for
+older research captures. See [the comparison](../../bench/numerics.md).
+
 ## One position
 
 1. Normalize the token embedding. Process layers 0–5 once, 6–17 three

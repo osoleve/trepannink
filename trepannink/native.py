@@ -4,7 +4,6 @@ import hashlib
 import json
 import random
 import struct
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +59,11 @@ def _library():
     ptr, integer, u64 = C.c_void_p, C.c_int, C.c_uint64
     lib.ink_open.argtypes = [integer, C.POINTER(_Tensor), C.c_size_t, integer, integer]
     lib.ink_open.restype = ptr
+    try:
+        lib.ink_fp32_head.argtypes = [ptr]
+        lib.ink_step_patched.argtypes = [ptr, integer, u64, u64, ptr, ptr, ptr, ptr, ptr, u64]
+    except AttributeError as exc:
+        raise RuntimeError("Rebuild native/decode for head precision and MLP replay") from exc
     lib.ink_close.argtypes = [ptr]
     lib.ink_close.restype = None
     lib.ink_failure.argtypes = []
@@ -124,35 +128,39 @@ class Decoder:
     """One owner and one request at a time. Reset before reusing a cache."""
     def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
-                 release_file_cache=False):
+                 release_file_cache=False, head_dtype='bfloat16'):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
         modes = {"none": 0, "head": 8, "attention": 16, "both": 24}
         if packing not in modes:
             raise ValueError("unknown packing mode")
-        if mapped_weights and (hf_scales or release_file_cache):
-            raise ValueError("mapped weights require immutable, retained backing")
+        if mapped_weights:
+            raise ValueError("Direct file mapping retired due to inconsistent cold traces. "
+                             "Use copied weights with release_file_cache=True if needed.")
+        if head_dtype not in ("bfloat16", "float32"):
+            raise ValueError("expected bfloat16 or float32 output head")
+        self.head_dtype = head_dtype
         self.packing = packing
         self.paired_prefill = paired_prefill
         self.block_prefill = block_prefill
         root = Path(path).resolve(strict=True)
         self.lib = _library()
-        if mapped_weights:
-            warnings.warn("Experimental file mapping has produced inconsistent cold traces. "
-                          "Use copied weights for measurements.", RuntimeWarning, stacklevel=2)
-        if mapped_weights or release_file_cache:
+        if release_file_cache:
             self._check(self.lib.ink_prepare_device())
         _verify_checkpoint(root)
         with (root / _SHARD).open("rb") as f:
             table = _table(f)
             flags = int(bool(graph)) + 2*int(bool(profile)) + 4*int(bool(hf_scales)) + modes[packing]
-            if mapped_weights:
-                flags |= 32
+            if head_dtype == "float32":
+                flags |= 128
             if release_file_cache:
                 flags |= 64
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
         self._check(not self.handle)
+        if self.lib.ink_fp32_head(self.handle) != int(head_dtype == "float32"):
+            self.close()
+            raise RuntimeError("native head precision mismatch")
         self._out = C.create_string_buffer(ROW_BYTES)
         self._two = C.create_string_buffer(2*ROW_BYTES)
         self._active = False
@@ -200,16 +208,22 @@ class Decoder:
         return dict(embedding=us[0], layers=us[1:-2].reshape(48,5), final=us[-2], head=us[-1])
 
     def step(self, token, *, request=0, step=0, predict=True, debug=False, reference=None, edit=None,
-             routes=None):
-        """Consume one token. Supply np.empty(48, ROUTE) for an expert trace."""
+             routes=None, mlp_overrides=None):
+        """Consume one token. Supply np.empty(48, ROUTE) for an expert trace.
+
+        mlp_overrides maps zero-based visits to finite 2304-element BF16
+        vectors (uint16 bits). The override enters the post-MLP convolution.
+        Debug states show the substituted output, routes show the original
+        expert selection. Reset or restore before comparing another arm.
+        """
         if self._active:
             raise RuntimeError("finish or close the previous trajectory")
         self._live = ()
         return self._step(token, request=request, step=step, predict=predict, debug=debug,
-                          reference=reference, edit=edit, routes=routes)
+                          reference=reference, edit=edit, routes=routes, mlp_overrides=mlp_overrides)
 
     def _step(self, token, *, request=0, step=0, predict=True, debug=False, reference=None, edit=None,
-              routes=None):
+              routes=None, mlp_overrides=None):
         if type(token) is not int or not 0 <= token < VOCAB:
             raise ValueError("invalid input ID")
         if any(type(i) is not int or not 0 <= i < 2**64 for i in (request, step)):
@@ -223,6 +237,19 @@ class Decoder:
                                    or routes.dtype != ROUTE or not routes.flags.c_contiguous
                                    or not routes.flags.writeable):
             raise ValueError("expected writable contiguous array of 48 routes")
+        if mlp_overrides is not None:
+            if (not isinstance(mlp_overrides, dict) or not mlp_overrides
+                    or reference is not None or edit is not None):
+                raise ValueError("expected a nonempty MLP override map without reference or edit")
+            patches = np.zeros((48, WIDTH), dtype=np.uint16)
+            mask = 0
+            for visit, value in mlp_overrides.items():
+                if (type(visit) is not int or not 0 <= visit < 48 or not isinstance(value, np.ndarray)
+                        or value.shape != (WIDTH,) or value.dtype != np.uint16
+                        or ((value & 0x7f80) == 0x7f80).any()):
+                    raise ValueError("invalid MLP override visit or BF16 vector")
+                patches[visit] = value
+                mask |= 1 << visit
         if edit is not None:
             k, vector = edit
             v = np.ascontiguousarray(vector, dtype=np.float32)
@@ -231,11 +258,14 @@ class Decoder:
                 raise ValueError("invalid endpoint edit")
             self._check(self.lib.ink_edit(self.handle, k, v.ctypes.data))
         chosen = C.c_uint32()
-        self._check(self.lib.ink_step_routes(
-            self.handle, token, request, step, self._out if predict else None,
-            C.byref(chosen) if predict else None, states.ctypes.data if debug else None,
-            reference.ctypes.data if reference is not None else None,
-            routes.ctypes.data if routes is not None else None))
+        args = (self.handle, token, request, step, self._out if predict else None,
+                C.byref(chosen) if predict else None, states.ctypes.data if debug else None)
+        trace = routes.ctypes.data if routes is not None else None
+        if mlp_overrides is not None:
+            self._check(self.lib.ink_step_patched(*args, trace, patches.ctypes.data, mask))
+        else:
+            self._check(self.lib.ink_step_routes(*args, reference.ctypes.data if reference is not None else None,
+                                                 trace))
         if routes is not None:
             route_margins(routes)
         if not predict:

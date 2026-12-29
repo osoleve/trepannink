@@ -180,7 +180,7 @@ def check(d, extended=False):
     from trepannink.loop import _digest, _WEIGHTS_BY_CONFIG
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)/"rows"
-        source = dict(backend="native", requested_steps=8,
+        source = dict(backend="native", head_dtype=d.head_dtype, requested_steps=8,
                       checkpoint=_WEIGHTS_BY_CONFIG[_digest(Path("/model/config.json"))])
         archive(path, prompt, d.generate(prompt, steps=8, pipeline=True), provenance=source)
         print("Independent audit", audit(path,prompt,8))

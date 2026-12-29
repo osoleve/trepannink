@@ -12,7 +12,6 @@
 #include <fcntl.h>
 #include <memory>
 #include <stdexcept>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -68,8 +67,7 @@ struct Memory {
 } // namespace
 
 struct ink_decoder {
-    Byte *mapping=nullptr;
-    size_t mapping_bytes=0;
+    bool fp32_head=false;
     std::unordered_map<std::string,void*> weights;
     Memory model, arena, cache, prefix, packed_head, packed_attn, prompt;
     Memory second_cache;
@@ -106,32 +104,18 @@ struct ink_decoder {
         for(auto g: graphs) if(g) cudaGraphExecDestroy(g);
         if(ring) ink_destroy(ring);
         if(st) cudaStreamDestroy(st);
-        if(mapping) munmap(mapping,mapping_bytes);
     }
 
-    void load(int fd, const ink_tensor *table, size_t n, bool mapped) {
+    void load(int fd, const ink_tensor *table, size_t n) {
         require(fd>=0 && table && n==822, "expected pinned Inkling-2-Mini text tensors");
         struct stat meta{};
         require(!fstat(fd,&meta) && S_ISREG(meta.st_mode) && meta.st_size>0,"invalid model file");
-        if(mapped) {
-            int coherent=0, pageable=0;
-            gpu(cudaDeviceGetAttribute(&coherent,cudaDevAttrPageableMemoryAccessUsesHostPageTables,0));
-            gpu(cudaDeviceGetAttribute(&pageable,cudaDevAttrPageableMemoryAccess,0));
-            require(coherent && pageable,"GPU cannot use host page tables");
-            auto file=mmap(nullptr,meta.st_size,PROT_READ,MAP_PRIVATE,fd,0);
-            require(file!=MAP_FAILED,"could not map immutable model");
-            mapping=static_cast<Byte*>(file);
-            mapping_bytes=meta.st_size;
-        }
-        // Keep small or insufficiently aligned tensors in the normal arena.
-        // Vectorized matrix loads require at most 16-byte alignment.
-        auto direct=[&](const ink_tensor& t) { return mapped && t.bytes>=MiB && !(t.offset%16); };
         size_t need=0;
         for(size_t i=0;i<n;++i) {
             const auto& t=table[i];
             require(t.key && t.bytes && t.bytes <= 1024*MiB && t.offset < 24*1024*MiB, "invalid shard entry");
             require(t.offset+t.bytes<=size_t(meta.st_size),"short weight file");
-            if(!direct(t)) need+=align_up(t.bytes);
+            need+=align_up(t.bytes);
         }
         require(need < 22*1024*MiB, "invalid text size");
         model.reserve(need);
@@ -140,10 +124,6 @@ struct ink_decoder {
         auto dst=model.p;
         for(size_t i=0;i<n;++i) {
             const auto& t=table[i];
-            if(direct(t)) {
-                require(weights.emplace(t.key,mapping+t.offset).second,"duplicate tensor");
-                continue;
-            }
             require(weights.emplace(t.key,dst).second, "duplicate tensor");
             for(size_t j=0;j<t.bytes;) {
                 size_t count=std::min<size_t>(staging.size(),t.bytes-j);
@@ -178,6 +158,7 @@ struct ink_decoder {
     void init(int capacity, int options) {
         require(capacity>0 && capacity<=InkMaxCapacity,"invalid capacity");
         cap=capacity;
+        fp32_head=options & 128;
         gpu(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
         arena.reserve(26*MiB);
         in=reinterpret_cast<Input*>(arena.p);
@@ -309,7 +290,7 @@ struct ink_decoder {
     }
 
     void forward(bool predict, bool isolated, Byte *routes=nullptr, bool pair=false,
-                 int lane_mask=0) {
+                 int lane_mask=0, uint64_t patch_mask=0) {
         auto primary = lane_mask==2 ? second_cache.p : cache.p;
         const bool independent = lane_mask==3;
         const bool undo_pair = pair && predict && !independent;
@@ -376,6 +357,9 @@ struct ink_decoder {
                 ink_moe(weights,layer,used(first+4),x(first+5),scratch,st,
                         routes ? routes+visit*RouteSize : nullptr);
             tick();
+            // Diagnostics overwrite only the selected *output*, after the
+            // actual router and experts ran. The normal stream is unchanged.
+            if(patch_mask & (uint64_t(1)<<visit)) copy(x(first+5),y(visit));
             ink_post(weights,layer,used(first+5),postcache,x(first+6),residual,st);
             if(layer%6==0) copy(blocks+(layer/6)*Row,used(before));
             if(pair) {
@@ -399,12 +383,12 @@ struct ink_decoder {
             auto weight=weights.at("model.llm.unembed.weight");
             int status;
             if(packed_head.p) {
-                status=pair ? ink_head_pair_packed(x(337),y(337),weight,packed_head.p,
+                status=pair ? (fp32_head ? ink_head_pair_packed_fp32 : ink_head_pair_packed)(x(337),y(337),weight,packed_head.p,
                                                     scores,scores2,id,id+1,st)
-                            : ink_head_packed(used(337),weight,packed_head.p,scores,id,st);
+                            : (fp32_head ? ink_head_packed_fp32 : ink_head_packed)(used(337),weight,packed_head.p,scores,id,st);
             } else {
-                status=pair ? ink_head_pair(x(337),y(337),weight,scores,scores2,id,id+1,st)
-                            : ink_head(used(337),weight,scores,id,st);
+                status=pair ? (fp32_head ? ink_head_pair_fp32 : ink_head_pair)(x(337),y(337),weight,scores,scores2,id,id+1,st)
+                            : (fp32_head ? ink_head_fp32 : ink_head)(used(337),weight,scores,id,st);
             }
             require(status==0,"head launch failed");
         }
@@ -622,18 +606,22 @@ struct ink_decoder {
     }
 
     void step(int token, uint64_t request, uint64_t step, void *record, uint32_t *chosen,
-              void *debug, const void *oracle, void *routes=nullptr) {
+              void *debug, const void *oracle, void *routes=nullptr,
+              const void *patches=nullptr, uint64_t patch_mask=0) {
         require(!lanes && !chain,"serial stepping unavailable");
         require(!failed && pos < cap && token>=0 && token<int(V), "invalid token or position");
         require((record==nullptr)==(chosen==nullptr), "incomplete output buffers");
         require(!oracle || (!edit && !has_embedding), "isolated replay cannot be steered");
+        require((patches!=nullptr)==(patch_mask!=0) && !(patch_mask>>48) &&
+                (!patch_mask || (!oracle && !edit && !has_embedding)), "invalid MLP replay");
         Input host{token,pos,edit};
         gpu(cudaMemcpyAsync(in,&host,sizeof(host),cudaMemcpyHostToDevice,st));
         const bool predict=record!=nullptr;
         if(oracle) gpu(cudaMemcpyAsync(reference,oracle,Debug,cudaMemcpyHostToDevice,st));
+        if(patches) gpu(cudaMemcpyAsync(reference,patches,48*Row,cudaMemcpyHostToDevice,st));
         Byte *trace=routes ? arena.p+96*1024 : nullptr;
-        if(!oracle && !routes && !has_embedding && graphs[predict]) gpu(cudaGraphLaunch(graphs[predict],st));
-        else forward(predict,oracle!=nullptr,trace);
+        if(!patches && !oracle && !routes && !has_embedding && graphs[predict]) gpu(cudaGraphLaunch(graphs[predict],st));
+        else forward(predict,oracle!=nullptr,trace,false,0,patch_mask);
         if(routes) gpu(cudaMemcpyAsync(routes,trace,Routes,cudaMemcpyDeviceToHost,st));
         if(debug) gpu(cudaMemcpyAsync(debug,states,Debug,cudaMemcpyDeviceToHost,st));
         if(predict) publish(request,step);
@@ -646,6 +634,9 @@ struct ink_decoder {
 };
 
 extern "C" const char *ink_failure() { return failure.c_str(); }
+extern "C" int ink_fp32_head(const ink_decoder *d) {
+    return d ? int(d->fp32_head) : -1;
+}
 extern "C" int ink_prepare_device() {
     try { gpu(cudaSetDevice(0)); return 0; }
     catch(const std::exception& e) { failure=e.what(); return -1; }
@@ -657,13 +648,12 @@ extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int cap
         gpu(cudaGetDeviceProperties(&p,0));
         require(p.major==12 && p.minor==1 && p.integrated && p.canMapHostMemory, "expected a GB10");
         gpu(cudaSetDevice(0));
-        require(!((graph & 32) && (graph & 4)),"mapped weights are immutable");
+        require(!(graph & 32),"direct file mapping retired due to inconsistent cold traces");
         // On a shared-memory machine the just-verified shard can occupy
         // the pages CUDA needs to allocate the model and packed matrices.
         // Only advise on the caller's file, never the system page cache.
-        require(!((graph & 32) && (graph & 64)),"incompatible file options");
         if(graph & 64) posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
-        d->load(fd,table,n,graph & 32);
+        d->load(fd,table,n);
         if(graph & 64) posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
         d->init(capacity,graph);
         return d.release();
@@ -732,6 +722,16 @@ extern "C" int ink_edit(ink_decoder *d,int pass,const float *delta) {
         d->edit=pass;
         return 0;
     } catch(const std::exception& e) { failure=e.what(); return -1; }
+}
+extern "C" int ink_step_patched(ink_decoder *d,int token,uint64_t request,uint64_t step,
+                         void *record,uint32_t *selected,void *debug,void *routes,
+                         const void *patches,uint64_t mask) {
+    try {
+        require(d && patches && mask,"missing MLP patch");
+        d->step(token,request,step,record,selected,debug,nullptr,routes,patches,mask);
+        d->tap_count=1;
+        return 0;
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
 extern "C" int ink_step_routes(ink_decoder *d,int token,uint64_t request,uint64_t step,
                         void *record,uint32_t *selected,void *debug,const void *reference,void *routes) {

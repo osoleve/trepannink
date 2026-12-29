@@ -12,9 +12,9 @@ endpoints and the full score vector for each prediction.
 
 [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
-**Research preview.** Hardware checks cover release and TML-d24. We are
-still investigating numerical differences between execution modes. The
-speed measurements are exploratory.
+**Research preview.** Hardware checks cover release and TML-d24. See
+[why two candidates tied](bench/numerics.md) for the release precision
+check. The speed measurements are exploratory.
 
 ## Watch a decision
 
@@ -48,6 +48,11 @@ make -C native/decode -j4
 python -m trepannink /model /tmp/first-run --backend native --pipeline --ids 11 22 33 --steps 8
 python -B bench/audit_capture.py /tmp/first-run --ids 11 22 33 --steps 8
 ```
+
+The native CLI and Python decoder keep the previous BF16 projection
+rounding for replay. Add `--head-dtype float32` to use the release chat
+server's default. Both modes store FP32 scores. For matched comparisons,
+set the same precision on both sides and check the capture receipts.
 
 Each run needs a new output directory. The CLI saves one NPZ per prediction
 and finishes with `complete.json` binding the requested limit, backend,

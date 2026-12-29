@@ -286,6 +286,8 @@ def main():
     p.add_argument("--release-file-cache", action="store_true",
                    help="advise Linux to release clean shard pages after verification and copying")
     p.add_argument("--packing", choices=("none", "head", "attention", "both"), default="both")
+    p.add_argument("--head-dtype", choices=("float32", "bfloat16"), default="float32",
+                   help="output head precision (default float32)")
     p.add_argument("--cpu-sampling", action="store_true")
     p.add_argument("--block-prefill", action="store_true")
     p.add_argument("--observe", type=Path, help="new private JSONL file for decision measurements")
@@ -301,6 +303,7 @@ def main():
     from .gpu_sampling import GpuSampler
     with ExitStack() as stack:
         d = stack.enter_context(Decoder(args.model, args.capacity, packing=args.packing,
+                                        head_dtype=args.head_dtype,
                                         block_prefill=args.block_prefill, release_file_cache=args.release_file_cache))
         codec = Tokenizer.from_file(str(args.model/"tokenizer.json"))
         codec.encode_special_tokens = True
@@ -317,7 +320,8 @@ def main():
                 frame = observe(row)
                 _, scores = row.arrays()
                 top = [float(scores[i]) for i in frame["top5_ids"]]
-                frame.update(request=str(row.request), top5_offsets=[s - top[0] for s in top],
+                frame.update(request=str(row.request), head_dtype=args.head_dtype,
+                             top5_offsets=[s - top[0] for s in top],
                              sampled=bool(row.settings.temperature), retained=row.retained)
                 data = _json(frame) + b"\n"
                 if out.write(data) != len(data):
@@ -327,7 +331,8 @@ def main():
             from .vision import VisionEncoder
             encoder = VisionEncoder(args.model)
         server = stack.enter_context(Server(Chat(d, codec, sampler, observer, encoder), args.port))
-        print(f"Release ready at http://127.0.0.1:{server.server_port}/v1", flush=True)
+        print(f"Release ready at http://127.0.0.1:{server.server_port}/v1 "
+              f"(head_dtype={args.head_dtype})", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
