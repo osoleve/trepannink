@@ -404,7 +404,7 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
     auto s = static_cast<Work*>(scratch);
     if constexpr (batch) {
         auto block = static_cast<Block*>(scratch);
-        if (!n || n > InkPromptRows || n % 8) throw std::invalid_argument("invalid expert batch");
+        if (!n || n > InkPromptRows) throw std::invalid_argument("invalid expert batch");
         const dim3 jobs(H/8, K*n);
         router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
         select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);

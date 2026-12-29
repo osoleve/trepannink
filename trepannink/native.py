@@ -61,9 +61,10 @@ def _library():
     lib.ink_open.restype = ptr
     try:
         lib.ink_fp32_head.argtypes = [ptr]
+        lib.ink_queue_prompt.argtypes = [ptr, ptr, integer, u64, integer]
         lib.ink_step_patched.argtypes = [ptr, integer, u64, u64, ptr, ptr, ptr, ptr, ptr, u64]
     except AttributeError as exc:
-        raise RuntimeError("Rebuild native/decode for head precision and MLP replay") from exc
+        raise RuntimeError("Rebuild native/decode for prompt prediction, head precision and MLP replay") from exc
     lib.ink_close.argtypes = [ptr]
     lib.ink_close.restype = None
     lib.ink_failure.argtypes = []
@@ -274,7 +275,7 @@ class Decoder:
 
     def _prefill(self, ids):
         start = 0
-        if self.block_prefill and len(ids) >= 8:
+        if self.block_prefill and len(ids) >= 3:
             block = np.ascontiguousarray(ids, dtype=np.int32)
             self._check(self.lib.ink_prefill(self.handle, block.ctypes.data, len(block)))
             return
@@ -320,6 +321,11 @@ class Decoder:
             raise RuntimeError("wrong number of accepted decisions")
         return [(chosen[i], self._verified(chosen[i], self._two[i*ROW_BYTES:(i+1)*ROW_BYTES]))
                 for i in range(count)]
+
+    def _read_queued(self, request, step):
+        chosen = C.c_uint32()
+        self._check(self.lib.ink_read(self.handle, request, step, self._out, C.byref(chosen)))
+        return chosen.value, self._verified(chosen.value)
 
     def _verified(self, token, payload=None):
         if payload is None:
@@ -380,11 +386,17 @@ class Decoder:
         self.cached_tokens = start
         self._active = True
         try:
+            # Group the decision token with its prompt tail. Explicit edits,
+            # vision and lookahead need a separate step.
+            tail = (len(ids)-start-1) % 32 + 1
+            fused = (self.block_prefill and tail >= 2 and edit is None
+                     and image_embeddings is None and not lookahead)
+            end = len(ids) - (tail if fused else 1)
             if cancelled or image_embeddings is not None:
-                self._ingest(ids[start:-1], image_embeddings, cancelled)
+                self._ingest(ids[start:end], image_embeddings, cancelled)
             else:
-                self._prefill(ids[start:-1])
-            if incremental and len(ids) > 1 and start != len(ids)-1:
+                self._prefill(ids[start:end])
+            if incremental and not fused and len(ids) > 1 and start != len(ids)-1:
                 self._prefix = None
                 self._check(self.lib.ink_save_prefix(self.handle))
                 self._prefix = tuple(ids[:-1])
@@ -403,6 +415,20 @@ class Decoder:
             for i in range(steps):
                 if cancelled and cancelled():
                     raise ConnectionAbortedError("cancelled during decode")
+                if fused and i == 0:
+                    block = np.ascontiguousarray(ids[end:], dtype=np.int32)
+                    if incremental:
+                        self._prefix = None
+                    self._check(self.lib.ink_queue_prompt(self.handle, block.ctypes.data, tail,
+                                                          request, int(incremental)))
+                    if incremental:
+                        self._prefix = tuple(ids[:-1])
+                    sent = 1
+                    if not pipeline:
+                        try:
+                            pending = self._read_queued(request, i)
+                        finally:
+                            self._check(self.lib.ink_discard(self.handle))
                 if pending is not None:
                     token, payload = pending
                     pending = None
@@ -416,10 +442,7 @@ class Decoder:
                         self._check(self.lib.ink_queue(self.handle, token if sent==0 else -1,
                                                        request, sent))
                         sent += 1
-                    chosen = C.c_uint32()
-                    self._check(self.lib.ink_read(self.handle, request, i, self._out, C.byref(chosen)))
-                    token = chosen.value
-                    payload = self._verified(token)
+                    token, payload = self._read_queued(request, i)
                 else:
                     token, payload, _ = self._step(token, request=request, step=i,
                                                    edit=None if edit is None else edit(i))

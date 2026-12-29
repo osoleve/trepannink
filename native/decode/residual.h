@@ -15,8 +15,11 @@ using InkResidualWeights = std::unordered_map<std::string, void*>;
 void ink_embed(const InkResidualWeights&, const int* token, void* hidden, cudaStream_t, int rows = 1);
 void ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* previous,
              void* q, void* k, void* v, void* work, cudaStream_t, int rows = 1);
+// For multi-row calls, before_last optionally receives the three BF16
+// history rows of this convolution just before the final position.
 void ink_mid(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* attention,
-             void* postcache, void* mlp_in, void* work, cudaStream_t, int rows = 1);
+             void* postcache, void* mlp_in, void* work, cudaStream_t, int rows = 1,
+             void* before_last = nullptr);
 void ink_post(const InkResidualWeights&, int layer, void* mlp_out, void* postcache, void* out,
-              void* work, cudaStream_t, int rows = 1);
+              void* work, cudaStream_t, int rows = 1, void* before_last = nullptr);
 void ink_final(const InkResidualWeights&, void* blocks, void* hidden, void* final, cudaStream_t);

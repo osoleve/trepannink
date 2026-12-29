@@ -10,6 +10,18 @@ Use `--head-dtype bfloat16` to reproduce the earlier server setting.
 Startup and observation frames identify the setting. The timing screens
 below predate the change. See the [numerical comparison](numerics.md).
 
+The single-stream chat server enables block prefill by default. Rebuild
+`native/decode` after upgrading. Use `--no-block-prefill` for the earlier
+paired prompt path. Short text prompts can now produce the first sampled
+or greedy prediction directly from the last row of a block. The first
+use of a new length also records a CUDA graph when graphs are enabled.
+See [first-token timings and limits](first-token.md).
+
+The cache matches token prefixes across requests to this process.
+A disconnect can leave a reusable prefix. Use a separate process per
+trust boundary. Two lanes retain separate histories and use a separate
+scheduler.
+
 ## Start a disposable client test
 
 Build on a DGX Spark from the repository root. Supply the release directory

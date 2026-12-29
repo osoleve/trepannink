@@ -289,7 +289,8 @@ def main():
     p.add_argument("--head-dtype", choices=("float32", "bfloat16"), default="float32",
                    help="output head precision (default float32)")
     p.add_argument("--cpu-sampling", action="store_true")
-    p.add_argument("--block-prefill", action="store_true")
+    p.add_argument("--block-prefill", action=argparse.BooleanOptionalAction, default=True,
+                   help="batch prompt tokens and predict from the final text block (default on)")
     p.add_argument("--observe", type=Path, help="new private JSONL file for decision measurements")
     p.add_argument("--vision", action="store_true")
     p.add_argument("--lanes", type=int, choices=(1, 2), default=1,

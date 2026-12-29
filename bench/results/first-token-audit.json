@@ -1,0 +1,11 @@
+{
+  "verified": true,
+  "trace_sha256": {
+    "count": "0b4269f0ed5779b4e89daad82c62b34a8b9c2a702dcd0255be3d1a19903dffe4",
+    "lookup": "466df4108ad760499bce1e34d944711b84975a015d6dc2e1cb1dc3222397b3b9"
+  },
+  "timed_decisions": 1896,
+  "timed_bytes": 1543457760,
+  "matched_requests_including_warmup": 50,
+  "input_sha256": "675d877f50354b4471255bc739c1c4beaca9928c32c666a597ecb3b59e3099c7"
+}

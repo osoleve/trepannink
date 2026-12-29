@@ -75,8 +75,10 @@ To try a learned proposer on release, build `make -C native/mtp` and use
 The native decoder reads prompt IDs in pairs and uses a lossless cache for
 the attention and output weights. Packing once at load time uses about
 1.55 GiB of extra GPU memory. Use `--packing none` to save that memory.
-Use `--block-prefill` for groups of 8, 16, 24 or 32 prompt positions, or
-`--serial-prefill` for a one-position prompt baseline. Python equivalents
+Use `--block-prefill` to process up to 32 prompt positions together and
+predict from the last row of an unedited text block. The single-stream chat
+server enables it by default. See [first-token timings](bench/first-token.md).
+Use `--serial-prefill` for a one-position prompt baseline. Python equivalents
 are `Decoder(..., packing="none", paired_prefill=False)` and
 `d.generate(..., lookahead=True)`.
 

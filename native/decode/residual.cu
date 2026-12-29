@@ -182,10 +182,14 @@ __global__ void pre(const B* blocks, int n, const B* hidden, const float* query,
 
 // One thread per channel walks the shared history in chronological order.
 // The following retrievals can then proceed in parallel across positions.
-__global__ void attention_history(const B* attention, const B* conv, Cache* cache, Work* w, int rows) {
+__global__ void attention_history(const B* attention, const B* conv, Cache* cache, Work* w,
+                                  int rows, History* before_last) {
     int i = blockIdx.x*T + threadIdx.x;
-    for (int t = 0; t < rows; ++t)
+    for (int t = 0; t < rows; ++t) {
+        if (before_last && t == rows-1)
+            for (int j = 0; j < 3; ++j) before_last->tap[j][i] = cache->attention.tap[j][i];
         w[t].residual[i] = convolve(attention+t*D, conv, cache->attention, i);
+    }
 }
 
 template<bool batch>
@@ -278,10 +282,14 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
     gate_norm<<<dim3(count, 1, rows), T, 0, s>>>(w, out);
 }
 
-__global__ void post(const B* mlp, const B* conv, Cache* cache, const Work* w, B* out, int rows) {
+__global__ void post(const B* mlp, const B* conv, Cache* cache, const Work* w, B* out,
+                     int rows, History* before_last) {
     int i = blockIdx.x*T + threadIdx.x;
-    for (int t = 0; t < rows; ++t)
+    for (int t = 0; t < rows; ++t) {
+        if (before_last && t == rows-1)
+            for (int j = 0; j < 3; ++j) before_last->tap[j][i] = cache->mlp.tap[j][i];
         out[t*D+i] = w[t].residual[i] + convolve(mlp+t*D, conv, cache->mlp, i);
+    }
 }
 
 __global__ void finish(const B* blocks, const B* hidden, const float* query,
@@ -319,12 +327,13 @@ void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
 }
 
 void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
-             void* postcache, void* mlp_in, void* work, cudaStream_t s, int rows) {
+             void* postcache, void* mlp_in, void* work, cudaStream_t s, int rows, void* before_last) {
     auto p = prefix(layer);
     Output out{{(B*)mlp_in}, {bf(w,p+"mlp_norm.weight")}};
     auto conv = bf(w,p+"attn_sconv.weight");
     if (rows > 1)
-        attention_history<<<D/T,T,0,s>>>((B*)attention,conv,(Cache*)postcache,(Work*)work,rows);
+        attention_history<<<D/T,T,0,s>>>((B*)attention,conv,(Cache*)postcache,(Work*)work,rows,
+                                        (History*)before_last);
     auto launch = rows > 1 ? mid<true> : mid<false>;
     launch<<<dim3(1,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, layer%6 == 0,
                                     (B*)attention, conv, (Cache*)postcache,
@@ -332,9 +341,10 @@ void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
     if (layer >= 6 && layer < 18) apply_gates(w, p, 3, (Work*)work, out, s, rows);
 }
 
-void ink_post(W w, int layer, void* mlp_out, void* postcache, void* out, void* work, cudaStream_t s, int rows) {
+void ink_post(W w, int layer, void* mlp_out, void* postcache, void* out, void* work, cudaStream_t s,
+              int rows, void* before_last) {
     post<<<D/T,T,0,s>>>((B*)mlp_out, bf(w,prefix(layer)+"mlp_sconv.weight"),
-                        (Cache*)postcache, (Work*)work, (B*)out, rows);
+                        (Cache*)postcache, (Work*)work, (B*)out, rows, (History*)before_last);
 }
 
 void ink_final(W w, void* blocks, void* hidden, void* final, cudaStream_t s) {

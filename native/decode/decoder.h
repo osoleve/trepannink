@@ -43,6 +43,10 @@ int ink_restore_prefix(ink_decoder *);
  * Leave the final prompt ID to a prediction call. No queued chain or edit.
  * Returns 0 on success, -1 on error. */
 int ink_prefill(ink_decoder *, const int32_t *ids, int count);
+/* Start an unedited request with 2..32 consecutive host IDs, including the
+ * final prompt token. Queues step zero for ink_read, like ink_queue.
+ * snapshot replaces the saved prefix up to but excluding that last token. */
+int ink_queue_prompt(ink_decoder *, const int32_t *ids, int count, uint64_t request, int snapshot);
 /* Replace lookup and embed_norm for one serial step. Host BF16[2304]
  * copied immediately. Pass NULL to clear a pending replacement. */
 int ink_input_embedding(ink_decoder *, const void *row);

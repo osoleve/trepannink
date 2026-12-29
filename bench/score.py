@@ -179,6 +179,17 @@ def lower_bound(samples):
     return result
 
 
+def first_token(rows):
+    """Paired time to the first parsed ID. Descriptive, outside the speed check."""
+    base, native = ([r["first_ns"] - r["start_ns"] for r in rows[arm]] for arm in ARMS)
+    savings = [a - b for a, b in zip(base, native, strict=True)]
+    ratios = [Fraction(sum(base[i:i+2]), sum(native[i:i+2])) for i in range(0, len(base), 2)]
+    bound = lower_bound(ratios)
+    return dict(candidate_wins=sum(x > 0 for x in savings), ties=savings.count(0),
+                median_saving_ms=median(savings)/1e6, median_block_ratio=float(median(ratios)),
+                median_lower_95=float(bound) if bound is not None else None)
+
+
 def summarize(rows):
     baseline, candidate = (arm_summary(rows[arm]) for arm in ARMS)
     times = {arm: [r["done_ns"] - r["start_ns"] for r in rows[arm]] for arm in ARMS}
@@ -218,6 +229,8 @@ def score(lines):
                     previous_end = row["done_ns"]
                     rows[arm].append(row)
             reports[case["id"]] = summarize(rows)
+            if plan["schema"] == V3:
+                reports[case["id"]]["first_token"] = first_token(rows)
             if plan["schema"] == V2:
                 reports[case["id"]]["different_output_pairs"] = sum(
                     a["output_sha256"] != b["output_sha256"]

@@ -37,9 +37,30 @@ older research captures. See [the comparison](../../bench/numerics.md).
 The publisher reads the retained outputs of visits 17, 29 and 41 directly
 from rows 126, 210 and 294. An intervention runs before publication, and
 the same stream orders publication before the next forward reuses the rows.
-Block prefill takes up to 32 consecutive tokens in multiples of eight. It
-uses separate CUDA graphs per block length and physical lane, then pairs
-and a scalar for any tail. It never pads the attention history.
+
+Block prefill accepts exact lengths up to 32. Each attention call takes
+one to eight consecutive rows. A new shape runs eagerly while the host
+records the same operations for reuse. No padding enters the state. The
+graph for each length and physical lane is shared by ordinary prefill and
+first predictions on that lane. There is no first-block prediction in
+two-lane mode. CUDA graphs stay allocated until decoder close.
+
+`ink_queue_prompt` takes 2 to 32 real IDs and queues prediction zero.
+It saves the last row when each loop finishes, normalizes the final state
+using that row's residual blocks, and runs one output projection. Feedback
+then continues at the next position. The caller reads the normal trace
+and either requests greedy feedback or drains before sending a sampled ID.
+A one-position tail uses the standard single step. Explicit edits, vision
+embeddings and lookahead keep their separate prediction step.
+
+An incremental snapshot stops one position before the live state. We
+preserve the three prior inputs to each convolution before the last row
+updates them. Save and restore transfer those histories and the live KV
+slots, while a reset clears histories only. At a sliding-window wrap the
+last row may have overwritten the oldest slot. On restore the next input
+writes that same slot before attention reads it. The transport publishes
+decision zero before copying the snapshot on the same stream, so queued
+feedback cannot mutate the state until the copy is complete.
 
 The three-slot queue overlaps GPU feedback and CPU consumption. One stream
 orders the result, publication and next input. The reader waits for the oldest

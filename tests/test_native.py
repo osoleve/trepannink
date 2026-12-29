@@ -27,7 +27,7 @@ class NativeTest(unittest.TestCase):
 
     def test_lookahead_boundaries(self):
         d = object.__new__(Decoder)
-        d._active, d.capacity = False, 32
+        d._active, d.capacity, d.block_prefill = False, 32, True
         d.reset = lambda: None
         d._prefill = lambda ids: None
         d._step = lambda token, **kw: (7, b"final", None)
@@ -50,13 +50,40 @@ class NativeTest(unittest.TestCase):
 
     def test_pair_rejection_keeps_only_verified_row(self):
         d = object.__new__(Decoder)
-        d._active, d.capacity = False, 32
+        d._active, d.capacity, d.block_prefill = False, 32, True
         d.reset = lambda: None
         d._prefill = lambda ids: None
         d._step = lambda token, **kw: (token+1, b"final", None)
         d._verify_pair = lambda token, guess, request, step: [(10, b"a")]
         a = list(d.generate([0, 1, 0, 1], steps=2, lookahead=True))
         self.assertEqual([r.token for r in a], [10, 11])
+
+    def test_first_prediction_owns_exact_tail(self):
+        from unittest.mock import Mock
+        for n in (1, 2, 6, 14, 32, 33, 34, 63, 64, 65, 66):
+            d = object.__new__(Decoder)
+            d._active, d.capacity, d.block_prefill = False, 80, True
+            d.handle = 1
+            d.reset = Mock()
+            d._prefill = Mock()
+            d._step = Mock(return_value=(7, b"scalar", None))
+            d._read_queued = Mock(return_value=(9, b"block"))
+            d.lib = Mock()
+            d.lib.ink_queue_prompt.return_value = d.lib.ink_discard.return_value = 0
+            ids = list(range(n))
+            row, = d.generate(ids, steps=1, request=83)
+            tail = (n-1) % 32 + 1
+            d._prefill.assert_called_once_with(ids[:-tail])
+            self.assertEqual(row.position, n-1)
+            self.assertEqual(row.prefix_sha256, hashlib.sha256(struct.pack(f"<{n}I", *ids)).hexdigest())
+            if tail == 1:
+                d.lib.ink_queue_prompt.assert_not_called()
+                self.assertEqual(row.payload, b"scalar")
+            else:
+                self.assertEqual(d.lib.ink_queue_prompt.call_args.args[2:], (tail, 83, 0))
+                d._read_queued.assert_called_once_with(83, 0)
+                d.lib.ink_discard.assert_called_once_with(1)
+                self.assertEqual(row.payload, b"block")
 
     def test_route_order_and_corrected_ties(self):
         self.assertEqual(ROUTE.itemsize, 576)
@@ -104,7 +131,7 @@ class NativeTest(unittest.TestCase):
 
     def test_queue_policy_before_io(self):
         d = object.__new__(Decoder)
-        d._active, d.capacity = False, 32
+        d._active, d.capacity, d.block_prefill = False, 32, True
         for opts in [dict(settings=Settings()), dict(edit=lambda i: None,intervention="x"),
                      dict(request=-1), dict(seed=True)]:
             with self.assertRaises(ValueError):

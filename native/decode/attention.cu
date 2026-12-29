@@ -345,7 +345,7 @@ __global__ void apply_gate(Scratch* s, const int* position, Projected* p) {
 template<bool Full, int Count>
 void run_attention(const std::unordered_map<std::string, void*>& weights, int layer,
                    Batch<Count> batch, B* cache, int capacity, Scratch* s, cudaStream_t stream,
-                   void* history_after_first, B* second_cache) {
+                   void* history_before_last, B* second_cache) {
     const auto& key = names[layer];
     auto get = [&](const std::string& name) {
         auto p = weights.at(name);
@@ -378,17 +378,17 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
         B* keys = history + History;
         B* values = keys + rows * KVWidth;
         const int* position = batch.token[t].position;
+        if (t == Count-1 && history_before_last) {
+            auto status = cudaMemcpyAsync(history_before_last, cache, sizeof(B) * History,
+                                          cudaMemcpyDeviceToDevice, stream);
+            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
+        }
         prepare<Full><<<2 * (H + KV), 32, 0, stream>>>(s->projected[t].projections, qs, rs, kc, vc,
                                                         history, keys, values, position);
         scores<Full><<<score_grid, Threads, 0, stream>>>(keys, bias, position, s, s->projected + t);
         probabilities<Full><<<H, Threads, 0, stream>>>(s, position, s->projected + t);
         mix_values<Full><<<mix_grid, Threads, 0, stream>>>(values, position, s);
         apply_gate<Full><<<QWidth / Threads, Threads, 0, stream>>>(s, position, s->projected + t);
-        if (Count == 2 && t == 0 && history_after_first) {
-            auto status = cudaMemcpyAsync(history_after_first, cache, sizeof(B) * History,
-                                          cudaMemcpyDeviceToDevice, stream);
-            if (status != cudaSuccess) throw std::runtime_error(cudaGetErrorString(status));
-        }
     }
     if (packed) project_output<true><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s->projected);
     else project_output<false><<<2304 / Warps, Threads, 0, stream>>>(wo, batch, s->projected);
@@ -406,16 +406,16 @@ Token token(const void* q, const void* k, const void* v, void* out, const int* p
 template<int Count>
 void dispatch(const std::unordered_map<std::string, void*>& weights, int layer,
               Batch<Count> batch, void* cache, int capacity, void* scratch, cudaStream_t stream,
-              void* history_after_first = nullptr, void* second_cache = nullptr) {
+              void* history_before_last = nullptr, void* second_cache = nullptr) {
     ink_attention_bytes(capacity, layer);
-    if (second_cache && (Count != 2 || history_after_first || cache == second_cache ||
+    if (second_cache && (Count != 2 || history_before_last || cache == second_cache ||
                          (uintptr_t(second_cache) & 255)))
         throw std::invalid_argument("invalid second attention cache");
     if (capacity < (second_cache ? 1 : Count) || !cache || !scratch || ((uintptr_t(cache) | uintptr_t(scratch)) & 255))
         throw std::invalid_argument("invalid attention cache or scratch");
     auto run = layer % 6 == 5 ? run_attention<true, Count> : run_attention<false, Count>;
     run(weights, layer, batch, static_cast<B*>(cache), capacity, static_cast<Scratch*>(scratch),
-        stream, history_after_first, static_cast<B*>(second_cache));
+        stream, history_before_last, static_cast<B*>(second_cache));
 }
 } // namespace
 
@@ -472,14 +472,31 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
     dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_after_first, second_cache);
 }
 
-void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
-                         const void* q, const void* k, const void* v, void* out, void* cache,
-                         int capacity, const int* positions, void* scratch, cudaStream_t stream) {
-    Batch<InkAttentionRows> batch{};
-    for (int t = 0; t < InkAttentionRows; ++t) {
+template<int Rows>
+static void attention_rows(const std::unordered_map<std::string, void*>& weights, int layer,
+                           const void* q, const void* k, const void* v, void* out, void* cache,
+                           int capacity, const int* positions, void* scratch, cudaStream_t stream,
+                           void* history_before_last) {
+    Batch<Rows> batch{};
+    for (int t = 0; t < Rows; ++t) {
         int i = t*2304;
         batch.token[t] = token(static_cast<const B*>(q)+i, static_cast<const B*>(k)+i,
                                static_cast<const B*>(v)+i, static_cast<B*>(out)+i, positions+t);
     }
-    dispatch(weights, layer, batch, cache, capacity, scratch, stream);
+    dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_before_last);
+}
+
+void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
+                         const void* q, const void* k, const void* v, void* out, void* cache,
+                         int capacity, const int* positions, void* scratch, cudaStream_t stream,
+                         int rows, void* history_before_last) {
+    // Specialize short tails too. Never advance a convolution or KV slot
+    // for padding, including at a sliding-window wrap.
+    static constexpr decltype(&attention_rows<1>) run[] = {
+        attention_rows<1>, attention_rows<2>, attention_rows<3>, attention_rows<4>,
+        attention_rows<5>, attention_rows<6>, attention_rows<7>, attention_rows<8>
+    };
+    static_assert(sizeof(run)/sizeof(*run) == InkAttentionRows);
+    if (rows < 1 || rows > InkAttentionRows) throw std::invalid_argument("invalid attention rows");
+    run[rows-1](weights, layer, q, k, v, out, cache, capacity, positions, scratch, stream, history_before_last);
 }

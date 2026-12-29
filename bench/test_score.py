@@ -73,6 +73,19 @@ def forced_run():
 
 
 class ExactServiceTests(unittest.TestCase):
+    def test_first_token_is_separate_from_whole_request(self):
+        data = simulated_run()
+        data[0].update(schema=score.V3, scope="exact_service_continuation",
+                       precision=dict(weights="packed", head="float32", vllm="fp4", candidate="bf16"))
+        for r in data[1:]:
+            ms = 10 if r["arm"] == "vllm" else (10 if r["repeat"] == 1 else 20)
+            r["first_ns"] = r["start_ns"] + ms*1_000_000
+        report = screen(data)
+        self.assertTrue(report["review_eligible"])
+        first = report["results"]["plain"]["first_token"]
+        self.assertEqual(first, dict(candidate_wins=0, ties=1, median_saving_ms=-10,
+                                     median_block_ratio=.5, median_lower_95=.5))
+
     def test_explicit_formats_and_exact_output(self):
         data = simulated_run()
         data[0].update(schema=score.V3, scope="exact_service_continuation")
