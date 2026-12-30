@@ -69,6 +69,8 @@ def _library():
         lib.ink_tensor_prefill.argtypes = [ptr]
     if hasattr(lib, "ink_nvfp4_prefill"):
         lib.ink_nvfp4_prefill.argtypes = [ptr]
+    if hasattr(lib, "ink_compact_decode"):
+        lib.ink_compact_decode.argtypes = [ptr]
     if hasattr(lib, "ink_queue_aligned"):
         lib.ink_queue_aligned.argtypes = [ptr, ptr, integer, u64]
     lib.ink_close.argtypes = [ptr]
@@ -139,7 +141,8 @@ class Decoder:
     def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
                  release_file_cache=False, head_dtype='bfloat16', prefill_window=None,
-                 mma_attention=False, nvfp4_prefill=False, row_major_experts=False):
+                 mma_attention=False, nvfp4_prefill=False, row_major_experts=False,
+                 compact_decode=False):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
@@ -168,10 +171,15 @@ class Decoder:
         self.mma_attention = mma_attention
         if type(row_major_experts) is not bool or (row_major_experts and not nvfp4_prefill):
             raise ValueError("row-major expert override requires NVFP4 prefill")
+        if type(compact_decode) is not bool or (compact_decode and (not row_major_experts or capacity > 16384)):
+            raise ValueError("compact decode requires row-major experts and capacity <= 16384")
+        self.compact_decode = compact_decode
         self.row_major_experts = row_major_experts
         self.nvfp4_prefill = nvfp4_prefill
         root = Path(path).resolve(strict=True)
         self.lib = _library()
+        if compact_decode and not hasattr(self.lib, "ink_compact_decode"):
+            raise RuntimeError("Rebuild native/decode for compact decode")
         if nvfp4_prefill and not hasattr(self.lib, "ink_nvfp4_prefill"):
             raise RuntimeError("Rebuild native/decode for NVFP4 prefill")
         if (prefill_window or mma_attention) and not hasattr(self.lib, "ink_tensor_prefill"):
@@ -192,10 +200,15 @@ class Decoder:
                 flags |= 8192
             if row_major_experts:
                 flags |= 16384
+            if compact_decode:
+                flags |= 32768
             if release_file_cache:
                 flags |= 64
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
         self._check(not self.handle)
+        if compact_decode and self.lib.ink_compact_decode(self.handle) != 1:
+            self.close()
+            raise RuntimeError("native decoder did not enable compact decode")
         if nvfp4_prefill and self.lib.ink_nvfp4_prefill(self.handle) != 1 + int(row_major_experts):
             self.close()
             raise RuntimeError("native NVFP4 prefill mode mismatch")

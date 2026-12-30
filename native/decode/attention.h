@@ -54,9 +54,12 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
 
 // Independent sequences with contiguous BF16 inputs and outputs and a
 // disjoint cache per active row. Share projections, never keys or values.
+// packed_keys requires decoder-owned caches in the keys.cuh format,
+// with 8 * min(capacity, layer window) bytes reserved before each cache.
 void ink_attention_lanes(const std::unordered_map<std::string, void*>& weights, int layer,
                          const void* q, const void* k, const void* v, void* out, void* const* caches,
-                         int capacity, const int* positions, void* scratch, cudaStream_t stream, int rows);
+                         int capacity, const int* positions, void* scratch, cudaStream_t stream, int rows,
+                         bool packed_keys = false);
 
 // Contiguous BF16[rows][2304], 1..InkAttentionTile consecutive
 // device positions. Shared scratch remains 8 MiB. Optional history receives

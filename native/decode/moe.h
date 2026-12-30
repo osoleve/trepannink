@@ -3,6 +3,11 @@
 #include <string>
 #include <unordered_map>
 
+// Optional four-lane cache for immutable row-major NVFP4 scale bytes.
+// Keep the destination alive until decoder destruction.
+size_t ink_scale_bytes();
+void ink_scales(std::unordered_map<std::string,void*>& weights, void* dst, cudaStream_t st);
+
 // Optional load-time experiment for the HF BF16 loader. Pass a complete map
 // of writable CUDA copies. Mutates only NVFP4 expert amax and denominator
 // values, rounding each independently to BF16 and storing it back in FP32.

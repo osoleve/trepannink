@@ -25,6 +25,9 @@ int ink_tensor_prefill(const ink_decoder *);
  * products for wide NVFP4 layers. Requires tensor experts. Add 16384
  * for row-major storage. Returns 0 for off, 1 tiled, 2 row-major. */
 int ink_nvfp4_prefill(const ink_decoder *);
+/* Option 32768 enables lossless key and scale packing for four lanes.
+ * Requires row-major NVFP4 and capacity <= 16384. */
+int ink_compact_decode(const ink_decoder *);
 /* Exclusive mode for two or four independent causal streams. Enable on an idle,
  * reset decoder without a saved prefix. Once enabled use only these lane
  * calls and ink_close. Each array index denotes a fixed physical slot.

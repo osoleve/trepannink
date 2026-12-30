@@ -1,0 +1,230 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "reference_payload_sha256": [
+    "9fe0a8278d9d5ce1f1c8e04252059d9c116ec098d9a9fa4e69f3da66c87f6403",
+    "d57c2fb2b3475ca2b19e970c0d3380907ec0a94420f1b52922ec69c86624e830",
+    "5955398fcfda7b19a828d2d1329af7f99a094118badf946514d8aa5e4ec88a20",
+    "00b64e2b1011bcad996d39956876444b0b69650763f79cd538f176c7f2686bbb"
+  ],
+  "l2_bytes": 25165824,
+  "persisting_limit_bytes": 18874368,
+  "first_step": 4,
+  "windows": [
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 60,
+      "attention_ms": 15.8326,
+      "full_attention_ms": 3.5567,
+      "gpu_ms": 48.6458,
+      "attention_median_ms": 14.9923
+    },
+    {
+      "mode": "keys",
+      "reserve_mib": 0,
+      "steps": 60,
+      "attention_ms": 14.1354,
+      "full_attention_ms": 3.1262,
+      "gpu_ms": 44.433,
+      "attention_median_ms": 14.0842
+    },
+    {
+      "mode": "keys-fixed",
+      "reserve_mib": 0,
+      "steps": 60,
+      "attention_ms": 14.1084,
+      "full_attention_ms": 3.0975,
+      "gpu_ms": 44.2988,
+      "attention_median_ms": 14.0331
+    },
+    {
+      "mode": "keys-fixed-marker",
+      "reserve_mib": 0,
+      "steps": 60,
+      "attention_ms": 14.0692,
+      "full_attention_ms": 3.1116,
+      "gpu_ms": 44.2553,
+      "attention_median_ms": 14.006
+    },
+    {
+      "mode": "both-fixed-marker",
+      "reserve_mib": 0,
+      "steps": 60,
+      "attention_ms": 14.4346,
+      "full_attention_ms": 3.2914,
+      "gpu_ms": 44.6415,
+      "attention_median_ms": 14.3532
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 60,
+      "attention_ms": 14.4489,
+      "full_attention_ms": 3.2489,
+      "gpu_ms": 44.7256,
+      "attention_median_ms": 14.3784
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 48,
+      "attention_ms": 14.4015,
+      "full_attention_ms": 3.2596,
+      "gpu_ms": 44.3213,
+      "attention_median_ms": 14.2705
+    },
+    {
+      "mode": "both-shared-4",
+      "reserve_mib": 0,
+      "steps": 48,
+      "attention_ms": 14.0666,
+      "full_attention_ms": 3.0016,
+      "gpu_ms": 44.0061,
+      "attention_median_ms": 13.9367
+    },
+    {
+      "mode": "both-shared-4-fixed-marker",
+      "reserve_mib": 0,
+      "steps": 48,
+      "attention_ms": 14.2724,
+      "full_attention_ms": 3.004,
+      "gpu_ms": 44.2252,
+      "attention_median_ms": 14.2613
+    },
+    {
+      "mode": "both-shared-8",
+      "reserve_mib": 0,
+      "steps": 48,
+      "attention_ms": 14.0977,
+      "full_attention_ms": 2.9789,
+      "gpu_ms": 43.9315,
+      "attention_median_ms": 13.8535
+    },
+    {
+      "mode": "keys",
+      "reserve_mib": 0,
+      "steps": 48,
+      "attention_ms": 14.0205,
+      "full_attention_ms": 3.1039,
+      "gpu_ms": 43.8626,
+      "attention_median_ms": 13.8791
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 48,
+      "attention_ms": 14.4552,
+      "full_attention_ms": 3.2481,
+      "gpu_ms": 44.5303,
+      "attention_median_ms": 14.3476
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 80,
+      "attention_ms": 14.4893,
+      "full_attention_ms": 3.2684,
+      "gpu_ms": 45.0193,
+      "attention_median_ms": 14.4625
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 1,
+      "steps": 80,
+      "attention_ms": 14.4433,
+      "full_attention_ms": 3.2716,
+      "gpu_ms": 44.9612,
+      "attention_median_ms": 14.3941
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 2,
+      "steps": 80,
+      "attention_ms": 14.4565,
+      "full_attention_ms": 3.2592,
+      "gpu_ms": 44.9949,
+      "attention_median_ms": 14.3451
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 4,
+      "steps": 80,
+      "attention_ms": 14.4111,
+      "full_attention_ms": 3.271,
+      "gpu_ms": 44.9125,
+      "attention_median_ms": 14.3232
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 8,
+      "steps": 80,
+      "attention_ms": 14.439,
+      "full_attention_ms": 3.2903,
+      "gpu_ms": 44.9776,
+      "attention_median_ms": 14.3316
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 80,
+      "attention_ms": 14.4207,
+      "full_attention_ms": 3.2624,
+      "gpu_ms": 44.9677,
+      "attention_median_ms": 14.3172
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 80,
+      "attention_ms": 14.4684,
+      "full_attention_ms": 3.2753,
+      "gpu_ms": 45.0714,
+      "attention_median_ms": 14.4407
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 8,
+      "steps": 80,
+      "attention_ms": 14.5557,
+      "full_attention_ms": 3.3067,
+      "gpu_ms": 45.2614,
+      "attention_median_ms": 14.4519
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 4,
+      "steps": 80,
+      "attention_ms": 14.5471,
+      "full_attention_ms": 3.2949,
+      "gpu_ms": 45.2943,
+      "attention_median_ms": 14.3427
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 2,
+      "steps": 80,
+      "attention_ms": 14.52,
+      "full_attention_ms": 3.285,
+      "gpu_ms": 45.1633,
+      "attention_median_ms": 14.406
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 1,
+      "steps": 80,
+      "attention_ms": 14.5436,
+      "full_attention_ms": 3.2922,
+      "gpu_ms": 45.286,
+      "attention_median_ms": 14.3679
+    },
+    {
+      "mode": "BF16",
+      "reserve_mib": 0,
+      "steps": 80,
+      "attention_ms": 14.5783,
+      "full_attention_ms": 3.2966,
+      "gpu_ms": 45.3749,
+      "attention_median_ms": 14.4281
+    }
+  ]
+}

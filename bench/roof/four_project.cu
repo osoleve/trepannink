@@ -36,6 +36,15 @@ extern "C" int bench_four(const Weights* weights, const unsigned short* xy,
         check(cudaMalloc(&output,rows*width*sizeof(*output)));
         check(cudaMemcpyAsync(data,xy,rows*stride*sizeof(*data),cudaMemcpyHostToDevice,st));
         check(cudaStreamSynchronize(st));
+#ifdef INK_REPLAY_SCALES
+        Weights local=*weights;
+        void* scales;
+        check(cudaMalloc(&scales,ink_scale_bytes()));
+        ink_scales(local,scales,st);
+        check(cudaGetLastError());
+        check(cudaStreamSynchronize(st));
+        weights=&local;
+#endif
         cudaGraph_t graph;
         cudaGraphExec_t exec;
         check(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal));
@@ -84,6 +93,9 @@ extern "C" int bench_four(const Weights* weights, const unsigned short* xy,
         check(cudaFree(scratch));
         check(cudaFree(data));
         check(cudaFree(output));
+#ifdef INK_REPLAY_SCALES
+        check(cudaFree(scales));
+#endif
         return 0;
     } catch(const std::exception& e) {
         fprintf(stderr,"MoE replay failed: %s\n",e.what());

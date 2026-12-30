@@ -62,7 +62,7 @@ __global__ void project(const Pack *__restrict__ hidden, const Pack *__restrict_
 }
 
 // Each warp reads a weight tile once for every active sequence.
-template<int N, bool Packed, bool FP32>
+template<int N, bool Packed, bool FP32, bool Sparse>
 __global__ void many(const Pack* hidden, const Pack* weight, const void* cache, float* out) {
     unsigned row = blockIdx.x*rows + threadIdx.x/32, lane=threadIdx.x%32;
     if(row >= vocab) return;
@@ -71,7 +71,7 @@ __global__ void many(const Pack* hidden, const Pack* weight, const void* cache, 
     for(unsigned i=0; i<width/256; ++i) {
         const unsigned j=i*32+lane;
         Pack w;
-        if constexpr(Packed) w=ink_pack::unpack(cache,weight,tiles,row*(width/256)+i,lane);
+        if constexpr(Packed) w=ink_pack::unpack<Pack,Sparse>(cache,weight,tiles,row*(width/256)+i,lane);
         else w=weight[row*(width/8)+j];
         #pragma unroll
         for(int t=0;t<N;++t) {
@@ -88,16 +88,31 @@ __global__ void many(const Pack* hidden, const Pack* weight, const void* cache, 
     for(int t=0;t<N;++t) finish<FP32>(acc[t],out+t*vocab,row);
 }
 
-template<int N>
+template<int N, bool Sparse=false>
 int launch_many(const void* h, const void* w, const void* packed, float* logits, uint32_t* ids,
                 bool fp32, cudaStream_t st) {
-    auto fn=packed ? (fp32 ? many<N,true,true> : many<N,true,false>)
-                   : (fp32 ? many<N,false,true> : many<N,false,false>);
+    auto fn=packed ? (fp32 ? many<N,true,true,Sparse> : many<N,true,false,Sparse>)
+                   : (fp32 ? many<N,false,true,false> : many<N,false,false,false>);
     fn<<<(vocab+rows-1)/rows,rows*32,0,st>>>(static_cast<const Pack*>(h),
         static_cast<const Pack*>(w),packed,logits);
     if(int err=cudaGetLastError()) return err;
     for(int i=0;i<N;++i) if(int err=ink_greedy(logits+i*vocab,ids+i,st)) return err;
     return 0;
+}
+
+// An escaped tile has no packed payload. Use its first word as the
+// new index into a dense exception buffer. One warp owns each tile.
+__global__ void index_escapes(ink_pack::Tile* cache, const uint4* raw, uint4* out,
+                              unsigned capacity, unsigned* count) {
+    unsigned t=blockIdx.x*rows+threadIdx.x/32, lane=threadIdx.x%32;
+    if (t>=tiles || reinterpret_cast<unsigned char*>(cache+tiles)[t]!=255) return;
+    unsigned i=0;
+    if (!lane) {
+        i=atomicAdd(count,1u);
+        cache[t].xy[0].x=i;
+    }
+    i=__shfl_sync(0xffffffffu,i,0);
+    if (i<capacity) out[i*32+lane]=raw[t*32+lane];
 }
 
 struct Choice { float score; unsigned id; };
@@ -224,5 +239,25 @@ extern "C" int ink_head_lanes(int n, const void* h, const void* w, const void* p
                               float* logits, uint32_t* ids, int fp32, void* stream) {
     if(!h || !w || !logits || !ids || n<1 || n>4) return -1;
     auto run = n==4 ? launch_many<4> : n==3 ? launch_many<3> : n==2 ? launch_many<2> : launch_many<1>;
+    return run(h,w,packed,logits,ids,fp32,static_cast<cudaStream_t>(stream));
+}
+
+extern "C" int ink_head_exceptions(void* packed, const void* raw, void* dst, size_t bytes,
+                                    unsigned* counter, unsigned* total, void* stream) {
+    auto st=static_cast<cudaStream_t>(stream);
+    if (!packed || !raw || !dst || !counter || !total) return -1;
+    if (auto err=cudaMemsetAsync(counter,0,sizeof(unsigned),st)) return err;
+    index_escapes<<<(tiles+rows-1)/rows,rows*32,0,st>>>(static_cast<ink_pack::Tile*>(packed),
+        static_cast<const uint4*>(raw),static_cast<uint4*>(dst),bytes/512,counter);
+    if (auto err=cudaGetLastError()) return err;
+    if (auto err=cudaMemcpyAsync(total,counter,sizeof(unsigned),cudaMemcpyDeviceToHost,st)) return err;
+    return cudaStreamSynchronize(st);
+}
+
+extern "C" int ink_head_sparse_lanes(int n, const void* h, const void* w, const void* packed,
+                                     float* logits, uint32_t* ids, int fp32, void* stream) {
+    if(!h || !w || !packed || !logits || !ids || n<1 || n>4) return -1;
+    auto run = n==4 ? launch_many<4,true> : n==3 ? launch_many<3,true> :
+               n==2 ? launch_many<2,true> : launch_many<1,true>;
     return run(h,w,packed,logits,ids,fp32,static_cast<cudaStream_t>(stream));
 }

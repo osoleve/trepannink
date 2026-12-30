@@ -44,6 +44,14 @@ int ink_head_pair_packed_fp32(const void *h0, const void *h1, const void *weight
 /* One to four independent contiguous rows. Optional compressed cache. */
 int ink_head_lanes(int n, const void *hidden, const void *weight, const void *packed,
                    float *logits, uint32_t *ids, int fp32, void *stream);
+/* Only for the exclusive four-lane decoder. Index the packed head's
+ * escapes in dst, then read with ink_head_sparse_lanes when total*512
+ * fits bytes. On overflow keep using the original raw matrix. Counter
+ * is one device word, total is host memory. This call synchronizes. */
+int ink_head_exceptions(void *packed, const void *raw, void *dst, size_t bytes,
+                        unsigned *counter, unsigned *total, void *stream);
+int ink_head_sparse_lanes(int n, const void *hidden, const void *exceptions, const void *packed,
+                          float *logits, uint32_t *ids, int fp32, void *stream);
 /* Use the same selector on a frozen 200058-element FP32 score vector. */
 int ink_greedy(const float *logits, uint32_t *sampled_id, void *stream);
 

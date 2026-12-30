@@ -16,6 +16,26 @@ constexpr int H = 2304, M = 1152, E = 128, K = 8;
 constexpr int nv4_layers = 20;
 constexpr unsigned mask = 0xffffffffu;
 
+// A group of 16 E4M3 scale bytes becomes eight pairs of 4-bit offsets
+// followed by their minimum. On a wider range, tag 255 selects the
+// original scales, which are retained for prefill in all cases.
+constexpr unsigned Scale1=E*H*(H/16), Scale2=E*H*(M/16), AllScales=Scale1+Scale2;
+constexpr unsigned ScaleBytes=(AllScales/16)*9;
+__global__ void pack_scales(const Byte* scales, Byte* packed, int count) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count) return;
+    unsigned v=scales[i];
+    unsigned lo=v, hi=v;
+    #pragma unroll
+    for(int d=8;d;d/=2) {
+        lo=min(lo,__shfl_xor_sync(mask,lo,d));
+        hi=max(hi,__shfl_xor_sync(mask,hi,d));
+    }
+    unsigned paired=__shfl_xor_sync(mask,v,1);
+    if(i%16==0) packed[(i/16)*9+8]=hi-lo>15 ? 255 : lo;
+    if(i%2==0) packed[(i/16)*9+(i%16)/2]=((paired-lo)<<4)|(v-lo);
+}
+
 struct ScaleCopies {
     float *amax[2*nv4_layers];
     float *denominator[2*nv4_layers];
@@ -33,6 +53,7 @@ __global__ void round_scales(ScaleCopies copies) {
 
 struct Matrix {
     const Byte *weight, *scale;
+    const Byte *small;  // Optional lossless scale cache for the lane GEMVs.
     const float *amax, *denominator;  // NVFP4 only
 };
 
@@ -314,9 +335,10 @@ __global__ void pack4(uint4* weights,unsigned* scales) {
 }
 
 // Each lane consumes eight contiguous activations. E2M1 * E4M3 is exact in FP16.
-template<bool nv4, bool packed, int N>
+template<bool nv4, bool packed, int N, bool compress=false>
 __device__ __forceinline__ void dot8_group(const Byte *row, const Byte *scales,
-                                           const BF *(&x)[N], int j, float outer, float *(&acc)[N]) {
+                                           const BF *(&x)[N], int j, float outer, float *(&acc)[N],
+                                           const Byte* small=nullptr, int base=0) {
     Pack input[N];
     #pragma unroll
     for (int t = 0; t < N; ++t) input[t] = reinterpret_cast<const Pack*>(x[t])[j];
@@ -325,7 +347,17 @@ __device__ __forceinline__ void dot8_group(const Byte *row, const Byte *scales,
     if constexpr (nv4) {
         int offset=packed ? (j/8)*128+j%8 : j;
         codes = reinterpret_cast<const unsigned*>(row)[offset];
-        __half sf = __nv_cvt_fp8_to_halfraw(scales[offset/2], __NV_E4M3);
+        Byte scale;
+        if constexpr (compress) {
+            static_assert(!packed);
+            // W2 has 72 scales per row. A group can cross a row boundary.
+            int i=base/16+offset/2;
+            unsigned lo=small[i/16*9+8];
+            unsigned bits=small[i/16*9+(i/2)%8];
+            scale=lo+((bits>>((i&1)*4))&15);
+            if (lo==255) scale=scales[offset/2];
+        } else scale=scales[offset/2];
+        __half sf = __nv_cvt_fp8_to_halfraw(scale, __NV_E4M3);
         block = __half2half2(sf);
     } else {
         codes = reinterpret_cast<const unsigned long long*>(row)[j];
@@ -407,7 +439,7 @@ __global__ void project(Matrix mat, const BF *x, const BF *x1, Work *s) {
     store_row(acc, out, row);
 }
 
-template<bool nv4, bool first, int N, bool packed>
+template<bool nv4, bool first, int N, bool packed, bool compress=false>
 __device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, const Group &g,
                                               int row) {
     constexpr int width = first ? H : M;
@@ -430,7 +462,7 @@ __device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, c
     }
     #pragma unroll
     for (int j = threadIdx.x % 32; j < width/8; j += 32)
-        dot8_group<nv4,packed>(w, sf, inputs, j, outer, sums);
+        dot8_group<nv4,packed,N,compress>(w, sf, inputs, j, outer, sums, mat.small, base);
     #pragma unroll
     for (int i = 0; i < N; ++i)
         store_row(acc[i], outputs[i], row);
@@ -454,16 +486,16 @@ __global__ void grouped(Matrix mat, const BF *x, Block *s) {
 // grid walks only the real jobs without a CPU readback of the route count.
 constexpr int LaneWarps = 3;
 static_assert(H % LaneWarps == 0);
-template<bool nv4, bool first>
+template<bool nv4, bool first, bool compress=false>
 __global__ void lane_groups(Matrix mat, const BF *x, Block *s) {
     constexpr unsigned chunks = H / LaneWarps;
     for (unsigned job = blockIdx.x; job < s->jobs * chunks; job += gridDim.x) {
         const Group g = s->groups[job / chunks];
         int row = (job % chunks) * LaneWarps + threadIdx.x / 32;
-        if (g.count == 1) grouped_rows<nv4,first,1,false>(mat, x, s->rows, g, row);
-        else if (g.count == 2) grouped_rows<nv4,first,2,false>(mat, x, s->rows, g, row);
-        else if (g.count == 3) grouped_rows<nv4,first,3,false>(mat, x, s->rows, g, row);
-        else grouped_rows<nv4,first,4,false>(mat, x, s->rows, g, row);
+        if (g.count == 1) grouped_rows<nv4,first,1,false,compress>(mat, x, s->rows, g, row);
+        else if (g.count == 2) grouped_rows<nv4,first,2,false,compress>(mat, x, s->rows, g, row);
+        else if (g.count == 3) grouped_rows<nv4,first,3,false,compress>(mat, x, s->rows, g, row);
+        else grouped_rows<nv4,first,4,false,compress>(mat, x, s->rows, g, row);
     }
 }
 
@@ -472,7 +504,8 @@ void launch_groups(Matrix mat, const BF *x, Block *block, unsigned n, bool adapt
                    bool nv4, bool packed, cudaStream_t stream) {
     if (n <= 4 && !packed) {
         const unsigned jobs = std::min(n*K*H, 32768u) / LaneWarps;
-        if (nv4) lane_groups<true,first><<<jobs,LaneWarps*32,0,stream>>>(mat,x,block);
+        if (nv4 && mat.small) lane_groups<true,first,true><<<jobs,LaneWarps*32,0,stream>>>(mat,x,block);
+        else if (nv4) lane_groups<true,first><<<jobs,LaneWarps*32,0,stream>>>(mat,x,block);
         else lane_groups<false,first><<<jobs,LaneWarps*32,0,stream>>>(mat,x,block);
         return;
     }
@@ -712,6 +745,19 @@ const auto keys = [] {
 }();
 }
 
+size_t ink_scale_bytes() { return size_t(ScaleBytes)*nv4_layers; }
+
+void ink_scales(std::unordered_map<std::string,void*>& weights,void* dst,cudaStream_t st) {
+    auto p=static_cast<Byte*>(dst);
+    for(int layer=0;layer<nv4_layers;layer++) {
+        const auto& key=keys[layer];
+        pack_scales<<<Scale1/256,256,0,st>>>(static_cast<Byte*>(weights.at(key[3])),p,Scale1);
+        pack_scales<<<Scale2/256,256,0,st>>>(static_cast<Byte*>(weights.at(key[7])),p+Scale1/16*9,Scale2);
+        p+=ScaleBytes;
+    }
+    weights.insert_or_assign("trepannink.scale",dst);
+}
+
 void ink_prepare_hf_scales(const std::unordered_map<std::string, void*>& weights,
                            cudaStream_t stream) {
     // Resolve every tensor before launching so a missing key cannot leave a
@@ -747,8 +793,11 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
         return p;
     };
     const bool nv4 = layer < nv4_layers;
+    auto got=weights.find("trepannink.scale");
+    auto small=(nv4 && got!=weights.end()) ? static_cast<Byte*>(got->second)+layer*ScaleBytes : nullptr;
     auto matrix = [&](int i) -> Matrix {
         return {static_cast<Byte*>(get(i)), static_cast<Byte*>(get(i+1)),
+                small ? small+(i==2 ? 0 : Scale1/16*9) : nullptr,
                 nv4 ? static_cast<float*>(get(i+2)) : nullptr,
                 nv4 ? static_cast<float*>(get(i+3)) : nullptr};
     };

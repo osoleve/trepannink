@@ -26,6 +26,37 @@ def _fake():
 
 
 class LaneTests(unittest.TestCase):
+    def test_compact_options_before_open(self):
+        for cap, row_major, compact in ((2048, False, True), (16385, True, True), (2048, True, 1)):
+            with self.subTest(cap=cap, mode=compact), self.assertRaisesRegex(ValueError, "compact decode"):
+                Decoder("unused", cap, block_prefill=True, prefill_window=2048,
+                        nvfp4_prefill=True, row_major_experts=row_major, compact_decode=compact)
+
+    @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in packed cache and scale check")
+    def test_compact_device(self):
+        from bench.check_four import verify
+        with Decoder(os.environ["TREPANNINK_FOUR_MODEL"], 4096, head_dtype="float32",
+                     block_prefill=True, release_file_cache=True, prefill_window=2048,
+                     mma_attention=True, nvfp4_prefill=True, row_major_experts=True,
+                     compact_decode=True) as d:
+            lanes = verify(d)
+            # Decode across the ring boundary, checkpoint an encoded slot,
+            # overwrite the complete sliding cache, then branch twice.
+            lane = 2
+            lanes.prefill(lane, list(range(1023)), 42)
+            lanes.step({lane: (9, 42, 0, True)})
+            lanes.checkpoint(lane, fork=True)
+            lanes.step({lane: (10, 42, 1, True)})
+            lanes.checkpoint(lane)
+            reference = lanes.step({lane: (11, 42, 2, True)})
+            lanes.prefill(lane, list(range(1300)), 42)
+            lanes.restore(lane, 43)
+            self.assertEqual(reference, lanes.step({lane: (11, 43, 0, True)}))
+            lanes.restore(lane, 44, fork=True)
+            self.assertFalse(lanes.saved(lane))
+            lanes.step({lane: (10, 44, 0, False)})
+            self.assertEqual(reference, lanes.step({lane: (11, 44, 0, True)}))
+
     def test_four_sparse_mixed_and_snapshots(self):
         _, d = _fake()
         d.lib.ink_four_step.side_effect = d.lib.ink_lanes_step.side_effect

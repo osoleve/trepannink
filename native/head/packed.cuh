@@ -53,13 +53,16 @@ inline int encode(const void *weight, void *packed, unsigned tiles, cudaStream_t
     return cudaGetLastError();
 }
 
-template<class Pack>
+template<class Pack, bool Sparse=false>
 __device__ __forceinline__ Pack unpack(const void *packed, const Pack *weight, unsigned tiles,
                                        unsigned t, unsigned lane) {
     static_assert(sizeof(Pack) == 16);
     auto cache = static_cast<const Tile *>(packed);
     unsigned base = reinterpret_cast<const unsigned char *>(cache + tiles)[t];
-    if (base == 255) return weight[t*32 + lane];
+    if (base == 255) {
+        if constexpr (Sparse) t=cache[t].xy[0].x;
+        return weight[t*32 + lane];
+    }
     const uint2 xy = cache[t].xy[lane];
     unsigned z = cache[t].z[lane];
     unsigned d = ((xy.x >> 11) & 0x000f000fu) | ((xy.y >> 7) & 0x00f000f0u)

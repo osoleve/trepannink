@@ -1,0 +1,96 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "steps": [
+    5,
+    13,
+    21,
+    29,
+    37,
+    45,
+    53,
+    61,
+    69,
+    77,
+    85,
+    93,
+    101,
+    109,
+    117,
+    125,
+    133,
+    141,
+    149,
+    157,
+    165,
+    173,
+    181,
+    189,
+    197,
+    205,
+    213,
+    221,
+    229,
+    237,
+    245,
+    253,
+    261,
+    269,
+    277,
+    285,
+    293,
+    301,
+    309,
+    317
+  ],
+  "prefix_lengths": [
+    5237,
+    2478,
+    1704,
+    1218
+  ],
+  "routes": {
+    "bytes_per_expert": 4478976,
+    "per_step_visits": 859.125,
+    "per_step_distinct": 484.675,
+    "per_step_repeat_bytes": 1677152563.2,
+    "min_intervening_expert_bytes": 779341824,
+    "mean_intervening_expert_bytes": 1151871321.6
+  },
+  "cache": {
+    "sliding": {
+      "keys": {
+        "heads": 1310720,
+        "packable": 1294499,
+        "compared": 655360,
+        "identical": 0
+      },
+      "values": {
+        "heads": 1310720,
+        "packable": 1284175,
+        "compared": 655360,
+        "identical": 0
+      }
+    },
+    "full": {
+      "keys": {
+        "heads": 680768,
+        "packable": 674701,
+        "compared": 340384,
+        "identical": 0
+      },
+      "values": {
+        "heads": 680768,
+        "packable": 673355,
+        "compared": 340384,
+        "identical": 0
+      }
+    }
+  },
+  "allocation": {
+    "head_bytes": 926318592,
+    "tiles": 1800522,
+    "escapes": 25592,
+    "scale_bytes": 716636160,
+    "reused": 1
+  }
+}

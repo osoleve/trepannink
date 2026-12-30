@@ -94,7 +94,7 @@ def handler(engine, sampler, tok, folder, *, direct=False):
 
 
 @contextmanager
-def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, direct=False):
+def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, direct=False, compact=False):
     from tokenizers import Tokenizer
     check(_digest(model/"config.json") == RELEASE, "release checkpoint only")
     tok = Tokenizer.from_file(str(model/"tokenizer.json"))
@@ -102,7 +102,7 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
     folder.mkdir(mode=0o700)
     with (Decoder(model, capacity, block_prefill=True, release_file_cache=True,
                   head_dtype="float32", prefill_window=2048, mma_attention=True,
-                  nvfp4_prefill=True, row_major_experts=row_major) as decoder, GpuSampler() as sampler):
+                  nvfp4_prefill=True, row_major_experts=row_major, compact_decode=compact) as decoder, GpuSampler() as sampler):
         lanes = TimedLanes(verify(decoder))
         with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache) as engine,
               ThreadingHTTPServer(("127.0.0.1", 0), handler(engine, sampler, tok, folder, direct=direct)) as server):
@@ -117,9 +117,9 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
                     json.dump(lanes.ticks, f)
 
 
-def run(queue, model, out, *, row_major=True, fork_cache=True, direct=False):
+def run(queue, model, out, *, row_major=True, fork_cache=True, direct=False, compact=False):
     folder = out.with_suffix(".captures")
     build = _digest(Path(__file__).resolve().parents[1]/"native/decode/libtrepannink.so")
-    with candidate(model, folder, row_major=row_major, fork_cache=fork_cache, direct=direct) as port:
+    with candidate(model, folder, row_major=row_major, fork_cache=fork_cache, direct=direct, compact=compact) as port:
         replay(queue, port, out, "candidate", build, fork_cache=fork_cache, row_major=row_major,
-               direct=direct)
+               direct=direct, compact=compact)

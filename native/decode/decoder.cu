@@ -1,5 +1,6 @@
 #include "decoder.h"
 #include "attention.h"
+#include "keys.cuh"
 #include "moe.h"
 #include "residual.h"
 #include "../head/inkhead.h"
@@ -81,7 +82,9 @@ __global__ void transfer_cache(CacheLayout layout, Byte *dst, const Byte *src,
         size_t offset=start+i;
         if(i>=2*History) offset+=Post-2*History;
         if(i>=Saved+live*KVRow) offset+=size_t(rows-live)*KVRow;
-        size_t stored=v*(Saved+2*1024*KVRow)+i;
+        // Full visits save only histories. There are v-v/6 sliding
+        // visits before v, including at the 5 -> 6 boundary.
+        size_t stored=v*Saved+(v-v/6)*2*1024*KVRow+i;
         auto p=reinterpret_cast<uint4*>(dst+(compact==1 ? stored : offset));
         if(before_last && i<Saved)
             *p=*reinterpret_cast<const uint4*>(before_last+v*Saved+i);
@@ -89,6 +92,35 @@ __global__ void transfer_cache(CacheLayout layout, Byte *dst, const Byte *src,
             *p=*reinterpret_cast<const uint4*>(src+(compact==2 ? stored : offset));
         else
             *p=make_uint4(0,0,0,0);
+    }
+}
+
+// A checkpoint and the prompt kernels use ordinary BF16. Recode only at
+// mode transitions, never scan the prompt once per generated token.
+static_assert(2*History + ink_keys::Heads*ink_keys::MaxRows <= Post);
+static_assert(KVHistory == 6 * ink_keys::Heads * ink_keys::Width * sizeof(ink_keys::B));
+__global__ void convert_keys(CacheLayout layout, Byte* cache, int length, bool unpack) {
+    using namespace ink_keys;
+    const int visit=blockIdx.y, rows=layout.rows[visit];
+    auto history=reinterpret_cast<B*>(cache+layout.offset[visit]+Post);
+    const int lane=threadIdx.x%32;
+    for (int row=blockIdx.x;row<min(rows,length);row+=gridDim.x) {
+        int head=row*Heads+threadIdx.x/32;
+        auto data=history+KVHistory/sizeof(B)+head*Width;
+        auto tag=tags(history,rows)+head;
+        B x[4];
+        // Each warp reads and overwrites the same head in a different order.
+        if (unpack) {
+            get_head(data,tag,lane,x);
+            __syncwarp();
+            #pragma unroll
+            for (int j=0;j<4;j++) data[lane+j*32]=x[j];
+        } else {
+            #pragma unroll
+            for (int j=0;j<4;j++) x[j]=data[lane+j*32];
+            __syncwarp();
+            put_head(data,tag,lane,x);
+        }
     }
 }
 
@@ -113,6 +145,10 @@ struct ink_decoder {
     static constexpr size_t WideResidual=InkWideRows*(128u<<10);
     int lane_pos[4]{}, lane_saved[2][4]{};
     int lanes=0;
+    bool compact=false, encoded[4]{};
+    Memory scale_cache;
+    Byte* exceptions=nullptr;
+    size_t head_bytes=0;
     Memory more_cache[2], lane_prefix[2][4], batch_output;
     Byte* lane_cache(int slot) {
         return slot==0 ? cache.p : slot==1 ? second_cache.p : more_cache[slot-2].p;
@@ -165,6 +201,7 @@ struct ink_decoder {
             const auto& t=table[i];
             require(t.key && t.bytes && t.bytes <= 1024*MiB && t.offset < 24*1024*MiB, "invalid shard entry");
             require(t.offset+t.bytes<=size_t(meta.st_size),"short weight file");
+            if(!strcmp(t.key,"model.llm.unembed.weight")) head_bytes=t.bytes;
             need+=align_up(t.bytes);
         }
         require(need < 22*1024*MiB, "invalid text size");
@@ -213,6 +250,8 @@ struct ink_decoder {
         mma_attention=options & 512;
         nvfp4=options & 8192;
         row_major=options & 16384;
+        compact=options & 32768;
+        require(!compact || (row_major && cap<=ink_keys::MaxRows),"compact decode needs row-major experts and capacity <= 16384");
         require(!row_major || nvfp4,"row-major option requires NVFP4");
         require(!nvfp4 || (mma_experts && ink_has_nvfp4()),"NVFP4 prefill unavailable");
         if(mma_experts) max_window=InkWideRows >> ((options>>10)&7);
@@ -287,24 +326,72 @@ struct ink_decoder {
         gpu(cudaGetLastError());
     }
 
+    // Once lane mode starts no serial graph can run again. Packed head
+    // tiles never need their raw copies. Move just the exceptions behind
+    // the scale array, then reuse the old raw matrix for both buffers.
+    void prepare_compact() {
+        auto raw=static_cast<Byte*>(weights.at("model.llm.unembed.weight"));
+        const size_t bytes=ink_scale_bytes();
+        // The checkpoint pads the vocabulary beyond the 200058 scored rows.
+        require(head_bytes>=V*Row && head_bytes>bytes && !(bytes%256),"wrong vocabulary allocation");
+        Memory staging;
+        if (packed_head.p) {
+            staging.reserve(head_bytes-bytes);
+            unsigned count=0;
+            require(ink_head_exceptions(packed_head.p,raw,staging.p,head_bytes-bytes,id,&count,st)==0,
+                    "failed to index vocabulary exceptions");
+            size_t live=size_t(count)*512;
+            if (live<=head_bytes-bytes) {
+                exceptions=raw+bytes;
+                if (live) gpu(cudaMemcpyAsync(exceptions,staging.p,live,cudaMemcpyDeviceToDevice,st));
+                ink_scales(weights,raw,st);
+                gpu(cudaGetLastError());
+                gpu(cudaStreamSynchronize(st));
+                return;
+            }
+        }
+        // Unpacked heads and unusual checkpoints retain the full matrix.
+        scale_cache.reserve(bytes);
+        ink_scales(weights,scale_cache.p,st);
+        gpu(cudaGetLastError());
+    }
+
     void enable_lanes(int width=2) {
         require(!lanes && !failed && !chain && !edit && !has_embedding && !pos &&
                 saved < 0 && submitted==consumed, "lanes require an idle reset decoder without snapshots");
+        require(!compact || width==4,"compact decode requires four lanes");
         second_cache.reserve(cache_bytes);
         if(width==4) {
             for(auto& mem : more_cache) mem.reserve(cache_bytes);
             batch_output.reserve(4*Payload+4*Row+256);
+            if (compact) {
+                // A failed conversion may already have overwritten raw weights.
+                failed=true;
+                prepare_compact();
+            }
             if(!prompt.p) prompt.reserve(4*MiB+256);
         }
         for(int i=1;i<width;++i) transfer(lane_cache(i));
         gpu(cudaStreamSynchronize(st));
         lanes=width;
+        failed=false;
+    }
+
+    void key_format(int slot, bool pack) {
+        if (encoded[slot]==pack) return;
+        if (lane_pos[slot]) {
+            convert_keys<<<dim3(std::min(lane_pos[slot],1024),48),ink_keys::Heads*32,0,st>>>(
+                layout,lane_cache(slot),lane_pos[slot],!pack);
+            gpu(cudaGetLastError());
+        }
+        encoded[slot]=pack;
     }
 
     void reset_lane(int slot) {
         require(!failed && slot>=0 && slot<lanes, "invalid lane reset");
         transfer(lane_cache(slot));
         gpu(cudaStreamSynchronize(st));
+        encoded[slot]=false;
         lane_pos[slot]=lane_saved[0][slot]=lane_saved[1][slot]=0;
     }
 
@@ -314,7 +401,7 @@ struct ink_decoder {
         auto& length=lane_saved[bank][slot];
         if(save) {
             require(lane_pos[slot]>0 && lane_pos[slot]<cap,"invalid snapshot length");
-            if(!saved_cache.p) saved_cache.reserve(48*(Saved+2*1024*(KVHistory/6)));
+            if(!saved_cache.p) saved_cache.reserve(48*Saved+40*2*1024*(KVHistory/6));
             length=lane_pos[slot];
         } else {
             require(length>0,"no saved prefix");
@@ -324,6 +411,9 @@ struct ink_decoder {
             auto& other=lane_saved[1-bank][slot];
             if(other>length) other=0;
         }
+        // A restore needs only the append-only full-attention prefix.
+        // Sliding rows are overwritten immediately by the saved BF16 ring.
+        key_format(slot,false);
         auto live=lane_cache(slot);
         transfer_cache<<<dim3(256,48),256,0,st>>>(layout,save?saved_cache.p:live,
                 save?live:saved_cache.p,nullptr,lane_pos[slot],save?1:2);
@@ -632,7 +722,7 @@ struct ink_decoder {
                     histories.cache[j]=row;
                     kv[j++]=row+Post;
                 }
-                ink_attention_lanes(weights,layer,q,k,v,attn,kv,cap,positions,scratch,st,N);
+                ink_attention_lanes(weights,layer,q,k,v,attn,kv,cap,positions,scratch,st,N,compact);
             } else if(blas && N>InkPromptRows) {
                 // The expert workspace is idle throughout attention.
                 static_assert(InkWideScratch>=InkAttentionWideExtra);
@@ -678,8 +768,9 @@ struct ink_decoder {
             auto last=batch_output.p+12*Row;
             for(int t=0;t<N;++t) ink_final(weights,blocks+4*t*Row,hidden+t*Row,last+t*Row,st);
             auto logits=reinterpret_cast<float*>(last+4*Row);
-            require(ink_head_lanes(N,last,weights.at("model.llm.unembed.weight"),packed_head.p,
-                                   logits,id,fp32_head,st)==0,"batch head launch failed");
+            auto head=exceptions ? ink_head_sparse_lanes : ink_head_lanes;
+            auto raw=exceptions ? exceptions : weights.at("model.llm.unembed.weight");
+            require(head(N,last,raw,packed_head.p,logits,id,fp32_head,st)==0,"batch head launch failed");
         } else ink_final(weights,blocks+4*(N-1)*Row,hidden+(N-1)*Row,states+337*Row,st);
         tick();
         if(timer) stamp<<<1,1,0,st>>>(timer+243);
@@ -700,6 +791,8 @@ struct ink_decoder {
             host[n++]=item.token;
         }
         require(n>0,"empty batch");
+        if (compact)
+            for (int i=0;i<4;i++) if (mask & (1<<i)) key_format(i,true);
         for(int i=0,j=n;i<4;++i) if(mask & (1<<i)) host[j++]=lane_pos[i];
         gpu(cudaMemcpyAsync(prompt.p,host,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
         auto launch=[&] { prompt_forward(cache.p,n,false,mask); };
@@ -800,6 +893,7 @@ struct ink_decoder {
         int& position=lanes ? lane_pos[slot] : pos;
         require(ids && count>0 && count<=cap-position,"invalid prompt length");
         for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(V),"invalid prompt token");
+        if (slot>=0) key_format(slot,false);
         while(count>=3) {
             int n=std::min(count,InkPromptRows);
             if(mma_experts && count>=InkPromptRows)
@@ -941,6 +1035,7 @@ extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int cap
     } catch(const std::exception& e) { failure=e.what(); return nullptr; }
 }
 extern "C" void ink_close(ink_decoder *d) { delete d; }
+extern "C" int ink_compact_decode(const ink_decoder *d) { return d && d->compact; }
 extern "C" int ink_lanes_enable(ink_decoder *d) {
     try { require(d,"null decoder"); d->enable_lanes(); return 0; }
     catch(const std::exception& e) { failure=e.what(); return -1; }

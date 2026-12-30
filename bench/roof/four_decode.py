@@ -29,17 +29,17 @@ from trepannink.sampling import Settings
 from trepannink.serve import RELEASE
 
 
-def run(model, fixture, folder, counters, stages=False, direct=False):
+def run(model, fixture, folder, counters, stages=False, direct=False, compact=False):
     check(_digest(model/"config.json") == RELEASE, "release checkpoint only")
     queue = json.loads(fixture.read_bytes())
-    reference = Path(__file__).parents[1]/"results/four-fork-routes.json"
+    reference = Path(__file__).resolve().parents[1]/"results/four-fork-routes.json"
     report = json.loads(reference.read_bytes())
     check(report["fixture"] == digest(queue) and report["steps"] == STEPS, "wrong fixture")
     jobs, readers, hashes = [], [], []
     windows = []
     with (Decoder(model, 8448, profile=stages, block_prefill=True, release_file_cache=True, head_dtype="float32",
                   prefill_window=2048, mma_attention=True, nvfp4_prefill=True,
-                  row_major_experts=True) as d, GpuSampler() as sampler, ExitStack() as stack):
+                  row_major_experts=True, compact_decode=compact) as d, GpuSampler() as sampler, ExitStack() as stack):
         lanes = Lanes(d, 4)
         build = _digest(Path(d.lib._name))
         if stages:
@@ -113,7 +113,7 @@ def run(model, fixture, folder, counters, stages=False, direct=False):
         check(reader.count == STEPS and
               reader.path.with_suffix(".bin").stat().st_size == STEPS*(ROW_BYTES+4), "short capture")
     return dict(fixture=report["fixture"], payload_sha256=payloads, windows=windows, build=build,
-                direct_trace=direct)
+                direct_trace=direct, compact_decode=compact)
 
 
 if __name__ == "__main__":
@@ -125,8 +125,9 @@ if __name__ == "__main__":
     mode.add_argument("--counters", choices=("user", "sudo"))
     mode.add_argument("--stages", action="store_true", help="time each stage with extra GPU markers")
     parser.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
+    parser.add_argument("--compact-decode", action="store_true", help="pack keys and expert scales")
     args = parser.parse_args()
     args.folder.mkdir(mode=0o700)
-    result = run(args.model, args.fixture, args.folder, args.counters, args.stages, args.direct_trace)
+    result = run(args.model, args.fixture, args.folder, args.counters, args.stages, args.direct_trace, args.compact_decode)
     with (args.folder/"summary.json").open("x") as f:
         print(json.dumps(result, indent=2), file=f)

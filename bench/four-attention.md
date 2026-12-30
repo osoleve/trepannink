@@ -1,5 +1,8 @@
 # Four clients, attention and the cost of writing the trace
 
+See [the follow-up](four-compact.md) for lossless key compression and
+expert scale packing on these same workloads.
+
 **48.06 ms per four-token decode step** on the fixed Last Note replay,
 down from 50.95 ms. We recovered 2.89 ms of the 7.20 ms we wanted. That
 leaves **4.31 ms** to the original 43.75 ms target.

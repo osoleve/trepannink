@@ -1,4 +1,5 @@
 #include "attention.h"
+#include "keys.cuh"
 #include "../head/packed.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -7,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 using B = __nv_bfloat16;
@@ -350,7 +352,7 @@ __device__ float convolve(B input, B* history, int channel, const B* coeff, cons
 
 // One warp per Q, relative, K or V head. The full layers round to BF16
 // between clipping and log scaling. K and V are never log scaled.
-template<bool Full, bool Tile=false, bool Lanes=false>
+template<bool Full, bool Tile=false, bool Lanes=false, bool PackedKey=false>
 __global__ void prepare(B* y, const B* q_scale, const B* rel_scale,
                         const B* k_conv, const B* v_conv, B* history,
                         B* keys, B* values, const int* position, Projected* p = nullptr, LaneCaches lanes = {}) {
@@ -399,6 +401,17 @@ __global__ void prepare(B* y, const B* q_scale, const B* rel_scale,
     float factor = value ? rsqrtf(sum / D + 1e-6f)
                          : fminf(1.0f, threshold / (sqrtf(sum) + 1e-6f));
     float tau = 1.0f;
+    if constexpr (PackedKey) {
+        static_assert(Lanes && !Tile && KV==ink_keys::Heads && D==ink_keys::Width);
+        if (!query && !relative && !value) {
+            B packet[4];
+            #pragma unroll
+            for (int i=0;i<4;i++) packet[i]=__float2bfloat16_rn(x[i]*factor);
+            auto tag=ink_keys::tags(history,lanes.rows)+slot*KV+head;
+            ink_keys::put_head(target+base,tag,lane,packet);
+            return;
+        }
+    }
     if (Full && (query || relative) && pos >= 8192)
         tau += __fmul_rn(0.1f, logf((pos + 1) / 8192.0f));
     #pragma unroll
@@ -446,7 +459,7 @@ __global__ void scores(const B* keys, const B* bias, const int* position, Scratc
 
 // One warp owns a key row and all three query heads that attend to it.
 // Accumulate each dot in the same component order as scalar decode.
-template<bool Full>
+template<bool Full, bool PackedKey=false>
 __global__ void lane_scores(LaneCaches lanes, const B* bias, const int* pos, Scratch* s) {
     int t=blockIdx.z, lane=threadIdx.x & 31, h=3*blockIdx.y;
     const B* keys=lanes.at(t)+History+blockIdx.y*D;
@@ -463,10 +476,15 @@ __global__ void lane_scores(LaneCaches lanes, const B* bias, const int* pos, Scr
         const B* key=keys+slot_at<Full>(first,i)*KVWidth;
         int lag=n-1-i;
         float rel=lag<Window && lane<R ? float(bias[lane*Window+lag]) : 0.f;
+        B decoded[4];
+        if constexpr (PackedKey) {
+            auto tag=ink_keys::tags(lanes.at(t),lanes.rows)+slot_at<Full>(first,i)*KV+blockIdx.y;
+            ink_keys::get_head(key,tag,lane,decoded);
+        }
         float sum[3]={};
         #pragma unroll
         for(int k=0;k<4;k++) {
-            float v=float(key[lane+k*32]);
+            float v=float(PackedKey ? decoded[k] : key[lane+k*32]);
             #pragma unroll
             for(int j=0;j<3;j++) sum[j]+=v*query[j][k];
         }
@@ -993,7 +1011,7 @@ __global__ void commit_tile(B* keys, B* values, const int* pos, const Stage* s, 
 template<bool Full, class Group>
 void run_attention(const std::unordered_map<std::string, void*>& weights, int layer,
                    Group batch, B* cache, int capacity, Scratch* s, cudaStream_t stream,
-                   void* history_before_last, B* second_cache, cublasHandle_t handle, void* const* lanes) {
+                   void* history_before_last, B* second_cache, cublasHandle_t handle, void* const* lanes, bool packed_keys) {
     const auto& key = names[layer];
     auto get = [&](const std::string& name) {
         auto p = weights.at(name);
@@ -1121,15 +1139,20 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
         constexpr int Count = Group::Width;
         // Share launches across independent decode slots when all logits
         // and partial sums fit the existing fixed-size workspace.
-        if (lanes && Count>1 && rows*Count <= MaxLen && mix_grid.x*Count <= MaxParts) {
+        if (lanes && (Count>1 || packed_keys) && rows*Count <= MaxLen && mix_grid.x*Count <= MaxParts) {
             LaneCaches group{};
             group.rows=rows;
             for(int t=0;t<Count;++t) group.base[t]=static_cast<B*>(lanes[t]);
             const int* pos=batch.token[0].position;
             score_grid.z=mix_grid.z=Count;
-            prepare<Full,false,true><<<dim3(2*(H+KV),Count),32,0,stream>>>(nullptr,qs,rs,kc,vc,
-                    nullptr,nullptr,nullptr,pos,projected,group);
-            lane_scores<Full><<<dim3(score_grid.x,KV,Count),Threads,0,stream>>>(group,bias,pos,s);
+            auto score=[&](auto format) {
+                constexpr bool encoded=decltype(format)::value;
+                prepare<Full,false,true,encoded><<<dim3(2*(H+KV),Count),32,0,stream>>>(
+                    nullptr,qs,rs,kc,vc,nullptr,nullptr,nullptr,pos,projected,group);
+                lane_scores<Full,encoded><<<dim3(score_grid.x,KV,Count),Threads,0,stream>>>(group,bias,pos,s);
+            };
+            if (packed_keys) score(std::true_type{});
+            else score(std::false_type{});
             probabilities<Full,true><<<dim3(H,1,Count),Threads,0,stream>>>(s,pos,projected,rows);
             vector_mix<Full><<<mix_grid,Threads,0,stream>>>(nullptr,pos,s,group);
             apply_gate<Full,true><<<dim3(QWidth/Threads,1,Count),Threads,0,stream>>>(
@@ -1181,7 +1204,7 @@ template<class Group>
 void dispatch(const std::unordered_map<std::string, void*>& weights, int layer,
               Group batch, void* cache, int capacity, void* scratch, cudaStream_t stream,
               void* history_before_last = nullptr, void* second_cache = nullptr, cublasHandle_t handle = nullptr,
-              void* const* lanes = nullptr) {
+              void* const* lanes = nullptr, bool packed_keys = false) {
     ink_attention_bytes(capacity, layer);
     if (second_cache && (Group::tiled || Group::Width != 2 || history_before_last || cache == second_cache ||
                          (uintptr_t(second_cache) & 255)))
@@ -1190,7 +1213,7 @@ void dispatch(const std::unordered_map<std::string, void*>& weights, int layer,
         throw std::invalid_argument("invalid attention cache or scratch");
     auto run = layer % 6 == 5 ? run_attention<true, Group> : run_attention<false, Group>;
     run(weights, layer, batch, static_cast<B*>(cache), capacity, static_cast<Scratch*>(scratch),
-        stream, history_before_last, static_cast<B*>(second_cache), handle, lanes);
+        stream, history_before_last, static_cast<B*>(second_cache), handle, lanes, packed_keys);
 }
 } // namespace
 
@@ -1249,14 +1272,16 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
 
 void ink_attention_lanes(const std::unordered_map<std::string, void*>& weights, int layer,
                          const void* q, const void* k, const void* v, void* out, void* const* caches,
-                         int capacity, const int* positions, void* scratch, cudaStream_t stream, int rows) {
+                         int capacity, const int* positions, void* scratch, cudaStream_t stream, int rows, bool packed_keys) {
+    static_assert(ink_keys::MaxRows*4<=MaxLen && (ink_keys::MaxRows+Chunk-1)/Chunk*4<=MaxParts);
+    if (packed_keys && capacity>ink_keys::MaxRows) throw std::invalid_argument("packed key capacity");
     auto run=[&](auto batch) {
         for(int i=0;i<batch.size();++i) {
             auto offset=i*2304;
             batch.token[i]=token(static_cast<const B*>(q)+offset,static_cast<const B*>(k)+offset,
                                  static_cast<const B*>(v)+offset,static_cast<B*>(out)+offset,positions+i);
         }
-        dispatch(weights,layer,batch,caches[0],capacity,scratch,stream,nullptr,nullptr,nullptr,caches);
+        dispatch(weights,layer,batch,caches[0],capacity,scratch,stream,nullptr,nullptr,nullptr,caches,packed_keys);
     };
     switch(rows) {
         case 1: return run(Batch<1>{});
