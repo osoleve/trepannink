@@ -1,6 +1,7 @@
 # Paired speed screen
 
-For the three-pass GB10 prompt experiments, see
+For the three-pass GB10 prompt experiments, see the
+[expert roofline and current timings](roofline.md) and
 [tensor prefill, exact replay and numerical drift](tensor-tuning.md).
 The prompt-only timer and first parsed HTTP token have different boundaries.
 

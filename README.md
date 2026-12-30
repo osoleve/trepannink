@@ -10,7 +10,7 @@ Trepannink is a research inference engine for Inkling 2 Mini on NVIDIA GB10.
 C++ and CUDA run the language model. A Python reader gets all three loop
 endpoints and the full score vector for each prediction.
 
-[Current GB10 timings and numerical drift](bench/tensor-tuning.md) · [What helped prefill](bench/tensor-prefill.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+[GB10 roofline and current timings](bench/roofline.md) · [Numerical drift](bench/tensor-tuning.md) · [What helped prefill](bench/tensor-prefill.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
 **Research preview.** Hardware checks cover release and TML-d24. See
 [why two candidates tied](bench/numerics.md) for the release precision
@@ -82,7 +82,7 @@ For experiments with long prompts, `--tensor-prefill` turns on BF16 tensor
 cores and groups up to 2,048 positions on a single stream. It implies
 block prefill in the native CLI. **This can change the chosen token.**
 Keep it off for exact replay and keep request boundaries fixed when
-comparing forks. See [timings and forced-input checks](bench/tensor-tuning.md).
+comparing forks. See the [expert roofline and forced-input checks](bench/roofline.md).
 
 Use `--serial-prefill` for a one-position prompt baseline. Python equivalents
 are `Decoder(..., packing="none", paired_prefill=False)` and

@@ -1,6 +1,6 @@
 #include "moe.h"
 #include <cuda_bf16.h>
-#include <cuda_fp4.h>
+#include <algorithm>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -56,7 +56,8 @@ struct alignas(16) Group {
     Byte count, id, slot[6];  // Five active slots plus one padding byte.
 };
 static_assert(InkPromptRows*K <= 256);
-constexpr int Tile = 64, WideWarps = 4;
+constexpr int Tile = 64, HotWarps = 4, WideWarps = 8;
+static_assert(H % (16*WideWarps) == 0 && H % (16*HotWarps) == 0);
 struct TileJobs {
     int expert, count, slot[Tile];
 };
@@ -232,8 +233,21 @@ __global__ void select_experts(Work *base, const float *bias, Matrix a, Matrix b
     }
 }
 
-// Each lane consumes eight contiguous activations. The CUDA conversion
-// instructions unpack low nibbles first. E2M1 * E4M3 is exact in FP16.
+// E2M1 magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6 all have a zero low
+// byte in IEEE half precision. Look up four high bytes in registers
+// using the low three bits of each nibble, then restore the signs.
+// Pair 0 consumes the least significant byte. Preserve negative zero.
+__device__ __forceinline__ __half2 unpack_pair(unsigned bits, int p) {
+    unsigned hi = __byte_perm(0x3e3c3800u, 0x46444240u, bits >> ((p/2)*16));
+    unsigned signs = __byte_perm(bits, bits<<4, p<2 ? 0x1504 : 0x3726);
+    hi |= signs & 0x80808080u;
+    unsigned pair = __byte_perm(0u, hi, p%2 ? 0x7060 : 0x5040);
+    __half2 value;
+    memcpy(&value, &pair, sizeof(pair));
+    return value;
+}
+
+// Each lane consumes eight contiguous activations. E2M1 * E4M3 is exact in FP16.
 template<bool nv4, int N>
 __device__ __forceinline__ void dot8_group(const Byte *row, const Byte *scales,
                                            const BF *(&x)[N], int j, float outer, float *(&acc)[N]) {
@@ -254,7 +268,7 @@ __device__ __forceinline__ void dot8_group(const Byte *row, const Byte *scales,
     for (int p = 0; p < 4; ++p) {
         __half2 h;
         if constexpr (nv4) {
-            h = __nv_cvt_fp4x2_to_halfraw2(Byte(codes >> (p*8)), __NV_E2M1);
+            h = unpack_pair(unsigned(codes), p);
             h = __hmul2(h, block);
         } else {
             h = __nv_cvt_fp8x2_to_halfraw2((codes >> (p*16)) & 0xffffu, __NV_E4M3);
@@ -420,7 +434,7 @@ __device__ __forceinline__ Fragment expand8(const Byte *w, const Byte *scale, in
     for (int i=0; i<4; ++i) {
         __half2 v;
         if constexpr (nv4)
-            v=__hmul2(__nv_cvt_fp4x2_to_halfraw2(Byte(codes >> (8*i)),__NV_E2M1),block);
+            v=__hmul2(unpack_pair(unsigned(codes), i),block);
         else
             v=__nv_cvt_fp8x2_to_halfraw2((codes >> (16*i)) & 65535u,__NV_E4M3);
         auto t=__half22float2(v);
@@ -442,11 +456,12 @@ __device__ __forceinline__ void tile_mma(float *out, uint4 a0, uint4 a1, Fragmen
 }
 
 template<bool nv4, bool first, int Strips, class Storage>
-__device__ __forceinline__ void tile_group(Matrix mat, const BF *x, Storage *s, const TileJobs &g, int n) {
+__device__ __forceinline__ void tile_group(Matrix mat, const BF *x, Storage *s, const TileJobs &g,
+                                           int n, int first_warp) {
     constexpr int width=first ? H : M;
     constexpr int stride=width/(nv4 ? 2 : 1), step=width/(nv4 ? 16 : 32);
     const int quad=threadIdx.x%32/4, lane=threadIdx.x%4;
-    const int column=(blockIdx.x*WideWarps+threadIdx.x/32)*16;
+    const int column=(first_warp+threadIdx.x/32)*16;
     const int row=g.expert*H+column+quad;
     const Byte *w=mat.weight+row*stride, *sf=mat.scale+row*step;
     float outer=1;
@@ -485,19 +500,30 @@ template<bool nv4, bool first>
 __global__ __launch_bounds__(128,5) void hot_tiles(Matrix mat, const BF *x, Block *s) {
     if (blockIdx.y>=s->hot_count) return;
     const auto &g=s->hot[blockIdx.y];
-    tile_group<nv4,first,1>(mat,x,s,g,g.count);
+    tile_group<nv4,first,1>(mat,x,s,g,g.count,blockIdx.x*HotWarps);
+}
+
+// Walk neighboring expert tiles for a fixed output column block. This
+// keeps adjacent tiles of a busy expert near the same packed weights.
+// Bound each sweep so activation rows remain reusable across columns.
+constexpr unsigned Sweep = 64;
+dim3 projection_grid(unsigned count) {
+    return dim3(std::min(count,Sweep),H/(WideWarps*16),(count+Sweep-1)/Sweep);
 }
 
 // Limit register use for the 64-row case. This also sets the occupancy
 // of the 16- and 32-row tail paths in the same kernel on GB10.
 template<bool nv4, bool first>
-__global__ __launch_bounds__(128,4) void tiled(Matrix mat, const BF *x, WideBlock *s) {
-    const auto &g=s->tiles[blockIdx.y];
+__global__ __launch_bounds__(WideWarps*32,2) void tiled(Matrix mat, const BF *x, WideBlock *s, unsigned count) {
+    const unsigned job=blockIdx.z*Sweep+blockIdx.x;
+    if(job>=count) return;
+    const auto &g=s->tiles[job];
     int n=g.count;
     if (!n) return;
-    if (n<=16) tile_group<nv4,first,1>(mat,x,s,g,n);
-    else if(n<=32) tile_group<nv4,first,2>(mat,x,s,g,n);
-    else tile_group<nv4,first,Tile/16>(mat,x,s,g,n);
+    const int first_warp=blockIdx.y*WideWarps;
+    if (n<=16) tile_group<nv4,first,1>(mat,x,s,g,n,first_warp);
+    else if(n<=32) tile_group<nv4,first,2>(mat,x,s,g,n,first_warp);
+    else tile_group<nv4,first,Tile/16>(mat,x,s,g,n,first_warp);
 }
 
 template<bool paired>
@@ -587,15 +613,15 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
         if (!n || n > InkWideRows || n%32) throw std::invalid_argument("invalid wide expert batch");
         const unsigned count = (n*K)/Tile + E;
         auto work = static_cast<WideBlock*>(scratch);
-        const dim3 jobs(H/(WideWarps*16),count);
+        const dim3 jobs=projection_grid(count);
         router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
         select_experts<false><<<n/8,256,0,stream>>>(s, bias, a, b);
         tile_slots<<<1,256,0,stream>>>(work,n,count);
-        if (nv4) tiled<true,true><<<jobs,WideWarps*32,0,stream>>>(a, input, work);
-        else tiled<false,true><<<jobs,WideWarps*32,0,stream>>>(a, input, work);
+        if (nv4) tiled<true,true><<<jobs,WideWarps*32,0,stream>>>(a, input, work, count);
+        else tiled<false,true><<<jobs,WideWarps*32,0,stream>>>(a, input, work, count);
         activate<true><<<dim3(M/128,K,n), 128, 0, stream>>>(s);
-        if (nv4) tiled<true,false><<<jobs,WideWarps*32,0,stream>>>(b, input, work);
-        else tiled<false,false><<<jobs,WideWarps*32,0,stream>>>(b, input, work);
+        if (nv4) tiled<true,false><<<jobs,WideWarps*32,0,stream>>>(b, input, work, count);
+        else tiled<false,false><<<jobs,WideWarps*32,0,stream>>>(b, input, work, count);
         combine<false,true><<<dim3(H/128,n),128,0,stream>>>(s,static_cast<BF*>(y),nullptr);
         return;
     }
@@ -603,22 +629,22 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
         auto block = static_cast<Block*>(scratch);
         if (!n || n > InkPromptRows) throw std::invalid_argument("invalid expert batch");
         const dim3 jobs(adaptive ? 32 : 48, H/GroupWarps);
-        const dim3 more(H/(WideWarps*16), n);
+        const dim3 more(H/(HotWarps*16), n);
         router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
         select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);
         group_slots<<<1, K*n, 0, stream>>>(block, nv4, adaptive);
         if (nv4) grouped<true,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
         else grouped<false,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
         if (adaptive) {
-            if (nv4) hot_tiles<true,true><<<more,WideWarps*32,0,stream>>>(a,input,block);
-            else hot_tiles<false,true><<<more,WideWarps*32,0,stream>>>(a,input,block);
+            if (nv4) hot_tiles<true,true><<<more,HotWarps*32,0,stream>>>(a,input,block);
+            else hot_tiles<false,true><<<more,HotWarps*32,0,stream>>>(a,input,block);
         }
         activate<true><<<dim3(M/128,K,n), 128, 0, stream>>>(s);
         if (nv4) grouped<true,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
         else grouped<false,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
         if (adaptive) {
-            if (nv4) hot_tiles<true,false><<<more,WideWarps*32,0,stream>>>(b,input,block);
-            else hot_tiles<false,false><<<more,WideWarps*32,0,stream>>>(b,input,block);
+            if (nv4) hot_tiles<true,false><<<more,HotWarps*32,0,stream>>>(b,input,block);
+            else hot_tiles<false,false><<<more,HotWarps*32,0,stream>>>(b,input,block);
         }
         combine<false,true><<<dim3(H/128,n),128,0,stream>>>(s,static_cast<BF*>(y),nullptr);
         return;

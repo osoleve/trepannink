@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import secrets
 from threading import Thread
-from time import perf_counter_ns as clock
+from time import perf_counter_ns as clock, sleep
 
 from bench import score, token_stream
 from bench.sequences import cases
@@ -154,6 +154,8 @@ def measure(args, tok, tasks, plan, port, stream_file, evidence):
                 stream(ports[arm], ids, 1, salt)
         for trial in range(-1, args.repeats):
             for arm in (score.ARMS if trial < 0 or trial % 2 == 0 else reversed(score.ARMS)):
+                if args.spaced_count:
+                    sleep(.25)  # Outside the timer for both arms, including warm-up.
                 row = request(ports[arm], arm, name, ids, expected, cached,
                               salt if cached else secrets.token_hex(16), tok, checksums, evidence, trial)
                 print(name, trial, arm, round((row["done_ns"]-row["start_ns"])/1e6, 2), flush=True)
@@ -180,8 +182,11 @@ def main():
     p.add_argument("--host", required=True, help="anonymous label for this single machine")
     p.add_argument("--repeats", type=int, default=12)
     p.add_argument("--tensor-prefill", action="store_true")
-    p.add_argument("--include-short", action="store_true",
-                   help="also time five- and eight-ID counting prompts")
+    selection = p.add_mutually_exclusive_group()
+    selection.add_argument("--include-short", action="store_true",
+                           help="also time five- and eight-ID counting prompts")
+    selection.add_argument("--spaced-count", action="store_true",
+                           help="only the original count fixture, with 250 ms idle before each request")
     args = p.parse_args()
     os.umask(0o077)
     from tokenizers import Tokenizer
@@ -195,6 +200,8 @@ def main():
         tasks = {k: pair for k, pair in cases(args.model).items() if pair[1]}
         if args.include_short:
             tasks.update(short_counts(tasks))
+        if args.spaced_count:
+            tasks = {"count": tasks["count"]}
         plan = plan_for(args, tasks)
         score.check_plan(plan)
         with (args.out/"pairs.jsonl").open("x") as results, (args.out/"evidence.jsonl").open("x") as evidence:
