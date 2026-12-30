@@ -1,0 +1,17 @@
+{
+  "speedup": 1.0312778704647523,
+  "saved_seconds": 13.795081400000015,
+  "extra_hits": -41,
+  "same_prefix_length": {
+    "requests": 155,
+    "generated": 30939,
+    "same_trace": 0,
+    "same_output": 21
+  },
+  "changed_prefix_length": {
+    "requests": 1,
+    "generated": 383,
+    "same_trace": 0,
+    "same_output": 0
+  }
+}

@@ -121,6 +121,15 @@ On wide blocks the router uses tensor cores and each NVFP4 expert product
 gets quantized activations. MXFP8 layers retain BF16 activations.
 See the [checks and numerical differences](../../bench/compute.md).
 
+`partial_tiles=True` opts into unaligned wide prefill on GB10. It needs
+`block_prefill=True`, `mma_attention=True`, `nvfp4_prefill=True` and a
+`prefill_window` greater than 32. A final partial tile can use different
+arithmetic. For continuations the full-attention scratch buffers use
+the live length while KV storage retains its original capacity.
+The request length checks for queued predictions and aligned snapshots
+are unchanged. The four-client [replay and simulator](../../bench/four-partial.md)
+expose this option as `--partial-tiles`. Keep the setting fixed across forks.
+
 ### Prediction and rewind
 
 `ink_queue_prompt` takes 2 to 32 real IDs or a wide block and queues prediction zero.

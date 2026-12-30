@@ -1,0 +1,28 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "before": "653ebb449b75280d620eacd5c4b21ab29f33bf94df12e02041acf2333cfaff37",
+  "after": "604db74be2903a12870bb2d7ea7ac771aa53fd79c7022f2adef6d03b0dd7b236",
+  "calls": 155,
+  "same_top": 155,
+  "same_draw": 155,
+  "distinct_openers": 1,
+  "total_variation": {
+    "mean": 3.0656077285635075e-08,
+    "median": 4.0856668067739156e-11,
+    "maximum": 3.423635020232585e-06
+  },
+  "divergence": {
+    "requests": 134,
+    "same_top": 67,
+    "shared_tokens": {
+      "mean": 14.26865671641791,
+      "median": 11.0,
+      "maximum": 57
+    },
+    "total_variation": {
+      "mean": 0.13727118654368645,
+      "median": 0.10695353227273768,
+      "maximum": 0.6672108384143439
+    }
+  }
+}

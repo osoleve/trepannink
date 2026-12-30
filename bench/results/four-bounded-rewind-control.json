@@ -1,0 +1,15 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "capture_build": "653ebb449b75280d620eacd5c4b21ab29f33bf94df12e02041acf2333cfaff37",
+  "binary": "604db74be2903a12870bb2d7ea7ac771aa53fd79c7022f2adef6d03b0dd7b236",
+  "case": 10,
+  "call": 6,
+  "partial_tiles": false,
+  "shared_tokens": 1,
+  "decisions_per_branch": 41,
+  "orders": 2,
+  "cached": 1712,
+  "consumed": 1712,
+  "saved": 1671,
+  "followup_steps": 8
+}

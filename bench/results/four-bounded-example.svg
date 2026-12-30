@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" role="img" aria-labelledby="title desc">
+  <title id="title">Same two choices, same draw, different sample</title>
+  <desc id="desc">The draw was 91.52 percent. The first choice ended at 80.65 percent on the control and 92.87 percent with bounded attention. The sample went from rank two to rank one.</desc>
+  <rect width="880" height="300" fill="#f4f2e9"/>
+  <g font-family="Georgia, serif" fill="#172d23">
+    <text x="28" y="40" font-size="26">The draw stayed put. The boundary moved.</text>
+    <text x="28" y="130" font-size="19">Control</text>
+    <text x="28" y="213" font-size="19">Bounded</text>
+  </g>
+  <g font-family="monospace" font-size="15" fill="#20372f">
+    <text x="151" y="88">0</text>
+    <text x="851" y="88" text-anchor="end">1</text>
+    <g transform="translate(151,102)">
+      <rect width="700" height="44" fill="#ced8ca"/>
+      <rect width="564.54" height="44" fill="#35574b"/>
+      <text x="14" y="28" fill="white">1</text>
+      <text x="686" y="28" text-anchor="end">2</text>
+      <text x="564.54" y="64" text-anchor="end">80.65%</text>
+    </g>
+    <g transform="translate(151,185)">
+      <rect width="700" height="44" fill="#ced8ca"/>
+      <rect width="650.12" height="44" fill="#35574b"/>
+      <text x="14" y="28" fill="white">1</text>
+      <text x="686" y="28" text-anchor="end">2</text>
+      <text x="650.12" y="64" text-anchor="end">92.87%</text>
+    </g>
+    <path d="M791.65 81V231" stroke="#f4f2e9" stroke-width="5"/>
+    <path d="M791.65 81V231" stroke="#b03f26" stroke-width="2.5"/>
+    <g fill="#b03f26" stroke="#f4f2e9" stroke-width="2">
+      <circle cx="791.65" cy="124" r="6"/>
+      <circle cx="791.65" cy="207" r="6"/>
+    </g>
+    <text x="795" y="72" text-anchor="end" fill="#9c351e">draw 0.9152</text>
+    <text x="28" y="278" font-size="13">GLITCHLAB  /  THE LAST NOTE     CASE 0     CALL 12     STEP 22     AFTER TOP-P</text>
+  </g>
+</svg>

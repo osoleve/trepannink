@@ -1,0 +1,14 @@
+{
+  "previous": {
+    "fixture": "3c2e4b20bf74857d8c8ad53b58865b4ab34a34bfa309b1e5bfed76d692e007cb",
+    "calls": 69,
+    "generated": 11162,
+    "sha256": "ff401a6c5791938097cc8f93fe9640857cfa90497629f45d3a483eb146077995"
+  },
+  "current": {
+    "fixture": "3c2e4b20bf74857d8c8ad53b58865b4ab34a34bfa309b1e5bfed76d692e007cb",
+    "calls": 81,
+    "generated": 12405,
+    "sha256": "8390a4051a80b505999ea4a97d9f45e6624a17d8b594b452f92dd8a01268c35c"
+  }
+}

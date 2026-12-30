@@ -116,10 +116,11 @@ space for eight full-attention rings in each snapshot. This saves
 
 The scale table takes **683.44 MiB**. Our first implementation allocated
 that as a new buffer. Two fixed replays received SIGTERM after 107
-requests each. The driver logged allocation failures just before both
-stops. We also saw similar warnings during a successful live run, so
-we cannot identify the sender or establish causation. We excluded
-both incomplete attempts. The first live run took 44.90 ms per full
+requests each. We subsequently traced both signals to the host's memory
+watchdog. It logged 2,011 and 2,012 MiB available, just below its
+2,048 MiB threshold. The reference server was still resident on the
+same unified memory system. We excluded both incomplete attempts.
+The first live run took 44.90 ms per full
 step. We repeated it on the revised build for the comparison here.
 
 The [packed vocabulary projection](../native/head/inkhead.cu) had a
