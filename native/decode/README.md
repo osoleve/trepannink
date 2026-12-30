@@ -60,18 +60,27 @@ to fit the same 8 MiB scratch space. See [measurements and tests](../../bench/at
 
 A new shape runs eagerly while the host records the same operations
 for reuse. No padding enters the state. The
-graph for each length and physical lane is shared by ordinary prefill and
-first predictions on that lane. Wide prompts have distinct graphs for
-fresh, continuing and aligned snapshot calls. There is no first-block prediction in
-two-lane mode. CUDA graphs stay allocated until decoder close.
+single-stream graph for each length is shared by ordinary prefill and
+first predictions. Wide prompts have distinct graphs for fresh, continuing
+and aligned snapshot calls. Multi-lane serving feeds the last token to
+decode. Two lanes cache small prompt graphs. Four lanes run prefill eagerly
+to bound graph storage and cache a decode graph per active slot mask.
+CUDA graphs stay allocated until decoder close.
+
+In [four-lane mode](../../bench/four.md), the active slots share dense
+and expert projections. Attention and residual convolutions address each
+slot's own cache at its own position. An optional checkpoint per slot
+copies the convolution histories and sliding windows. The full-attention
+prefix stays in place because appending tokens cannot overwrite it. A slot
+reset invalidates its checkpoint.
 
 ### Optional tensor prefill
 
 The Python equivalent of `--tensor-prefill` is
 `Decoder(..., block_prefill=True, prefill_window=2048, mma_attention=True)`.
 The independent switches allow timing the expert and attention schedules
-separately. Window choices are powers of two from 32 to 2,048. Only the
-single-stream path supports the option. Rebuild with cuBLAS from the CUDA
+separately. Window choices are powers of two from 32 to 2,048.
+Rebuild with cuBLAS from the CUDA
 toolkit. Override `CUDA_LIBDIR` if the libraries live outside the usual
 toolkit layout. The decoder serializes cuBLAS calls on its own stream.
 
@@ -94,9 +103,11 @@ sliding layers. Continuations read the existing ring in causal tiles.
 
 Add `nvfp4_prefill=True` or `--nvfp4-prefill` for SM121 block-scaled
 expert prefill. The CLI requires `--tensor-prefill`. The Python API needs
-a prefill window. This repacks **only the device copy** of the first
+a prefill window. By default this repacks **only the device copy** of the first
 20 layers' expert weights in place, in tiles of 16 outputs by 64 inputs.
 The short kernels read this layout with their usual BF16 arithmetic.
+Set `row_major_experts=True` to keep the checkpoint layout and gather
+weights inside the wide kernels. Four-lane NVFP4 chat uses this option.
 On wide blocks the router uses tensor cores and each NVFP4 expert product
 gets quantized activations. MXFP8 layers retain BF16 activations.
 See the [checks and numerical differences](../../bench/compute.md).

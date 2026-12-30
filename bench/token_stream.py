@@ -29,7 +29,8 @@ def request_body(ids, count, salt):
 class Reader:
     """Record and reduce every payload before acknowledging the request."""
 
-    def __init__(self, folder, request, ids):
+    def __init__(self, folder, request, ids, *, settings=Settings(0, 1), seed=77):
+        self.settings, self.seed = settings, seed
         self.prefix = hashlib.sha256(packed(ids))
         self.trace = hashlib.sha256()
         self.request = request
@@ -54,15 +55,19 @@ class Reader:
 
     def add(self, row):
         if (row.request != self.request or row.step != self.count or row.position != self.start+self.count
-                or row.prefix_sha256 != self.prefix.hexdigest() or row.settings != Settings(0, 1)
-                or row.seed != 77 or row.intervention != "none" or row.readout != "cuda"
-                or row.retained != 1 or len(row.payload) != ROW_BYTES):
+                or row.prefix_sha256 != self.prefix.hexdigest() or row.settings != self.settings
+                or row.seed != self.seed or row.intervention != "none" or row.readout != "cuda"
+                or row.retained < 1 or len(row.payload) != ROW_BYTES):
             raise ValueError("bad trace metadata")
         frame = observe(row)
-        if frame["top2_ids"][0] != row.token or frame["chosen_rank"] != 1:
+        if not self.settings.temperature and (frame["top2_ids"][0] != row.token
+                                              or frame["chosen_rank"] != 1 or row.retained != 1):
             raise ValueError("invalid greedy trace")
-        frame.update(head_dtype="float32", seed=row.seed, temperature=0, top_p=1,
+        frame.update(head_dtype="float32", seed=row.seed, temperature=self.settings.temperature,
+                     top_p=self.settings.top_p,
                      intervention=row.intervention, readout=row.readout)
+        if self.settings.temperature:
+            frame.update(uniform=row.uniform, retained=row.retained)
         self.frames.write(json.dumps(frame, allow_nan=False) + "\n")
         token = packed([row.token])
         for block in (row.payload, token):

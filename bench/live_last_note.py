@@ -1,0 +1,161 @@
+"""Optional closed-loop trial. Requires the original Last Note simulator on PYTHONPATH."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import json
+import os
+from pathlib import Path
+import secrets
+from threading import Barrier
+from time import perf_counter_ns as clock
+from unittest.mock import patch
+
+from lastnote import bridge, engine
+from bench.last_note import KEYS, MODEL, SETTINGS, check, counters, digest, read, request
+
+LIMITS = dict(turns=64, followup_turns=6)
+CAP = 8448
+
+
+def extract(folder):
+    manifest = read(folder / "manifest.json")
+    check(manifest["limits"] == LIMITS and manifest["settings"] == SETTINGS, "unexpected policy")
+    cases = {engine.incident_id(c, MODEL, 1001): c for c in manifest["cases"]}
+    data = []
+    for key in KEYS[1:5]:
+        case = cases[key]
+        cap = read(folder / "private" / "captures" / (key + ".json"))
+        check(cap["id"] == key and cap["effort"] == "none", "wrong capture")
+        data.append(dict(key=key, case=case, first=cap["turns"][0]["ids"]))
+    return data
+
+
+def tokenize(messages, tools):
+    # The same release chat template for both servers, just as in the collector.
+    return bridge.post("regular", "/tokenize", dict(model=MODEL, tools=tools, messages=messages,
+                       chat_template_kwargs=dict(reasoning_effort="none")))["tokens"]
+
+
+_advance = engine._advance
+
+
+def advance(case, state, messages, step):
+    _advance(case, state, messages, step)
+    if not step["calls"]:
+        return
+    branch = "initial" if sum(m["role"] == "user" for m in messages) == 1 else "followup"
+    left = case["turn_reminder"][branch]
+    user = max(i for i, m in enumerate(messages) if m["role"] == "user")
+    if sum(m["role"] == "assistant" for m in messages[user:]) == left:
+        step["system_after"] = f"You have {left} turns left for this request, including your final reply."
+        messages.append(dict(role="system", content=step["system_after"]))
+
+
+def live(plan, port, folder, arm):
+    salt = secrets.token_hex(16)
+    gate = Barrier(5, timeout=90)
+
+    def rollout(item):
+        case = item["case"]
+        logs = []
+
+        def ask(messages, tools, seed):
+            ids = tokenize(messages, tools)
+            check(ids[-1] == 200010, "unexpected template")
+            if not logs:
+                check(ids == item["first"], "initial prompt differs from recorded rollout")
+            stats = dict(input_tokens=len(ids), token_hash=digest(ids))
+            if len(ids) + SETTINGS["max_tokens"] > CAP:
+                return dict(stats, error="context_limit")
+            result = request(port, dict(SETTINGS, model=MODEL, prompt=ids, seed=seed,
+                                        return_token_ids=True, skip_special_tokens=False,
+                                        add_special_tokens=False, cache_salt=salt))
+            choice, = result["choices"]
+            n = result["usage"]["completion_tokens"]
+            check(result["usage"]["prompt_tokens"] == len(ids) and n == len(choice["token_ids"]),
+                  "wrong token counts")
+            receipt = result.get("receipt")
+            if arm == "candidate":
+                from bench.token_stream import digest as output_digest
+                check(receipt["output"] == output_digest(choice["token_ids"]), "bad sampled IDs")
+            logs.append(dict(ids=ids, seed=seed, tokens=choice["token_ids"], receipt=receipt))
+            return dict(stats, output_tokens=n, **bridge.parse(choice["text"], choice["finish_reason"]))
+
+        gate.wait()
+        start = clock()
+        row = engine.run_case(case, MODEL, ask, 1001, **LIMITS)
+        end = clock()
+        engine.verify_row(case, row, LIMITS)
+        check(row["id"] == item["key"], "wrong row")
+        with (folder/(item["key"]+".json")).open("x") as f:
+            json.dump(dict(row=row, logs=logs), f)
+        parts = {"initial": row["initial"], **row["branches"]}
+        steps = [s for x in parts.values() for s in x["steps"]]
+        result = dict(key=item["key"], start=start, end=end,
+                      status={k: x["status"] for k, x in parts.items()},
+                      errors=[s["error"] for s in steps if "error" in s],
+                      calls=len(logs), tools=sum(len(s["calls"]) for s in steps),
+                      prompt=sum(len(x["ids"]) for x in logs),
+                      generated=sum(len(x["tokens"]) for x in logs),
+                      cached=sum(x["receipt"]["cached"] for x in logs if x["receipt"]))
+        print(item["key"], result["status"], result["generated"], flush=True)
+        return result
+
+    def warm(item):
+        ids = item["first"]
+        request(port, dict(SETTINGS, model=MODEL, prompt=ids, seed=77, max_tokens=3,
+                           ignore_eos=True, skip_special_tokens=False, add_special_tokens=False,
+                           cache_salt=secrets.token_hex(16), return_token_ids=True))
+
+    check(len(plan) == 4, "expected four clients")
+    with patch.object(engine, "_advance", advance), ThreadPoolExecutor(4) as pool:
+        list(pool.map(warm, plan))
+        before = counters(8004)
+        futures = [pool.submit(rollout, x) for x in plan]
+        gate.wait()
+        rows = [x.result() for x in futures]
+    after = counters(8004)
+    origin = min(r["start"] for r in rows)
+    for r in rows:
+        r["start"] -= origin
+        r["end"] -= origin
+    seconds = max(r["end"] for r in rows)/1e9
+    total = {k: sum(r[k] for r in rows) for k in ("prompt", "generated", "calls", "tools", "cached")}
+    for key, name in (("prompt_tokens_total", "prompt"), ("generation_tokens_total", "generated")):
+        check(after[key]-before[key] == (total[name] if arm == "vllm" else 0), "unexpected traffic")
+    if arm == "vllm":
+        total["cached"] = after["prefix_cache_hits_total"] - before["prefix_cache_hits_total"]
+        for r in rows:
+            del r["cached"]
+    result = dict(arm=arm, fixture=digest(plan), seconds=seconds,
+                  tokens_s=total["generated"]/seconds, **total)
+    print(json.dumps(result), flush=True)
+    with (folder/"summary.jsonl").open("x") as out:
+        for r in [result, *rows]:
+            print(json.dumps(r), file=out)
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--extract", action="store_true")
+    args = parser.parse_args()
+    if args.extract:
+        with args.out.open("x") as out:
+            json.dump(extract(args.source), out)
+        return
+    plan = json.loads(args.source.read_bytes())
+    args.out.mkdir(mode=0o700)
+    ctx = nullcontext(8004)
+    if args.candidate:
+        from bench.four_server import candidate
+        ctx = candidate(args.candidate, args.out/"captures", CAP)
+    with ctx as port:
+        live(plan, port, args.out, "candidate" if args.candidate else "vllm")
+
+
+if __name__ == "__main__":
+    main()

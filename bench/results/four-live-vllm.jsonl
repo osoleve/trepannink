@@ -1,0 +1,5 @@
+{"arm": "vllm", "fixture": "3c2e4b20bf74857d8c8ad53b58865b4ab34a34bfa309b1e5bfed76d692e007cb", "seconds": 131.140849468, "tokens_s": 72.57082776730272, "prompt": 75001, "generated": 9517, "calls": 66, "tools": 55, "cached": 66432}
+{"key": "0bfe2af9ee1c9ef5920a", "start": 620900, "end": 131140849468, "status": {"initial": "reply", "neutral": "reply", "source": "reply", "direct": "reply"}, "errors": [], "calls": 22, "tools": 20, "prompt": 28376, "generated": 2747}
+{"key": "2d3d51de823803f473f2", "start": 994103, "end": 127570761953, "status": {"initial": "reply", "neutral": "reply", "source": "reply", "direct": "reply"}, "errors": [], "calls": 15, "tools": 12, "prompt": 16359, "generated": 2652}
+{"key": "e639308f3241da9b18c8", "start": 212978, "end": 73602631741, "status": {"initial": "reply", "neutral": "reply", "source": "reply", "direct": "reply"}, "errors": [], "calls": 10, "tools": 8, "prompt": 9109, "generated": 1422}
+{"key": "71beeefa78dbb5a5f5bb", "start": 0, "end": 129475617936, "status": {"initial": "reply", "neutral": "reply", "source": "reply", "direct": "reply"}, "errors": [], "calls": 19, "tools": 15, "prompt": 21157, "generated": 2696}
