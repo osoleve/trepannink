@@ -1,5 +1,6 @@
 """Host checks, plus opt-in full trace comparison on a GB10."""
 import ctypes as C
+from hashlib import sha256
 import os
 import unittest
 from unittest.mock import Mock
@@ -58,6 +59,37 @@ class LaneTests(unittest.TestCase):
                      block_prefill=True, release_file_cache=True, prefill_window=2048,
                      mma_attention=True, nvfp4_prefill=True, row_major_experts=True) as d:
             verify(d)
+
+    @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in wide CUDA lane test")
+    def test_repeated_restore_after_full_window_overwrite(self):
+        for width in (2, 4):
+            with self.subTest(width=width), Decoder(
+                    os.environ["TREPANNINK_FOUR_MODEL"], 4096, block_prefill=True,
+                    release_file_cache=True, head_dtype="float32", prefill_window=2048,
+                    mma_attention=True, nvfp4_prefill=True, row_major_experts=width == 4) as d:
+                lengths = [2049, 2130, 1111, 32][:width]
+                prompts = [[((i+1)*247+t*193) % 99003 for t in range(n)]
+                           for i, n in enumerate(lengths)]
+                expected = []
+                for i, ids in enumerate(prompts):
+                    d.reset()
+                    d._prefill(ids)
+                    token, payload, _ = d.step(i+22)
+                    expected.append((token, sha256(payload).digest()))
+                d.reset()
+                lanes = Lanes(d, width)
+                for i, ids in enumerate(prompts):
+                    lanes.prefill(i, ids, i)
+                    lanes.checkpoint(i)
+                for base in (0, 10, 20):
+                    if base:
+                        for i in range(width):
+                            lanes.prefill(i, list(range(1300)), base-10+i)
+                            lanes.restore(i, base+i)
+                    out = lanes.step({i: (i+22, base+i, 0, True) for i in range(width)})
+                    for i in range(width):
+                        token, payload = out[i]
+                        self.assertEqual((token, sha256(payload).digest()), expected[i])
 
     def test_mixed_single_and_reset(self):
         lanes, d = _fake()
