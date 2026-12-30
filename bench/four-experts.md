@@ -1,5 +1,8 @@
 # Four clients at the expert bandwidth limit
 
+See [the next replay](four-attention.md) for attention timings and the
+effect of concurrent binary trace writes.
+
 The question was whether a faster expert kernel could bring a four-token
 step below **43.75 ms** on *The Last Note*. That was the break-even time
 for [the previous replay](four-forks.md#what-if-prefill-were-free) if

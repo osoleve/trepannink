@@ -1,7 +1,9 @@
 """Compare attention and trace writes on identical four-client decode windows.
 
-Run with the four-attention diagnostic package first on PYTHONPATH. Supply
-only a trusted local baseline library compiled against the same headers.
+Run this file as a script with the four-attention diagnostic package first
+on PYTHONPATH. Using python -m from the project root gives priority to the
+production decoder. Supply only a trusted local baseline library compiled
+against the same headers.
 """
 from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor

@@ -1,0 +1,42 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "build": "51be14e983bf239c5d8f609666639b4e58c8f9c866edecf01bf464053ac15e12",
+  "payload_sha256": [
+    "9fe0a8278d9d5ce1f1c8e04252059d9c116ec098d9a9fa4e69f3da66c87f6403",
+    "d57c2fb2b3475ca2b19e970c0d3380907ec0a94420f1b52922ec69c86624e830",
+    "5955398fcfda7b19a828d2d1329af7f99a094118badf946514d8aa5e4ec88a20",
+    "00b64e2b1011bcad996d39956876444b0b69650763f79cd538f176c7f2686bbb"
+  ],
+  "first": 5,
+  "steps": 30,
+  "kernels": {
+    "project_inputs": {
+      "ns": 215903616,
+      "count": 1440
+    },
+    "lane_scores": {
+      "ns": 137457888,
+      "count": 1440
+    },
+    "project_output": {
+      "ns": 85457344,
+      "count": 1440
+    },
+    "vector_mix": {
+      "ns": 82275711,
+      "count": 1440
+    },
+    "prepare": {
+      "ns": 14837760,
+      "count": 1440
+    },
+    "probabilities": {
+      "ns": 4903104,
+      "count": 1440
+    },
+    "apply_gate": {
+      "ns": 3247232,
+      "count": 1440
+    }
+  }
+}

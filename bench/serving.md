@@ -82,6 +82,9 @@ Ctrl+C. This has no effect on a client still connected to a different port.
   both Last Note candidate drivers accept `--no-fork-cache`. This disables
   the extra parent checkpoint while retaining prompt checkpoints. Changing
   where prefill resumes can [change seeded replies](four-forks.md).
+  The two benchmark drivers also accept [`--direct-trace`](four-attention.md)
+  for aligned binary writes on a local Linux filesystem with `O_DIRECT`
+  support. This flag leaves the ordinary chat service unchanged.
   The server reports `fork_cache` at startup and in observer events.
 * A context up to 65,536 includes both prompt and requested completion.
   Budget memory for a full cache per lane. With four prompt snapshots and

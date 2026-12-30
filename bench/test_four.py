@@ -78,7 +78,8 @@ class FourClients(unittest.TestCase):
                 compare(baseline, p)
 
     def test_live_runs(self):
-        for name in ("four-live-rows.jsonl", "four-fork-live.jsonl", "four-projection-live.jsonl"):
+        for name in ("four-live-rows.jsonl", "four-fork-live.jsonl", "four-projection-live.jsonl",
+                     "four-attention-live.jsonl"):
             report = compare_live(RESULTS/"four-live-vllm.jsonl", RESULTS/name)
             for arm in report.values():
                 self.assertGreater(arm["tools"], 0)
@@ -126,7 +127,7 @@ class FourClients(unittest.TestCase):
 
     def test_recorded_worker_totals(self):
         for label in ("four", "four-live", "four-fork", "four-fork-live",
-                      "four-projection", "four-projection-live"):
+                      "four-projection", "four-projection-live", "four-attention", "four-attention-live"):
             suffix = "-rows.jsonl" if label in ("four", "four-live") else ".jsonl"
             run = RESULTS/(label+suffix)
             with run.open() as f:

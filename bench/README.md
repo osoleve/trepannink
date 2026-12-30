@@ -1,6 +1,7 @@
 # Paired speed screen
 
-For the latest four-client results, see [expert bandwidth](four-experts.md).
+For the latest four-client results, see [attention and trace writes](four-attention.md).
+The [expert bandwidth study](four-experts.md) covers the preceding kernel change.
 For the conversation cache and multi-turn methodology, see
 [The Last Note](four-forks.md). It includes a closed-loop simulation and a
 separate replay with identical prompts and completion budgets.
