@@ -43,7 +43,16 @@ struct Token {
 };
 // Lane addresses are baked into each mask-specific graph. Positions are
 // contiguous, while the KV and convolution histories are independent.
-struct LaneCaches { B* base[4]; int rows; };
+struct LaneCaches {
+    B* base[4];
+    int rows;
+
+    // The slot is uniform across a block. Constant offsets avoid a
+    // private copy of the address table for every thread on GB10.
+    __device__ __forceinline__ B* at(int i) const {
+        return i < 2 ? (i == 0 ? base[0] : base[1]) : (i == 2 ? base[2] : base[3]);
+    }
+};
 
 // Scalar and paired decode retain independent input and output pointers.
 template<int Count>
@@ -349,7 +358,7 @@ __global__ void prepare(B* y, const B* q_scale, const B* rel_scale,
     if constexpr (Lanes) {
         // A lane index selects a sequence, never a convolution lag.
         int slot = blockIdx.y;
-        history = lanes.base[slot];
+        history = lanes.at(slot);
         keys = history + History;
         values = keys + lanes.rows * KVWidth;
         y = p[slot].projections;
@@ -440,7 +449,7 @@ __global__ void scores(const B* keys, const B* bias, const int* position, Scratc
 template<bool Full>
 __global__ void lane_scores(LaneCaches lanes, const B* bias, const int* pos, Scratch* s) {
     int t=blockIdx.z, lane=threadIdx.x & 31, h=3*blockIdx.y;
-    const B* keys=lanes.base[t]+History+blockIdx.y*D;
+    const B* keys=lanes.at(t)+History+blockIdx.y*D;
     const B* y=s->projected[t].projections;
     int n=count_at<Full>(pos[t]), first=pos[t]+1-n;
     float query[3][4], relative[3];
@@ -698,7 +707,7 @@ template<bool Full>
 __global__ void vector_mix(const B* values, const int* position, Scratch* s, LaneCaches lanes = {}) {
     int t=blockIdx.z;
     position+=t;
-    if (!values) values=lanes.base[t]+History+lanes.rows*KVWidth;
+    if (!values) values=lanes.at(t)+History+lanes.rows*KVWidth;
     int pos=*position, n=count_at<Full>(pos), begin=blockIdx.x*Chunk;
     if(begin>=n) return;
     const int head=blockIdx.y, lane=threadIdx.x & 31, warp=threadIdx.x/32;
