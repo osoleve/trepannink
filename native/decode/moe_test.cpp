@@ -223,6 +223,55 @@ void test(bool nv4) {
         gpu(cudaGraphDestroy(graph));
     }
     std::printf("Shared and mixed expert groups match serial, inactive rows intact\n");
+
+    // Change group occupancy under a captured graph. Reference each
+    // consecutive 32-row slice with the bitwise-checked block above.
+    const int capacity = InkWideRows + 1;
+    batch.resize(capacity*H);
+    serial.resize(capacity*H);
+    grouped.resize(capacity*H);
+    for (auto &v : batch) v = bf((int(random() % 17)-8) / 16.f);
+    bx = static_cast<BF*>(storage.alloc(batch.size()*2));
+    by = static_cast<BF*>(storage.alloc(batch.size()*2));
+    auto wide = storage.alloc(InkWideScratch);
+    double worst = 0;
+    for (int n : {8, 9, 14, 16, 17, 31, 32, 64, 128, 256, 512, 992, 1024, 2016, 2048}) {
+        gpu(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        if (n<N) ink_moe_block(weights, layer, bx, by, wide, stream, n, true);
+        else ink_moe_wide(weights, layer, bx, by, wide, stream, n);
+        gpu(cudaGetLastError());
+        gpu(cudaStreamEndCapture(stream, &graph));
+        gpu(cudaGraphInstantiate(&exec, graph, 0));
+        for (int mode : {0, 1, 2}) {
+            for (int i = 0; i < n; ++i)
+                batch[i*H] = bf(mode == 0 ? 1.f : mode == 1 ? ((i*13)%31-13)*.125f : i%67 ? 1.f : -1.f);
+            gpu(cudaMemcpy(bx, batch.data(), n*H*2, cudaMemcpyHostToDevice));
+            for (int i = 0; i < n; i += N)
+                ink_moe_block(weights, layer, bx+i*H, by+i*H, work, stream, std::min(int(N),n-i));
+            gpu(cudaStreamSynchronize(stream));
+            gpu(cudaMemcpy(serial.data(), by, n*H*2, cudaMemcpyDeviceToHost));
+            gpu(cudaMemsetAsync(by, 0xff, batch.size()*2, stream));
+            gpu(cudaGraphLaunch(exec, stream));
+            gpu(cudaStreamSynchronize(stream));
+            gpu(cudaMemcpy(grouped.data(), by, batch.size()*2, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < n; ++i) {
+                double error = 0, scale = 0;
+                for (int j = i*H; j < (i+1)*H; ++j) {
+                    double a = fp(serial[j]), b = fp(grouped[j]);
+                    error += (a-b)*(a-b);
+                    scale += a*a;
+                }
+                double rel = std::sqrt(error/std::max(scale,1e-20));
+                if (!(rel < .005)) throw std::runtime_error("tensor MoE reference mismatch");
+                worst = std::max(worst,rel);
+            }
+            if (!std::all_of(grouped.begin()+n*H, grouped.end(), [](BF x) {return x == 0xffff;}))
+                throw std::runtime_error("wide MoE wrote inactive rows");
+        }
+        gpu(cudaGraphExecDestroy(exec));
+        gpu(cudaGraphDestroy(graph));
+    }
+    std::printf("Wide MoE worst per-row relative L2 %.9g\n", worst);
     gpu(cudaStreamDestroy(stream));
 }
 }

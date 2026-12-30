@@ -150,11 +150,12 @@ int main() {
     auto rows = upload(std::vector<B>(count));
     std::vector<B> expected(count), got(count);
     std::vector<unsigned char> saved(256*1024), after(saved.size());
-    for (int layer : {6,11}) for (bool gated : {false,true}) {
-        for (int n : {1,N}) {
+    for (int layer : {6,11}) for (bool gated : {false,true})
+    for (int length : {3, 4, 5, 7, 8, 9, 14, 15, 16, 17, 23, 24, 31, N}) {
+        for (int n : {1,length}) {
             check(cudaMemsetAsync(cache, 0, saved.size(), s));
             check(cudaMemsetAsync(rows, 0xff, count*sizeof(B), s));
-            for (int t = 0; t < N; t += n) {
+            for (int t = 0; t < length; t += n) {
                 int i = t*D;
                 auto h = rows+i;
                 ink_embed(w,tokens+t,h,s,n);
@@ -168,10 +169,10 @@ int main() {
             check(cudaMemcpy((n==1?saved:after).data(), cache, saved.size(), cudaMemcpyDeviceToHost));
         }
         if (std::memcmp(expected.data(), got.data(), count*sizeof(B)) || saved != after) {
-            fprintf(stderr, "layer %d gated %d residual block mismatch\n", layer, int(gated));
+            fprintf(stderr, "layer %d gated %d rows %d residual block mismatch\n", layer, int(gated), length);
             return 1;
         }
     }
-    puts("32-row residuals and histories match serial at both layers with and without gates");
+    puts("Full and partial residual blocks and histories match serial at both layers with and without gates");
     check(cudaDeviceReset());
 }

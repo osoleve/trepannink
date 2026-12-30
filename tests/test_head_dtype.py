@@ -62,6 +62,31 @@ class PrecisionTest(unittest.TestCase):
                 audit(path, [11])
         self.assertEqual(len(hashes), 2)
 
+    def test_tensor_prefill_bound_to_receipt(self):
+        path = self.root / "tensor"
+        argv = ["trepannink", str(self.root), str(path), "--backend", "native",
+                "--ids", "11", "--steps", "1", "--tensor-prefill"]
+        with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()),
+              patch("trepannink.loop._digest", return_value=serve.RELEASE),
+              patch("trepannink.native.Decoder") as decoder):
+            decoder.return_value.__enter__.return_value.generate.return_value = [decision()]
+            cli.main()
+        self.assertTrue(decoder.call_args.kwargs["block_prefill"])
+        self.assertEqual(decoder.call_args.kwargs["prefill_window"], 2048)
+        self.assertTrue(decoder.call_args.kwargs["mma_attention"])
+        self.assertIs(audit(path, [11])["tensor_prefill"], True)
+        receipt = path / "complete.json"
+        summary = json.loads(receipt.read_bytes())
+        for value in [1, False, None, "yes"]:
+            summary["source"]["tensor_prefill"] = value
+            receipt.write_text(json.dumps(summary))
+            with self.assertRaisesRegex(Invalid, "tensor prefill"):
+                audit(path, [11])
+        del summary["source"]["tensor_prefill"]
+        receipt.write_text(json.dumps(summary))
+        with self.assertRaisesRegex(Invalid, "tensor prefill"):
+            audit(path, [11])
+
     def test_new_native_capture_requires_explicit_precision(self):
         with self.assertRaisesRegex(ValueError, "head dtype"):
             cli.archive(self.root / "unlabeled", [11], [decision()],
@@ -79,8 +104,10 @@ class PrecisionTest(unittest.TestCase):
                         provenance=dict(backend="reference", head_dtype="float32"))
 
     def test_service_startup_and_observation(self):
-        for dtype, options in [("float32", []), ("bfloat16", ["--head-dtype", "bfloat16"])]:
-            path = self.root / (dtype + ".jsonl")
+        for dtype, options in [("float32", []), ("bfloat16", ["--head-dtype", "bfloat16"]),
+                               ("float32", ["--tensor-prefill"])]:
+            tensor = "--tensor-prefill" in options
+            path = self.root / (dtype + str(tensor) + ".jsonl")
             argv = ["serve", str(self.root), "--cpu-sampling", "--observe", str(path), *options]
             with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as stdout,
                   patch.dict(sys.modules, {"tokenizers": Mock()}),
@@ -95,3 +122,14 @@ class PrecisionTest(unittest.TestCase):
             self.assertEqual(decoder.call_args.kwargs["head_dtype"], dtype)
             self.assertIn("head_dtype=" + dtype, stdout.getvalue())
             self.assertEqual(json.loads(path.read_bytes())["head_dtype"], dtype)
+            self.assertIs(json.loads(path.read_bytes())["tensor_prefill"], tensor)
+            self.assertEqual(decoder.call_args.kwargs["prefill_window"], 2048 if tensor else None)
+            self.assertIs(decoder.call_args.kwargs["mma_attention"], tensor)
+
+    def test_tensor_service_requires_one_lane_and_block_prefill(self):
+        for options in (["--lanes", "2"], ["--no-block-prefill"]):
+            argv = ["serve", str(self.root), "--tensor-prefill", *options]
+            with (patch.object(sys, "argv", argv), redirect_stderr(StringIO()) as msg,
+                  self.assertRaises(SystemExit)):
+                serve.main()
+            self.assertIn("--tensor-prefill requires", msg.getvalue())

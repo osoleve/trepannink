@@ -71,6 +71,7 @@ def main():
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--baseline-build", required=True)
     p.add_argument("--repeats", type=int, default=12)
+    p.add_argument("--tensor-prefill", action="store_true")
     p.add_argument("--long", action="store_true",
                    help="run the two long prefill prompts with an empty prefix cache")
     args = p.parse_args()
@@ -87,9 +88,11 @@ def main():
         prompts = list(prefixes(cases(args.model)))
     root = Path(__file__).resolve().parents[1]
     with Decoder(args.model, 2049 if args.long else 512, packing="both", block_prefill=True,
+                 prefill_window=2048 if args.tensor_prefill else None, mma_attention=args.tensor_prefill,
                  release_file_cache=True, head_dtype="float32") as d:
         with (args.out/"sweep.jsonl").open("x") as results:
             plan = dict(schema="cold-first-id-v1", repeats=args.repeats,
+                        tensor_prefill=args.tensor_prefill,
                         candidate_build=_digest(root/"native/decode/libtrepannink.so"),
                         vllm_build=args.baseline_build, tokenizer=_digest(args.model/"tokenizer.json"),
                         prompts=[dict(source=k, length=len(ids), sha256=digest(ids)) for k, ids in prompts])

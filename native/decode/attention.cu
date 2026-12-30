@@ -29,12 +29,13 @@ struct alignas(16) Projected {
 // values are staged until every reader of the old ring has finished.
 struct Scratch {
     Projected projected[InkAttentionTile];
-    B staged[2][InkAttentionTile * KVWidth];
+    B staged[2][InkAttentionMaxRows * KVWidth];
     float logits[H][MaxLen];
     float parts[MaxParts][QWidth];
 };
 static_assert(sizeof(Scratch) <= 8 * 1024 * 1024);
 static_assert(sizeof(Projected)*InkAttentionMaxRows <= InkAttentionExtra);
+static_assert(sizeof(Projected)*InkAttentionWideRows <= InkAttentionWideExtra);
 struct Token {
     const B *q, *k, *v;
     B* out;
@@ -62,6 +63,7 @@ struct Prompt {
     Token base;
     int rows;
     Projected* extra;
+    bool fast;
     __host__ __device__ int size() const { return rows; }
     __device__ int first() const { return (threadIdx.x / 32) * Width; }
     __device__ int row() const { return blockIdx.x; }
@@ -218,6 +220,87 @@ __global__ void project_output(Matrix w, Group batch, const Projected* s) {
     project<QWidth, Packed, Group::tiled>(w, row, input, output, batch.size()-batch.first());
 }
 
+// Four adjacent lanes read 32 BF16 columns, eight per lane. The two MMAs
+// use the low and high halves of each lane in turn, with the same K
+// permutation for both inputs. Together they compute a 16 x 8 x 32 tile.
+__device__ __forceinline__ void mma32(float (&d)[4], uint4 lo, uint4 hi, uint4 b) {
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(h ? lo.z : lo.x), "r"(h ? hi.z : hi.x),
+                       "r"(h ? lo.w : lo.y), "r"(h ? hi.w : hi.y),
+                       "r"(h ? b.z : b.x), "r"(h ? b.w : b.y));
+}
+
+// Warp tile of 16 or 32 prompt positions by 16 channels.
+template<int Width, int Stride, int Rows>
+__device__ __forceinline__ void project_mma(const B* weight, const B* input,
+                                           Prompt<4> batch, Projected* p, int row, int channels) {
+    int lane = threadIdx.x & 31, group = lane / 4, col = (lane % 4) * 8;
+    float sum[Rows/16][2][4] = {};
+    #pragma unroll 2
+    for (int k = 0; k < Width; k += 32) {
+        uint4 a[Rows/8], b[2];
+        #pragma unroll
+        for (int i = 0; i < Rows/8; ++i)
+            a[i] = *reinterpret_cast<const uint4*>(input + min(group+8*i,batch.rows-1)*Stride + k + col);
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+            b[j] = *reinterpret_cast<const uint4*>(weight + (group+(channels > 8 ? 8*j : 0))*Width + k + col);
+        #pragma unroll
+        for (int i = 0; i < Rows/16; ++i) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) mma32(sum[i][j], a[2*i], a[2*i+1], b[j]);
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < Rows/8; ++i) {
+        int t = group + 8*i;
+        if (t >= batch.rows) continue;
+        B* dst = Width == 2304 ? p[t].projections : batch.base.out + t*2304;
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            int c = 8*j + 2*(lane%4);
+            if (c >= channels) continue;
+            float* pair = sum[i/2][j] + 2*(i%2);
+            dst[row+c] = __float2bfloat16_rn(pair[0]);
+            dst[row+c+1] = __float2bfloat16_rn(pair[1]);
+        }
+    }
+}
+
+template<bool Full, int Rows>
+__global__ void inputs_mma(Matrices w, Prompt<4> batch, Projected* p) {
+    int row = 16 * ((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+    // Sink has only 24 channels. Pad its final warp by eight in the launch
+    // grid and repeat the last eight rows for the unused weight loads.
+    if (row >= KTap) row -= 8;
+    if (row >= (Full ? End : KTap)) return;
+    const B* x = batch.base.q;
+    const B* weight;
+    int count = 16;
+    if      (row < K)    weight = w.q.raw + row*2304;
+    else if (row < V)    { weight = w.k.raw + (row-K)*2304; x = batch.base.k; }
+    else if (row < Gate) { weight = w.v.raw + (row-V)*2304; x = batch.base.v; }
+    else if (row < Rel)  weight = w.gate.raw + (row-Gate)*2304;
+    else if (row < Sink) weight = w.rel.raw + (row-Rel)*2304;
+    else if (row < KTap) {
+        weight = w.sink.raw + (row-Sink)*2304;
+        count = KTap-row;
+    }
+    else if (row < VTap) { weight = w.ktap.raw + (row-KTap)*2304; x = batch.base.k; }
+    else                 { weight = w.vtap.raw + (row-VTap)*2304; x = batch.base.v; }
+    project_mma<2304,2304,Rows>(weight, x, batch, p, row, count);
+}
+
+template<int Rows>
+__global__ void output_mma(Matrix w, Prompt<4> batch, Projected* p) {
+    int row = 16 * ((blockIdx.x * blockDim.x + threadIdx.x) / 32);
+    project_mma<QWidth,sizeof(Projected)/sizeof(B),Rows>(w.raw + row*QWidth, p->gated, batch, p, row, 16);
+}
+
 // Per channel, history[0] holds the previous token's pre-convolution BF16
 // projection. Full attention uses backward lag order. Sliding uses Conv1d
 // cross-correlation order, with the current token at tap 3.
@@ -336,6 +419,66 @@ __global__ void scores(const B* keys, const B* bias, const int* position, Scratc
     }
 }
 
+// Compute a whole query tile against the same absolute key positions.
+// Each warp computes 16 keys x 8 queries. Sliding windows may have
+// different starts, so mask and index each result in chronological order.
+template<bool Full>
+__global__ void tile_scores(const B* keys, const int* position, Scratch* s, Projected* p,
+                            int stride, int length) {
+    int head = blockIdx.y, lane = threadIdx.x & 31, group = lane/4;
+    int t0 = blockIdx.z * 8;
+    int first = position[0]+1-count_at<Full>(position[0]);
+    int last = position[length-1];
+    int base = first + 16*(blockIdx.x*Warps + threadIdx.x/32);
+    if (base > last) return;
+    const B* key[2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int at = min(base + group + 8*i, last);
+        key[i] = at >= position[0] ? s->staged[0] + (at-position[0])*KVWidth
+                                   : keys + (Full ? at : at%Window)*KVWidth;
+        key[i] += (head/3)*D + 8*(lane%4);
+    }
+    const B* q = p[min(length-1,t0+group)].projections + head*D + 8*(lane%4);
+    float d[4] = {};
+    #pragma unroll
+    for (int k = 0; k < D; k += 32) {
+        uint4 lo = *reinterpret_cast<const uint4*>(key[0]+k);
+        uint4 hi = *reinterpret_cast<const uint4*>(key[1]+k);
+        uint4 b = *reinterpret_cast<const uint4*>(q+k);
+        mma32(d, lo, hi, b);
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int t = t0 + (lane%4)*2 + j%2;
+        int at = base + group + 8*(j/2);
+        int pos = position[0]+t;
+        int idx = at - (pos+1-count_at<Full>(pos));
+        if (t < length && idx >= 0 && at <= pos)
+            s->logits[head][t*stride+idx] = bf(bf(d[j]) * 0.08838834764831845f);
+    }
+}
+
+// One lane per lag gives contiguous loads of each relative bias row.
+// Match the exact reduction tree of warp_sum over 16 nonzero lanes.
+template<bool Full>
+__global__ void add_relative(const B* bias, const int* position, Scratch* s, Projected* p, int stride) {
+    int head = blockIdx.y, t = blockIdx.z, lag = blockIdx.x*Threads+threadIdx.x;
+    int n = count_at<Full>(position[t]);
+    if (lag >= n) return;
+    float a[R];
+    #pragma unroll
+    for (int j = 0; j < R; ++j)
+        a[j] = __fmul_rn(float(p[t].projections[Rel+head*R+j]),float(bias[j*Window+lag]));
+    #pragma unroll
+    for (int step = R/2; step; step /= 2) {
+        #pragma unroll
+        for (int j = 0; j < step; ++j) a[j] += a[j+step];
+    }
+    float& score = s->logits[head][t*stride+n-1-lag];
+    score = bf(score + bf(a[0]));
+}
+
 template<bool Max>
 __device__ float reduce_block(float x, float* shared) {
     int lane = threadIdx.x & 31;
@@ -409,6 +552,106 @@ __global__ void mix_values(const B* values, const int* position, Scratch* s, int
     }
 }
 
+// Align chunks by absolute position. At a sliding wrap the final chunk
+// covers the additional new keys, masking expired and future positions.
+// Warp of 16 queries x 8 feature channels. Transpose an 8-channel slice
+// of 32 consecutive value rows in warp-private shared memory.
+__global__ void sliding_mix(const B* values, const int* position, Scratch* s, int stride, int length) {
+    constexpr int groupWarps = 4;
+    static_assert(Window == 2*Chunk);
+    int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    int head = blockIdx.y, t0 = (blockIdx.z / 4)*16;
+    int channel = ((blockIdx.z%4)*groupWarps + warp)*8;
+    int pos = position[t0], last = position[min(t0+16,length)-1];
+    int first = pos + 1 - count_at<false>(pos);
+    int begin = first + blockIdx.x*Chunk;
+    if (begin > last) return;
+    int end = min(last+1,begin+Chunk);
+    if (blockIdx.x == Window/Chunk-1) end = last+1;
+    __shared__ uint4 buffer[groupWarps][32];
+    float d[4] = {};
+    #pragma unroll 2
+    for (int k = begin; k < end; k += 32) {
+        int at = min(k+lane, end-1);
+        const B* v = at >= position[0] ? s->staged[1] + (at-position[0])*KVWidth
+                                      : values + (at%Window)*KVWidth;
+        buffer[warp][lane] = *reinterpret_cast<const uint4*>(v+(head/3)*D+channel);
+        __syncwarp();
+        unsigned ptr = __cvta_generic_to_shared(&buffer[warp][lane]);
+        unsigned b[4];
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(ptr) : "memory");
+        __syncwarp();
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            unsigned a[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int t = t0 + lane/4 + 8*(i%2);
+                int key = k + h*16 + 8*(i/2) + 2*(lane%4);
+                int idx = key - (position[0]+t+1-count_at<false>(position[0]+t));
+                float pair[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    pair[j] = t < length && idx+j >= 0 && key+j <= position[0]+t && key+j < end
+                        ? s->logits[head][t*stride+idx+j] : 0.0f;
+                __nv_bfloat162 z = __floats2bfloat162_rn(pair[0],pair[1]);
+                a[i] = __bfloat16_as_ushort(z.x) | (unsigned(__bfloat16_as_ushort(z.y)) << 16);
+            }
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[h*2]), "r"(b[h*2+1]));
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int t = t0 + lane/4 + 8*(j/2), c = channel + 2*(lane%4) + j%2;
+        if (t < length) s->parts[blockIdx.x+t*gridDim.x][head*D+c] = d[j];
+    }
+}
+
+// For full attention, reuse each value across four adjacent queries.
+template<int Count>
+__global__ void full_mix(const B* values, const int* position, Scratch* s, int stride, int length) {
+    int head = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    int t0 = blockIdx.z * Count, pos = position[t0];
+    int last = position[min(t0+Count,length)-1];
+    int begin = blockIdx.x*Chunk;
+    if (begin > last) return;
+    int end = min(last+1,begin+Chunk);
+    float sums[Count][4] = {};
+    for (int at = begin+warp; at < end; at += Warps) {
+        const B* v = at >= position[0] ? s->staged[1] + (at-position[0])*KVWidth
+                                      : values + at*KVWidth;
+        v += (head/3)*D;
+        float val[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) val[j] = float(v[lane + j*32]);
+        #pragma unroll
+        for (int i = 0; i < Count; ++i) {
+            float prob = t0+i < length && at <= pos+i ?
+                         s->logits[head][(t0+i)*stride+at] : 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) sums[i][j] += val[j] * prob;
+        }
+    }
+    __shared__ float partial[Count][Warps][D];
+    #pragma unroll
+    for (int i = 0; i < Count; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) partial[i][warp][lane+j*32] = sums[i][j];
+    __syncthreads();
+    for (int d = threadIdx.x; d < Count*D; d += Threads) {
+        int i = d/D, c = d%D;
+        if (t0+i >= length) break;
+        float sum = 0;
+        #pragma unroll
+        for (int w = 0; w < Warps; ++w) sum += partial[i][w][c];
+        s->parts[blockIdx.x+(t0+i)*gridDim.x][head*D+c] = sum;
+    }
+}
+
 template<bool Full, bool Tile=false>
 __global__ void apply_gate(Scratch* s, const int* position, Projected* p, int stride=0) {
     int t = Tile ? blockIdx.z : 0;
@@ -452,7 +695,7 @@ __global__ void commit_tile(B* keys, B* values, const int* pos, const Scratch* s
 template<bool Full, class Group>
 void run_attention(const std::unordered_map<std::string, void*>& weights, int layer,
                    Group batch, B* cache, int capacity, Scratch* s, cudaStream_t stream,
-                   void* history_before_last, B* second_cache) {
+                   void* history_before_last, B* second_cache, cublasHandle_t handle) {
     const auto& key = names[layer];
     auto get = [&](const std::string& name) {
         auto p = weights.at(name);
@@ -482,14 +725,50 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
     int threads = Group::tiled ? 32 * ((batch.size()+Group::Width-1)/Group::Width) : Threads;
     int blocks = (Full ? End : KTap) / (Group::tiled ? 1 : Warps);
     int out_blocks = 2304 / (Group::tiled ? 1 : Warps);
-    if (packed) project_inputs<true><<<blocks, threads, 0, stream>>>(w, batch, projected);
-    else project_inputs<false><<<blocks, threads, 0, stream>>>(w, batch, projected);
+    // Row-major W[channels,width] and X[tokens,width] are column-major
+    // transposes to cuBLAS. Write each result directly at its field offset.
+    auto gemm = [&](Matrix m, int channels, int width, const B* x, int ldx, B* y, int ldy) {
+        const float one = 1.0f, zero = 0.0f;
+        auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, channels, batch.size(), width,
+                                   &one, m.raw, CUDA_R_16BF, width, x, CUDA_R_16BF, ldx,
+                                   &zero, y, CUDA_R_16BF, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error(std::string("attention GEMM failed: ") + cublasGetStatusString(status));
+    };
+    constexpr int pitch = sizeof(Projected)/sizeof(B);
+    bool mma = false;
+    if constexpr (Group::tiled && Group::Width == 4) {
+        mma = batch.fast;
+        if (handle) {
+            auto project_field = [&](Matrix m, int channels, const B* x, int offset) {
+                gemm(m, channels, 2304, x, 2304, projected->projections + offset, pitch);
+            };
+            project_field(w.q, QWidth, batch.base.q, Q);
+            project_field(w.k, KVWidth, batch.base.k, K);
+            project_field(w.v, KVWidth, batch.base.v, V);
+            project_field(w.gate, QWidth, batch.base.q, Gate);
+            project_field(w.rel, H*R, batch.base.q, Rel);
+            project_field(w.sink, H, batch.base.q, Sink);
+            if constexpr (Full) {
+                project_field(w.ktap, 4*KV, batch.base.k, KTap);
+                project_field(w.vtap, 4*KV, batch.base.v, VTap);
+            }
+        } else if (mma) {
+            constexpr int grid = ((Full ? End : KTap)+63)/64;
+            if (batch.rows <= 16) inputs_mma<Full,16><<<grid,128,0,stream>>>(w, batch, projected);
+            else inputs_mma<Full,32><<<grid,128,0,stream>>>(w, batch, projected);
+        }
+    }
+    if (!mma) {
+        if (packed) project_inputs<true><<<blocks, threads, 0, stream>>>(w, batch, projected);
+        else project_inputs<false><<<blocks, threads, 0, stream>>>(w, batch, projected);
+    }
     if constexpr (Group::tiled) {
         B* keys = cache + History;
         B* values = keys + rows * KVWidth;
         // Each position owns rows logits and ceil(rows/Chunk) partial sums
         // per head. Split only the attention work for large context limits.
-        const int limit = std::min(InkAttentionTile, int(MaxParts / mix_grid.x));
+        const int limit = std::min(mma ? InkAttentionMaxRows : InkAttentionTile, int(MaxParts / mix_grid.x));
         for (int start = 0; start < batch.rows; start += limit) {
             int length = std::min(limit, batch.rows-start);
             auto* p = projected + start;
@@ -498,9 +777,17 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
             prepare<Full,true><<<dim3(2*(H+KV),length),32,0,stream>>>(nullptr, qs, rs, kc, vc,
                     cache, s->staged[0], s->staged[1], pos, p);
             score_grid.z = mix_grid.z = length;
-            scores<Full,true><<<score_grid, Threads, 0, stream>>>(keys, bias, pos, s, p, rows);
+            if (mma) {
+                dim3 grid((rows + length - 2 + 16*Warps)/(16*Warps), H, (length+7)/8);
+                tile_scores<Full><<<grid, Threads, 0, stream>>>(keys, pos, s, p, rows, length);
+                add_relative<Full><<<dim3(Window/Threads,H,length), Threads, 0, stream>>>(bias, pos, s, p, rows);
+            } else scores<Full,true><<<score_grid, Threads, 0, stream>>>(keys, bias, pos, s, p, rows);
             probabilities<Full,true><<<dim3(H,1,length), Threads, 0, stream>>>(s, pos, p, rows);
-            mix_values<Full,true><<<mix_grid, Threads, 0, stream>>>(values, pos, s, rows);
+            if (mma && !Full && length >= 16)
+                sliding_mix<<<dim3(mix_grid.x,H,(length+15)/16*4), 128, 0, stream>>>(values, pos, s, rows, length);
+            else if (mma && Full && length >= 4)
+                full_mix<4><<<dim3(mix_grid.x,H,(length+3)/4), Threads, 0, stream>>>(values, pos, s, rows, length);
+            else mix_values<Full,true><<<mix_grid, Threads, 0, stream>>>(values, pos, s, rows);
             apply_gate<Full,true><<<dim3(QWidth/Threads,1,length), Threads, 0, stream>>>(
                     s, pos, p, mix_grid.x);
             commit_tile<Full><<<dim3(length,2), KVWidth/8, 0, stream>>>(keys, values, pos, s, p, cache, undo);
@@ -527,6 +814,15 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
             apply_gate<Full><<<QWidth / Threads, Threads, 0, stream>>>(s, position, s->projected + t);
         }
     }
+    if constexpr (Group::tiled && Group::Width == 4) {
+        if (handle)
+            gemm(wo, 2304, QWidth, projected->gated, pitch, batch.base.out, 2304);
+        else if (mma && batch.rows <= 16)
+            output_mma<16><<<2304/64,128,0,stream>>>(wo, batch, projected);
+        else if (mma)
+            output_mma<32><<<2304/64,128,0,stream>>>(wo, batch, projected);
+    }
+    if (mma) return;
     if (packed) project_output<true><<<out_blocks, threads, 0, stream>>>(wo, batch, projected);
     else project_output<false><<<out_blocks, threads, 0, stream>>>(wo, batch, projected);
 }
@@ -543,7 +839,7 @@ Token token(const void* q, const void* k, const void* v, void* out, const int* p
 template<class Group>
 void dispatch(const std::unordered_map<std::string, void*>& weights, int layer,
               Group batch, void* cache, int capacity, void* scratch, cudaStream_t stream,
-              void* history_before_last = nullptr, void* second_cache = nullptr) {
+              void* history_before_last = nullptr, void* second_cache = nullptr, cublasHandle_t handle = nullptr) {
     ink_attention_bytes(capacity, layer);
     if (second_cache && (Group::tiled || Group::Width != 2 || history_before_last || cache == second_cache ||
                          (uintptr_t(second_cache) & 255)))
@@ -552,7 +848,7 @@ void dispatch(const std::unordered_map<std::string, void*>& weights, int layer,
         throw std::invalid_argument("invalid attention cache or scratch");
     auto run = layer % 6 == 5 ? run_attention<true, Group> : run_attention<false, Group>;
     run(weights, layer, batch, static_cast<B*>(cache), capacity, static_cast<Scratch*>(scratch),
-        stream, history_before_last, static_cast<B*>(second_cache));
+        stream, history_before_last, static_cast<B*>(second_cache), handle);
 }
 } // namespace
 
@@ -612,16 +908,30 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
 void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
                          const void* q, const void* k, const void* v, void* out, void* cache,
                          int capacity, const int* positions, void* scratch, cudaStream_t stream,
-                         int rows, void* history_before_last, void* extra) {
+                         int rows, void* history_before_last, void* extra, bool fast) {
     if (rows < 1 || rows > (extra ? InkAttentionMaxRows : InkAttentionTile)) throw std::invalid_argument("invalid attention rows");
     if (uintptr_t(history_before_last) & 1) throw std::invalid_argument("misaligned history");
     auto first = token(q, k, v, out, positions);
-    if (rows <= InkAttentionTile) {
-        Prompt<2> batch{first, rows, nullptr};
+    if (fast && rows >= 9 && rows <= InkAttentionTile) {
+        Prompt<4> batch{first, rows, nullptr, true};
+        dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_before_last);
+    } else if (rows <= InkAttentionTile) {
+        Prompt<2> batch{first, rows, nullptr, false};
         dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_before_last);
     } else {
         if (uintptr_t(extra) & 15) throw std::invalid_argument("misaligned attention projection buffer");
-        Prompt<4> batch{first, rows, static_cast<Projected*>(extra)};
+        Prompt<4> batch{first, rows, static_cast<Projected*>(extra), fast};
         dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_before_last);
     }
+}
+
+void ink_attention_wide(const std::unordered_map<std::string, void*>& weights, int layer,
+                        const void* q, const void* k, const void* v, void* out, void* cache,
+                        int capacity, const int* positions, void* scratch, cudaStream_t stream,
+                        int rows, void* history_before_last, void* extra, cublasHandle_t handle) {
+    if (rows < 1 || rows > InkAttentionWideRows || !handle || !extra || (uintptr_t(extra) & 15) ||
+        (uintptr_t(history_before_last) & 1))
+        throw std::invalid_argument("invalid wide attention arguments");
+    Prompt<4> batch{token(q, k, v, out, positions), rows, static_cast<Projected*>(extra), true};
+    dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_before_last, nullptr, handle);
 }

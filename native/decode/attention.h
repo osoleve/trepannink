@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_runtime_api.h>
+#include <cublas_v2.h>
 #include <cstddef>
 #include <string>
 #include <unordered_map>
@@ -10,6 +11,8 @@ inline constexpr int InkAttentionRows = 8;  // Default call width.
 inline constexpr int InkAttentionTile = 16;
 inline constexpr int InkAttentionMaxRows = 32;
 inline constexpr size_t InkAttentionExtra = 1u << 20;
+inline constexpr int InkAttentionWideRows = 512;
+inline constexpr size_t InkAttentionWideExtra = 12u << 20;
 
 // Per layer invocation, including a separate cache for each recurrent pass.
 // The one-argument form accommodates either type of layer. The two-argument
@@ -54,8 +57,20 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
 // the 12,288 bytes of K/V convolution state before the last position.
 // History must be BF16-aligned. To process up to InkAttentionMaxRows
 // positions, provide a disjoint 16-byte-aligned InkAttentionExtra buffer.
+// fast opts into BF16 tensor-core projections and QK scores for 9..32
+// rows. This reads raw weights even when packed and changes accumulation
+// order in projections, QK, and sliding-window value mixing.
 void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
                          const void* q, const void* k, const void* v, void* out, void* cache,
                          int capacity, const int* positions, void* scratch, cudaStream_t stream,
                          int rows = InkAttentionRows, void* history_before_last = nullptr,
-                         void* extra = nullptr);
+                         void* extra = nullptr, bool fast = false);
+
+// Opt-in cuBLAS projections across 1..InkAttentionWideRows consecutive
+// positions. Same contract as fast block, with InkAttentionWideExtra bytes
+// of 16-byte-aligned extra storage. Handle uses host scalars on stream
+// and CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION for split-K GEMMs.
+void ink_attention_wide(const std::unordered_map<std::string, void*>& weights, int layer,
+                        const void* q, const void* k, const void* v, void* out, void* cache,
+                        int capacity, const int* positions, void* scratch, cudaStream_t stream,
+                        int rows, void* history_before_last, void* extra, cublasHandle_t handle);

@@ -65,6 +65,8 @@ def _library():
         lib.ink_step_patched.argtypes = [ptr, integer, u64, u64, ptr, ptr, ptr, ptr, ptr, u64]
     except AttributeError as exc:
         raise RuntimeError("Rebuild native/decode for prompt prediction, head precision and MLP replay") from exc
+    if hasattr(lib, "ink_tensor_prefill"):
+        lib.ink_tensor_prefill.argtypes = [ptr]
     lib.ink_close.argtypes = [ptr]
     lib.ink_close.restype = None
     lib.ink_failure.argtypes = []
@@ -127,9 +129,13 @@ class _Lookup:
 
 class Decoder:
     """One owner and one request at a time. Reset before reusing a cache."""
+    prefill_window = None
+    mma_attention = False
+
     def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
-                 release_file_cache=False, head_dtype='bfloat16'):
+                 release_file_cache=False, head_dtype='bfloat16', prefill_window=None,
+                 mma_attention=False):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
@@ -145,8 +151,19 @@ class Decoder:
         self.packing = packing
         self.paired_prefill = paired_prefill
         self.block_prefill = block_prefill
+        windows = (2048, 1024, 512, 256, 128, 64, 32)
+        if prefill_window is not None and (type(prefill_window) is not int or prefill_window not in windows):
+            raise ValueError("expected a power of two between 32 and 2048 for prefill window")
+        if type(mma_attention) is not bool:
+            raise ValueError("mma_attention must be a boolean")
+        if (prefill_window or mma_attention) and not block_prefill:
+            raise ValueError("tensor-core prefill needs block_prefill")
+        self.prefill_window = prefill_window
+        self.mma_attention = mma_attention
         root = Path(path).resolve(strict=True)
         self.lib = _library()
+        if (prefill_window or mma_attention) and not hasattr(self.lib, "ink_tensor_prefill"):
+            raise RuntimeError("Rebuild native/decode for tensor prefill")
         if release_file_cache:
             self._check(self.lib.ink_prepare_device())
         _verify_checkpoint(root)
@@ -155,6 +172,10 @@ class Decoder:
             flags = int(bool(graph)) + 2*int(bool(profile)) + 4*int(bool(hf_scales)) + modes[packing]
             if head_dtype == "float32":
                 flags |= 128
+            if prefill_window:
+                flags |= 256 | (windows.index(prefill_window) << 10)
+            if mma_attention:
+                flags |= 512
             if release_file_cache:
                 flags |= 64
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
@@ -162,6 +183,10 @@ class Decoder:
         if self.lib.ink_fp32_head(self.handle) != int(head_dtype == "float32"):
             self.close()
             raise RuntimeError("native head precision mismatch")
+        if ((prefill_window or mma_attention)
+                and self.lib.ink_tensor_prefill(self.handle) != (prefill_window or 0) + int(mma_attention)):
+            self.close()
+            raise RuntimeError("native prefill mode mismatch")
         self._out = C.create_string_buffer(ROW_BYTES)
         self._two = C.create_string_buffer(2*ROW_BYTES)
         self._active = False
@@ -294,7 +319,7 @@ class Decoder:
         while start < len(ids):
             if cancelled and cancelled():
                 raise ConnectionAbortedError("cancelled during prefill")
-            end = min(start + 32, len(ids))
+            end = min(start + (self.prefill_window or 32), len(ids))
             if images is not None and 200054 in ids[start:end]:
                 end = ids.index(200054, start, end)
                 self._prefill(ids[start:end])
@@ -389,8 +414,15 @@ class Decoder:
             # Group the decision token with its prompt tail. Explicit edits,
             # vision and lookahead need a separate step.
             tail = (len(ids)-start-1) % 32 + 1
+            window = self.prefill_window
+            if window and tail == 32:
+                tail = (len(ids)-start-1) % window + 1
             fused = (self.block_prefill and tail >= 2 and edit is None
                      and image_embeddings is None and not lookahead)
+            # A fork replays the last token through scalar decode. For the
+            # opt-in math, form the snapshot on exactly that same boundary.
+            if incremental and tail >= 9 and (window or self.mma_attention):
+                fused = False
             end = len(ids) - (tail if fused else 1)
             if cancelled or image_embeddings is not None:
                 self._ingest(ids[start:end], image_embeddings, cancelled)

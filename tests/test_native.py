@@ -85,6 +85,40 @@ class NativeTest(unittest.TestCase):
                 d.lib.ink_discard.assert_called_once_with(1)
                 self.assertEqual(row.payload, b"block")
 
+    def test_tensor_prefill_validation(self):
+        for kw in (dict(prefill_window=512), dict(mma_attention=True),
+                   dict(block_prefill=True, mma_attention=1),
+                   *(dict(block_prefill=True, prefill_window=n) for n in (True, 31, 128., 224, 4096))):
+            with self.assertRaises(ValueError):
+                Decoder("unused", 4096, **kw)
+
+    def test_tensor_tail_and_snapshot(self):
+        from unittest.mock import Mock
+        for n, incremental, queued in ((8, True, 8), (9, True, 0), (14, False, 14),
+                                       (32, True, 0), (33, False, 0), (512, False, 512),
+                                       (992, False, 992), (1025, True, 0), (2047, False, 31),
+                                       (2048, True, 0), (2048, False, 2048), (2112, False, 64)):
+            d = object.__new__(Decoder)
+            d._active, d.capacity, d.block_prefill = False, 4096, True
+            d.handle, d._prefix = 1, None
+            d.prefill_window, d.mma_attention = 2048, True
+            d.reset, d._prefill = Mock(), Mock()
+            d._step = Mock(return_value=(7, b"scalar", None))
+            d._read_queued = Mock(return_value=(9, b"block"))
+            d.lib = Mock()
+            d.lib.ink_save_prefix.return_value = 0
+            d.lib.ink_queue_prompt.return_value = d.lib.ink_discard.return_value = 0
+            ids = list(range(n))
+            row, = d.generate(ids, steps=1, incremental=incremental)
+            d._prefill.assert_called_once_with(ids[:n-(queued or 1)])
+            self.assertEqual(row.position, n-1)
+            self.assertEqual(d._prefix, tuple(ids[:-1]) if incremental else None)
+            if queued:
+                self.assertEqual(d.lib.ink_queue_prompt.call_args.args[2:], (queued, 0, int(incremental)))
+            else:
+                d.lib.ink_queue_prompt.assert_not_called()
+                self.assertEqual(row.payload, b"scalar")
+
     def test_route_order_and_corrected_ties(self):
         self.assertEqual(ROUTE.itemsize, 576)
         routes = np.zeros(48, ROUTE)

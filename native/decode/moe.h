@@ -30,4 +30,12 @@ void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int lay
 inline constexpr int InkPromptRows = 32;
 void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int layer,
                    const void *x, void *y, void *scratch, cudaStream_t stream,
-                   unsigned rows = InkPromptRows);
+                   unsigned rows = InkPromptRows, bool adaptive = false);
+
+// Optional tensor-core prefill. The router is unchanged. BF16 matrix
+// products accumulate in a different order from the scalar reference.
+inline constexpr int InkWideRows = 2048;
+inline constexpr size_t InkWideScratch = (128u << 10) * InkWideRows;
+void ink_moe_wide(const std::unordered_map<std::string, void*>& weights, int layer,
+                  const void *x, void *y, void *scratch, cudaStream_t stream,
+                  unsigned rows);

@@ -48,26 +48,34 @@ static_assert(2*sizeof(Work) <= 2*1024*1024);
 
 // Sweep four output rows at a time across the compact list of groups.
 // Consecutive groups of the same expert then read the same weight rows
-// close together, even when more than four tokens select that expert.
+// close together, even when more than five tokens select that expert.
 constexpr int GroupWarps = 4;
 static_assert(H % GroupWarps == 0);
-struct Group {
-    int count, slot[4];
+struct alignas(16) Group {
+    float outer1, outer2;
+    Byte count, id, slot[6];  // Five active slots plus one padding byte.
+};
+static_assert(InkPromptRows*K <= 256);
+constexpr int Tile = 64, WideWarps = 4;
+struct TileJobs {
+    int expert, count, slot[Tile];
 };
 struct Block {
     Work rows[InkPromptRows];
     Group groups[InkPromptRows*K];
+    unsigned jobs;
+    TileJobs hot[InkPromptRows];
+    unsigned hot_count;
 };
 static_assert(sizeof(Block) <= 8*1024*1024);
 
 // A slot is token*K + sorted expert rank. A token can enter each bucket
 // at most once. Scheduling order changes neither the per-slot dot products
 // nor the order used to combine them.
-__global__ void group_slots(Block *s) {
-    __shared__ int count[E], bucket[E][InkPromptRows], next;
-    if (!threadIdx.x) next = 0;
+__global__ void group_slots(Block *s, bool nv4, bool adaptive) {
+    __shared__ int count[E], bucket[E][InkPromptRows], next, hot;
+    if (!threadIdx.x) next = hot = 0;
     int slot = threadIdx.x;
-    s->groups[slot].count = 0;
     for (int e = slot; e < E; e += blockDim.x) count[e] = 0;
     __syncthreads();
     int id = s->rows[slot/K].id[slot%K];
@@ -76,14 +84,42 @@ __global__ void group_slots(Block *s) {
     for (int e = slot; e < E; e += blockDim.x) {
         const int n = count[e];
         if (!n) continue;
-        // Reserve one contiguous range per expert. The total number of
-        // groups cannot exceed the number of slots cleared above.
-        const int begin = atomicAdd(&next, (n+3)/4);
-        for (int j = 0; j < n; j += 4) {
-            Group &g = s->groups[begin+j/4];
-            g.count = min(4, n-j);
-            for (int i = 0; i < g.count; ++i) g.slot[i] = bucket[e][j+i];
+        // Reserve MMA for experts with enough traffic to fill at least
+        // half a tile. Split 17..32 evenly. With K=8 there can be at
+        // most one such tile per input row on average.
+        static_assert(K == 8 && InkPromptRows == 32);
+        if (adaptive && n >= 8) {
+            int first = atomicAdd(&hot, n>16 ? 2 : 1);
+            int split = n>16 ? n/2 : n;
+            for (int j=0; j<n; ++j) {
+                TileJobs &g = s->hot[first+(j>=split)];
+                int i = j>=split ? j-split : j;
+                if (!i) {
+                    g.expert = e;
+                    g.count = j>=split ? n-split : split;
+                }
+                g.slot[i] = bucket[e][j];
+            }
+            continue;
         }
+        // Reserve one contiguous range per expert. The total number of
+        // groups cannot exceed the number of slots in this input.
+        const int begin = atomicAdd(&next, (n+4)/5);
+        for (int j = 0; j < n; j += 5) {
+            Group &g = s->groups[begin+j/5];
+            g.count = min(5, n-j);
+            #pragma unroll
+            for (int i = 0; i < 6; ++i) g.slot[i] = i < g.count ? bucket[e][j+i] : 0;
+            g.id = e;
+            int b = bucket[e][0];
+            g.outer1 = nv4 ? s->rows[b/K].first[b%K] : 1;
+            g.outer2 = nv4 ? s->rows[b/K].second[b%K] : 1;
+        }
+    }
+    __syncthreads();
+    if (!slot) {
+        s->jobs = next;
+        s->hot_count = hot;
     }
 }
 
@@ -140,7 +176,7 @@ __global__ void router(const BF *x, const BF *x1, const BF *w, Work *s) {
 
 template<bool paired>
 __global__ void select_experts(Work *base, const float *bias, Matrix a, Matrix b) {
-    const int lane = threadIdx.x % 32, token = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32, token = (blockIdx.x*blockDim.x + threadIdx.x) / 32;
     Work *s = base + token;
     float rank[4];
     #pragma unroll
@@ -293,13 +329,11 @@ template<bool nv4, bool first, int N>
 __device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, const Group &g) {
     constexpr int width = first ? H : M;
     const int row = blockIdx.y * GroupWarps + threadIdx.x / 32;
-    const int k = g.slot[0] % K;
-    const Work &leader = s[g.slot[0]/K];
-    const int r = leader.id[k] * H + row;
+    const int r = g.id * H + row;
     const Byte *w = mat.weight + r * (width / (nv4 ? 2 : 1));
     const Byte *sf = mat.scale + r * (width / (nv4 ? 16 : 32));
     float outer = 1;
-    if constexpr (nv4) outer = first ? leader.first[k] : leader.second[k];
+    if constexpr (nv4) outer = first ? g.outer1 : g.outer2;
     const BF *inputs[N];
     BF *outputs[N];
     float acc[N][8] = {};
@@ -321,12 +355,147 @@ __device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, c
 
 template<bool nv4, bool first>
 __global__ void grouped(Matrix mat, const BF *x, Block *s) {
-    const Group &g = s->groups[blockIdx.x];
-    if (!g.count) return;
-    if (g.count == 1) grouped_rows<nv4,first,1>(mat, x, s->rows, g);
-    else if (g.count == 2) grouped_rows<nv4,first,2>(mat, x, s->rows, g);
-    else if (g.count == 3) grouped_rows<nv4,first,3>(mat, x, s->rows, g);
-    else grouped_rows<nv4,first,4>(mat, x, s->rows, g);
+    for (unsigned index = blockIdx.x; index < s->jobs; index += gridDim.x) {
+        const Group g = s->groups[index];
+        if (g.count == 1) grouped_rows<nv4,first,1>(mat, x, s->rows, g);
+        else if (g.count == 2) grouped_rows<nv4,first,2>(mat, x, s->rows, g);
+        else if (g.count == 3) grouped_rows<nv4,first,3>(mat, x, s->rows, g);
+        else if (g.count == 4) grouped_rows<nv4,first,4>(mat, x, s->rows, g);
+        else grouped_rows<nv4,first,5>(mat, x, s->rows, g);
+    }
+}
+
+// One list for both projections. Slots stay in token-major order in Work,
+// so neither scattering the results nor summing the experts needs atomics.
+struct WideBlock {
+    Work rows[InkWideRows];
+    int bucket[E][InkWideRows];
+    TileJobs tiles[InkWideRows*K/Tile+E];
+};
+static_assert(sizeof(WideBlock)<=InkWideScratch);
+
+__global__ void tile_slots(WideBlock *s, int n, int limit) {
+    __shared__ int size[E], offset[E], next;
+    int tid = threadIdx.x;
+    if (!tid) next = 0;
+    if (tid<E) size[tid]=0;
+    for (int j=tid; j<limit; j+=blockDim.x) s->tiles[j].count = 0;
+    __syncthreads();
+    for (int j=tid; j<n*K; j+=blockDim.x) {
+        int e=s->rows[j/K].id[j%K];
+        s->bucket[e][atomicAdd(size+e,1)]=j;
+    }
+    __syncthreads();
+    if (tid<E) offset[tid]=atomicAdd(&next,(size[tid]+Tile-1)/Tile);
+    __syncthreads();
+    for (int e=tid/32; e<E; e+=blockDim.x/32) {
+        for (int i=tid%32; i<size[e]; i+=32) {
+            auto &g=s->tiles[offset[e]+i/Tile];
+            if (!(i%Tile)) {
+                g.expert=e;
+                g.count=min(Tile,size[e]-i);
+            }
+            g.slot[i%Tile]=s->bucket[e][i];
+        }
+    }
+}
+
+// The four lanes of a quad each own eight adjacent K coordinates. Apply
+// the same permutation to the two operands, retaining vector loads even
+// though mma.m16n8k16 consumes two pairs eight coordinates apart.
+struct Fragment { unsigned p[4]; };
+template<bool nv4>
+__device__ __forceinline__ Fragment expand8(const Byte *w, const Byte *scale, int j, float outer) {
+    unsigned long long codes;
+    __half2 block;
+    if constexpr (nv4) {
+        codes = reinterpret_cast<const unsigned*>(w)[j];
+        block = __half2half2(__nv_cvt_fp8_to_halfraw(scale[j/2], __NV_E4M3));
+    } else {
+        codes = reinterpret_cast<const unsigned long long*>(w)[j];
+        outer = exp2f(float(scale[j/4])-127.f);
+    }
+    Fragment f;
+    #pragma unroll
+    for (int i=0; i<4; ++i) {
+        __half2 v;
+        if constexpr (nv4)
+            v=__hmul2(__nv_cvt_fp4x2_to_halfraw2(Byte(codes >> (8*i)),__NV_E2M1),block);
+        else
+            v=__nv_cvt_fp8x2_to_halfraw2((codes >> (16*i)) & 65535u,__NV_E4M3);
+        auto t=__half22float2(v);
+        auto pair=__floats2bfloat162_rn(t.x*outer,t.y*outer);
+        memcpy(&f.p[i], &pair, sizeof(unsigned));
+    }
+    return f;
+}
+
+__device__ __forceinline__ void tile_mma(float *out, uint4 a0, uint4 a1, Fragment w) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(out[0]),"+f"(out[1]),"+f"(out[2]),"+f"(out[3])
+                 : "r"(a0.x),"r"(a1.x),"r"(a0.y),"r"(a1.y),"r"(w.p[0]),"r"(w.p[1]));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(out[0]),"+f"(out[1]),"+f"(out[2]),"+f"(out[3])
+                 : "r"(a0.z),"r"(a1.z),"r"(a0.w),"r"(a1.w),"r"(w.p[2]),"r"(w.p[3]));
+}
+
+template<bool nv4, bool first, int Strips, class Storage>
+__device__ __forceinline__ void tile_group(Matrix mat, const BF *x, Storage *s, const TileJobs &g, int n) {
+    constexpr int width=first ? H : M;
+    constexpr int stride=width/(nv4 ? 2 : 1), step=width/(nv4 ? 16 : 32);
+    const int quad=threadIdx.x%32/4, lane=threadIdx.x%4;
+    const int column=(blockIdx.x*WideWarps+threadIdx.x/32)*16;
+    const int row=g.expert*H+column+quad;
+    const Byte *w=mat.weight+row*stride, *sf=mat.scale+row*step;
+    float outer=1;
+    if constexpr (nv4) outer=mat.amax[g.expert]/mat.denominator[0];
+    const uint4 *a[Strips*2];
+    #pragma unroll
+    for (int u=0; u<Strips*2; ++u) {
+        int slot=g.slot[min(n-1,quad+u*8)];
+        int t=slot/K, k=slot%K;
+        a[u]=reinterpret_cast<const uint4*>(first ? x+t*H : s->rows[t].hidden[k]);
+    }
+    float acc[Strips][2][4]={};
+    #pragma unroll 2
+    for (int j=lane; j<width/8; j+=4) {
+        Fragment w0=expand8<nv4>(w,sf,j,outer),w1=expand8<nv4>(w+8*stride,sf+8*step,j,outer);
+        #pragma unroll
+        for (int strip=0;strip<Strips;strip++) {
+            uint4 a0=a[2*strip][j],a1=a[2*strip+1][j];
+            tile_mma(acc[strip][0],a0,a1,w0);
+            tile_mma(acc[strip][1],a0,a1,w1);
+        }
+    }
+    #pragma unroll
+    for (int u=0; u<2*Strips; ++u) {
+        if (quad+8*u>=n) continue;
+        int slot=g.slot[quad+8*u];
+        auto out=first ? s->rows[slot/K].gate_up[slot%K] : s->rows[slot/K].down[slot%K];
+        #pragma unroll
+        for (int b=0; b<2; ++b) {
+            const float *f=acc[u/2][b]+(u%2)*2;
+            *reinterpret_cast<__nv_bfloat162*>(out+column+8*b+2*lane)=__floats2bfloat162_rn(f[0],f[1]);
+        }
+    }
+}
+template<bool nv4, bool first>
+__global__ void hot_tiles(Matrix mat, const BF *x, Block *s) {
+    if (blockIdx.y>=s->hot_count) return;
+    const auto &g=s->hot[blockIdx.y];
+    tile_group<nv4,first,1>(mat,x,s,g,g.count);
+}
+
+template<bool nv4, bool first>
+__global__ void tiled(Matrix mat, const BF *x, WideBlock *s) {
+    const auto &g=s->tiles[blockIdx.y];
+    int n=g.count;
+    if (!n) return;
+    if (n<=16) tile_group<nv4,first,1>(mat,x,s,g,n);
+    else if(n<=32) tile_group<nv4,first,2>(mat,x,s,g,n);
+    else tile_group<nv4,first,Tile/16>(mat,x,s,g,n);
 }
 
 template<bool paired>
@@ -383,10 +552,10 @@ void ink_prepare_hf_scales(const std::unordered_map<std::string, void*>& weights
     round_scales<<<2*nv4_layers, E, 0, stream>>>(copies);
 }
 
-template<bool paired, bool batch = false>
+template<bool paired, bool batch = false, bool wide = false>
 static void launch_moe(const std::unordered_map<std::string, void*>& weights, int layer,
                        const void *x, const void *x1, void *y, void *y1, void *scratch,
-                       cudaStream_t stream, void *route, unsigned n = 1) {
+                       cudaStream_t stream, void *route, unsigned n = 1, bool adaptive = false) {
     const auto &key = keys.at(layer);
     if (!x || !y || !scratch || (uintptr_t(scratch) & 255) ||
         (uintptr_t(x) & 15) || (uintptr_t(y) & 1))
@@ -412,18 +581,43 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
     auto input = static_cast<const BF*>(x);
     auto input1 = static_cast<const BF*>(x1);
     auto s = static_cast<Work*>(scratch);
+    if constexpr (wide) {
+        if (!n || n > InkWideRows || n%32) throw std::invalid_argument("invalid wide expert batch");
+        const unsigned count = (n*K)/Tile + E;
+        auto work = static_cast<WideBlock*>(scratch);
+        const dim3 jobs(H/(WideWarps*16),count);
+        router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
+        select_experts<false><<<n/8,256,0,stream>>>(s, bias, a, b);
+        tile_slots<<<1,256,0,stream>>>(work,n,count);
+        if (nv4) tiled<true,true><<<jobs,WideWarps*32,0,stream>>>(a, input, work);
+        else tiled<false,true><<<jobs,WideWarps*32,0,stream>>>(a, input, work);
+        activate<true><<<dim3(M/128,K,n), 128, 0, stream>>>(s);
+        if (nv4) tiled<true,false><<<jobs,WideWarps*32,0,stream>>>(b, input, work);
+        else tiled<false,false><<<jobs,WideWarps*32,0,stream>>>(b, input, work);
+        combine<false,true><<<dim3(H/128,n),128,0,stream>>>(s,static_cast<BF*>(y),nullptr);
+        return;
+    }
     if constexpr (batch) {
         auto block = static_cast<Block*>(scratch);
         if (!n || n > InkPromptRows) throw std::invalid_argument("invalid expert batch");
-        const dim3 jobs(K*n, H/GroupWarps);
+        const dim3 jobs(adaptive ? 32 : 48, H/GroupWarps);
+        const dim3 more(H/(WideWarps*16), n);
         router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
         select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);
-        group_slots<<<1, K*n, 0, stream>>>(block);
+        group_slots<<<1, K*n, 0, stream>>>(block, nv4, adaptive);
         if (nv4) grouped<true,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
         else grouped<false,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
+        if (adaptive) {
+            if (nv4) hot_tiles<true,true><<<more,WideWarps*32,0,stream>>>(a,input,block);
+            else hot_tiles<false,true><<<more,WideWarps*32,0,stream>>>(a,input,block);
+        }
         activate<true><<<dim3(M/128,K,n), 128, 0, stream>>>(s);
         if (nv4) grouped<true,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
         else grouped<false,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
+        if (adaptive) {
+            if (nv4) hot_tiles<true,false><<<more,WideWarps*32,0,stream>>>(b,input,block);
+            else hot_tiles<false,false><<<more,WideWarps*32,0,stream>>>(b,input,block);
+        }
         combine<false,true><<<dim3(H/128,n),128,0,stream>>>(s,static_cast<BF*>(y),nullptr);
         return;
     }
@@ -452,6 +646,11 @@ void ink_moe_pair(const std::unordered_map<std::string, void*>& weights, int lay
 }
 
 void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int layer,
-                   const void *x, void *y, void *scratch, cudaStream_t stream, unsigned rows) {
-    launch_moe<false,true>(weights,layer,x,nullptr,y,nullptr,scratch,stream,nullptr,rows);
+                   const void *x, void *y, void *scratch, cudaStream_t stream, unsigned rows, bool adaptive) {
+    launch_moe<false,true>(weights,layer,x,nullptr,y,nullptr,scratch,stream,nullptr,rows,adaptive);
+}
+
+void ink_moe_wide(const std::unordered_map<std::string, void*>& weights, int layer,
+                  const void *x, void *y, void *scratch, cudaStream_t stream, unsigned rows) {
+    launch_moe<false,false,true>(weights,layer,x,nullptr,y,nullptr,scratch,stream,nullptr,rows);
 }

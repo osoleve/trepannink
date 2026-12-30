@@ -10,7 +10,9 @@ using InkResidualWeights = std::unordered_map<std::string, void*>;
 // layer. previous is null or the previous pass's contiguous layer 11,17 pair.
 // Optional consecutive rows have contiguous token-major layout for each
 // argument, including blocks[rows][4][2304] and previous[rows][2][2304].
-// Preserve aligned work (128 KiB/row) between pre/mid/post. Zero postcache (256 KiB)
+// Preserve 128-byte aligned work (128 KiB/row) between pre/mid/post.
+// Multi-row post requires disjoint mlp_out and out buffers so earlier
+// input rows remain readable by parallel history taps. Zero postcache (256 KiB)
 // once per sequence per physical layer, including each pass of the loop.
 void ink_embed(const InkResidualWeights&, const int* token, void* hidden, cudaStream_t, int rows = 1);
 void ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* previous,

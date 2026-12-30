@@ -21,6 +21,9 @@ def archive(folder, ids, rows, *, provenance=None):
             raise ValueError("invalid native head dtype")
     elif provenance and "head_dtype" in provenance:
         raise ValueError("head dtype requires a native capture")
+    if provenance and "tensor_prefill" in provenance:
+        if provenance.get("backend") != "native" or provenance["tensor_prefill"] is not True:
+            raise ValueError("invalid tensor prefill provenance")
     folder.mkdir(mode=0o700)
     prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids))
     output = hashlib.sha256()
@@ -35,6 +38,8 @@ def archive(folder, ids, rows, *, provenance=None):
         meta["settings"] = vars(row.settings)
         if provenance and "head_dtype" in provenance:
             meta["head_dtype"] = provenance["head_dtype"]
+            if provenance.get("tensor_prefill"):
+                meta["tensor_prefill"] = True
         path = folder / f"{count:05d}.npz"
         temp = path.with_suffix(".partial")
         with temp.open("xb") as f:
@@ -75,6 +80,8 @@ def main():
     mode.add_argument("--mtp", action="store_true", help="CUDA DSpark proposals verified by native greedy decisions")
     p.add_argument("--gpu-sampling", action="store_true", help="CUDA sampler for nonzero temperatures")
     p.add_argument("--block-prefill", action="store_true", help="process up to 32 prompt IDs together, including the first prediction")
+    p.add_argument("--tensor-prefill", action="store_true",
+                   help="experimental BF16 tensor-core prefill, changes numerical results")
     p.add_argument("--serial-prefill", action="store_true", help="native baseline, process one prompt ID at a time")
     p.add_argument("--packing", choices=("none", "head", "attention", "both"),
                    help="cache losslessly packed BF16 weights on the native backend")
@@ -83,6 +90,10 @@ def main():
     args = p.parse_args()
     if args.head_dtype and args.backend != "native":
         p.error("--head-dtype requires --backend native")
+    if args.tensor_prefill:
+        if args.backend != "native":
+            p.error("--tensor-prefill requires --backend native")
+        args.block_prefill = True
     capacity = 65536 if args.backend == "native" else 32768
     if args.block_prefill and args.serial_prefill:
         p.error("choose one prefill mode")
@@ -99,6 +110,8 @@ def main():
                   checkpoint=_WEIGHTS_BY_CONFIG.get(_digest(args.model/"config.json")))
     if args.backend == "native":
         source["head_dtype"] = args.head_dtype or "bfloat16"
+        if args.tensor_prefill:
+            source["tensor_prefill"] = True
         if args.readout == "eager" or ((args.pipeline or args.lookahead or args.mtp) and args.temperature):
             p.error("native uses CUDA readout and only greedy generation supports pipeline or lookahead")
         from .native import Decoder
@@ -116,6 +129,7 @@ def main():
             decoder = stack.enter_context(Decoder(
                 args.model, len(args.ids)+args.steps-1, paired_prefill=not args.serial_prefill,
                 block_prefill=args.block_prefill, packing=args.packing or "both",
+                prefill_window=2048 if args.tensor_prefill else None, mma_attention=args.tensor_prefill,
                 head_dtype=source["head_dtype"]))
             if proposer is not None:
                 rows = speculative_generate(decoder, proposer, args.ids, steps=args.steps, seed=args.seed)

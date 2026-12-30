@@ -168,8 +168,8 @@ def exercise(cuda, lib, rng, full):
     lib.release()
     # Compare all rows and both sides of the undo point. The dense old
     # slots distinguish a valid wrapped read from a newly overwritten one.
-    x, y, pos = allocate(3 * 32 * 4608), allocate(2 * 32 * 4608), allocate(32 * 4)
-    extra = allocate(1 << 20)
+    x, y, pos = allocate(3 * 512 * 4608), allocate(2 * 512 * 4608), allocate(512 * 4)
+    extra = allocate(12 << 20)
     packed = c.c_void_p(lib.pack(layer, names, addrs, len(w), allocate(lib.packed_bytes())))
     for packing in (None, packed):
         for capacity, lengths in [(2048, (1, 2, 3, 7, 8, 9, 14, 15, 16, 17, 18, 19, 31, 32)),
@@ -180,7 +180,7 @@ def exercise(cuda, lib, rng, full):
             check(cuda.cudaMemcpy(c.c_void_p(caches.value+size), caches, size, 3))
             for rows in lengths:
                 lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
-                                  rows, history, extra if rows > 16 else None, packing)
+                                  rows, history, extra if rows > 16 else None, packing, 0)
                 for step in (0, 1021, capacity - rows):
                     upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
                     upload(pos, np.arange(step, step + rows, dtype=np.int32))
@@ -193,6 +193,45 @@ def exercise(cuda, lib, rng, full):
                             raise AssertionError(f"layer {layer} cap {capacity} block {rows} at {step}: {name}")
                 print("packed" if packing else "raw", "layer", layer, "capacity", capacity, "rows", rows, "matches serial, history and cache")
                 lib.release()
+
+    # Fast prefill changes accumulation order. Compare outputs and history
+    # separately from newly published K/V, so an unchanged long prefix
+    # cannot dilute errors. Reset the second cache before every replay.
+    def compare_fast(name, data):
+        ref, got = fp(data)
+        error = np.linalg.norm(got - ref) / np.linalg.norm(ref)
+        if not error < .01:
+            raise AssertionError(f"layer {layer} cap {capacity} fast {rows} at {step}: {name} {error}")
+
+    for capacity, rows, packing in [(2048, 9, None), (2048, 14, packed), (2048, 16, None),
+                                    (2048, 17, None), (2048, 32, packed), (8193, 31, packed),
+                                    (2048, 512, packed), (8193, 65, None)]:
+        slots = capacity if full else 1024
+        size = 12288 + slots*4096
+        upload(caches, bits(pair_rng.standard_normal(size // 2, dtype=np.float32)))
+        lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
+                          rows, history, extra, packing, 2 if rows > 32 else 1)
+        for step in (0, 510, 1021, capacity - rows):
+            check(cuda.cudaMemcpy(c.c_void_p(caches.value+size), caches, size, 3))
+            upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
+            upload(pos, np.arange(step, step + rows, dtype=np.int32))
+            lib.replay()
+            for name, ptr, n in [("output", y, rows * 4608), ("undo", history, 12288),
+                                 ("cache", caches, size)]:
+                raw = np.empty((2, n//2), np.uint16)
+                check(cuda.cudaMemcpy(c.c_void_p(raw.ctypes.data), ptr, raw.nbytes, 2))
+                if name != "cache":
+                    compare_fast(name, raw)
+                    continue
+                compare_fast("final history", raw[:, :6144])
+                kv = raw[:, 6144:].reshape(2, 2, slots, 1024)
+                touched = np.zeros(slots, dtype=bool)
+                touched[np.arange(step, step + rows) % slots] = True
+                compare_fast("K/V", kv[:, :, touched])
+                if not np.array_equal(kv[0, :, ~touched], kv[1, :, ~touched]):
+                    raise AssertionError("fast prefill changed unrelated cache slots")
+        lib.release()
+        print("fast layer", layer, "capacity", capacity, "rows", rows, "within tolerance")
     for ptr in buffers:
         check(cuda.cudaFree(ptr))
 
@@ -204,7 +243,7 @@ def main():
         target = Path(tmp) / "attention_test.so"
         subprocess.run([CUDA / "bin/nvcc", "-std=c++17", "-O3", "-arch=sm_121", "--shared",
                         "--compiler-options=-fPIC", "attention.cu", "attention_test.cpp",
-                        "-o", target], check=True, cwd=HERE)
+                        "-lcublas", f"-Xlinker=-rpath,{CUDA / 'lib64'}", "-o", target], check=True, cwd=HERE)
         lib = c.CDLL(str(target))
         lib.packed_bytes.restype = c.c_size_t
         lib.pack.restype = c.c_void_p

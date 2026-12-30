@@ -12,6 +12,7 @@ void check(cudaError_t status) {
 }
 cudaGraphExec_t graph;
 cudaStream_t stream;
+cublasHandle_t handle{};
 }
 
 extern "C" void capture(int layer, int capacity, char** names, void** addresses, int n,
@@ -65,13 +66,17 @@ extern "C" void* pack(int layer, char** names, void** addresses, int n, void* st
 
 extern "C" void capture_block(int layer, int capacity, char** names, void** addresses, int n,
                               char* inputs, char* output, char* cache, int* position, void* scratch,
-                              int rows, char* histories, void* extra, void* packed) {
+                              int rows, char* histories, void* extra, void* packed, int fast) {
     std::unordered_map<std::string, void*> weights;
     for (int i = 0; i < n; ++i)
         weights["model.llm.layers." + std::to_string(layer) + ".attn." + names[i]] = addresses[i];
     constexpr int row = 4608, history = 12288;
     const int slab = rows*row;
     check(cudaStreamCreate(&stream));
+    if (fast == 2 && (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS ||
+                      cublasSetMathMode(handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION) != CUBLAS_STATUS_SUCCESS ||
+                      cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS))
+        std::abort();
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     for (int i=0; i<rows; ++i) {
         if (i == rows-1)
@@ -81,9 +86,13 @@ extern "C" void capture_block(int layer, int capacity, char** names, void** addr
                       capacity, position+i, scratch, stream);
     }
     if (packed) weights["model.llm.layers." + std::to_string(layer) + ".attn._packed12"] = packed;
-    ink_attention_block(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
-                        cache+ink_attention_bytes(capacity, layer), capacity, position, scratch, stream,
-                        rows, histories+history, extra);
+    auto target = cache + ink_attention_bytes(capacity, layer);
+    if (fast == 2)
+        ink_attention_wide(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
+                           target, capacity, position, scratch, stream, rows, histories+history, extra, handle);
+    else
+        ink_attention_block(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
+                            target, capacity, position, scratch, stream, rows, histories+history, extra, fast != 0);
     cudaGraph_t captured;
     check(cudaStreamEndCapture(stream, &captured));
     check(cudaGraphInstantiate(&graph, captured, 0));
@@ -97,5 +106,9 @@ extern "C" void replay() {
 
 extern "C" void release() {
     check(cudaGraphExecDestroy(graph));
+    if (handle) {
+        cublasDestroy(handle);
+        handle = nullptr;
+    }
     check(cudaStreamDestroy(stream));
 }

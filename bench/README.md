@@ -1,5 +1,9 @@
 # Paired speed screen
 
+For the three-pass GB10 prompt experiments, see
+[tensor prefill, exact replay and numerical drift](tensor-prefill.md).
+The prompt-only timer and first parsed HTTP token have different boundaries.
+
 Can Trepannink with full capture finish the same single-stream request faster
 than uninstrumented vLLM on the same GB10? This offline scorer accepts JSONL
 from either a local harness or a serving harness. Use the **same boundary**

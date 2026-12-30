@@ -39,13 +39,13 @@ from rows 126, 210 and 294. An intervention runs before publication, and
 the same stream orders publication before the next forward reuses the rows.
 
 For block prefill the router gives each selected expert a contiguous
-range of groups. Each group contains one to four token slots. The grid
+range of groups. Each group contains one to five token slots. The grid
 moves across groups in x and strips of four matrix rows in y, so adjacent
 groups can reuse weights. Every valid slot has one writer. Mixing still
 uses sorted expert IDs. The [replay diagnostic](../../bench/expert-traffic.md)
 compares the grouped result with serial evaluation on all 48 visits.
 
-Block prefill accepts exact lengths up to 32. Each prompt projection
+Default block prefill accepts exact lengths up to 32. Each prompt projection
 shares a decoded weight row across warps in one CUDA block. A warp computes
 two positions through length 16 and four above it. Only live rows are
 written. The largest projection uses a spare MiB in the prompt workspace.
@@ -64,7 +64,30 @@ graph for each length and physical lane is shared by ordinary prefill and
 first predictions on that lane. There is no first-block prediction in
 two-lane mode. CUDA graphs stay allocated until decoder close.
 
-`ink_queue_prompt` takes 2 to 32 real IDs and queues prediction zero.
+### Optional tensor prefill
+
+The Python equivalent of `--tensor-prefill` is
+`Decoder(..., block_prefill=True, prefill_window=2048, mma_attention=True)`.
+The independent switches allow timing the expert and attention schedules
+separately. Window choices are powers of two from 32 to 2,048. Only the
+single-stream path supports the option. Rebuild with cuBLAS from the CUDA
+toolkit. Override `CUDA_LIBDIR` if the libraries live outside the usual
+toolkit layout. The decoder serializes cuBLAS calls on its own stream.
+
+Wide blocks have a multiple of 32 real rows. The first such block reserves
+656 MiB plus a 16 KiB header for prompt, residual and expert storage.
+The cuBLAS handle has an additional 8 MiB workspace. Cancellation is checked
+between windows. Shorter remainders run separately. The router still picks
+eight experts per position and every slot has exactly one writer. Projection
+and value calculations may use a different accumulation order. See the
+[numerical comparison](../../bench/tensor-prefill.md) before using these
+states as a reference. For incremental requests the final token runs alone
+when its tail would use tensor arithmetic. This keeps last-token edits on
+the same schedule as a fresh incremental request.
+
+### Prediction and rewind
+
+`ink_queue_prompt` takes 2 to 32 real IDs or a wide block and queues prediction zero.
 It saves the last row when each loop finishes, normalizes the final state
 using that row's residual blocks, and runs one output projection. Feedback
 then continues at the next position. The caller reads the normal trace

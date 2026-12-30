@@ -10,7 +10,7 @@ Trepannink is a research inference engine for Inkling 2 Mini on NVIDIA GB10.
 C++ and CUDA run the language model. A Python reader gets all three loop
 endpoints and the full score vector for each prediction.
 
-[First token and long prefill](bench/attention-tiles.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+[Tensor prefill and numerical drift](bench/tensor-prefill.md) · [First token and long prefill](bench/attention-tiles.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
 **Research preview.** Hardware checks cover release and TML-d24. See
 [why two candidates tied](bench/numerics.md) for the release precision
@@ -78,6 +78,12 @@ the attention and output weights. Packing once at load time uses about
 Use `--block-prefill` to process up to 32 prompt positions together and
 predict from the last row of an unedited text block. The single-stream chat
 server enables it by default. See [first-token timings by prompt length](bench/attention-tiles.md).
+For experiments with long prompts, `--tensor-prefill` turns on BF16 tensor
+cores and groups up to 2,048 positions on a single stream. It implies
+block prefill in the native CLI. **This can change the chosen token.**
+Keep it off for exact replay and keep request boundaries fixed when
+comparing forks. See [timings and forced-input checks](bench/tensor-prefill.md).
+
 Use `--serial-prefill` for a one-position prompt baseline. Python equivalents
 are `Decoder(..., packing="none", paired_prefill=False)` and
 `d.generate(..., lookahead=True)`.

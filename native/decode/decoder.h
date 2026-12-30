@@ -17,6 +17,10 @@ ink_decoder *ink_open(int fd, const ink_tensor *tensors, size_t n, int capacity,
 void ink_close(ink_decoder *);
 /* ink_open option 128 preserves FP32 head dots before softcapping. */
 int ink_fp32_head(const ink_decoder *);
+/* Option 256 enables tensor experts up to 2048 >> ((options>>10)&7)
+ * rows (minimum 32). Option 512 enables tensor attention. Returns
+ * expert window (zero if off) plus one if tensor attention is enabled. */
+int ink_tensor_prefill(const ink_decoder *);
 /* Exclusive mode for two independent causal streams. Enable on an idle,
  * reset decoder without a saved prefix. Once enabled use only these lane
  * calls and ink_close. Each array index denotes a fixed physical slot.
@@ -43,7 +47,8 @@ int ink_restore_prefix(ink_decoder *);
  * Leave the final prompt ID to a prediction call. No queued chain or edit.
  * Returns 0 on success, -1 on error. */
 int ink_prefill(ink_decoder *, const int32_t *ids, int count);
-/* Start an unedited request with 2..32 consecutive host IDs, including the
+/* Start an unedited request with 2..32 consecutive host IDs or a multiple
+ * of 32 up to the configured tensor prefill window, including the
  * final prompt token. Queues step zero for ink_read, like ink_queue.
  * snapshot replaces the saved prefix up to but excluding that last token. */
 int ink_queue_prompt(ink_decoder *, const int32_t *ids, int count, uint64_t request, int snapshot);

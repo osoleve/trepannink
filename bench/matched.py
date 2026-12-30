@@ -134,7 +134,8 @@ def plan_for(args, tasks):
     return dict(schema=score.V3, source="measured", scope="exact_service_continuation",
                 model="Inkling-2-Mini", revision=args.revision, tokenizer_sha256=_TOKENIZER,
                 precision=dict(weights="release NVFP4/MXFP8 experts", head="FP32",
-                               vllm="quantized expert activations", candidate="BF16 expert activations"),
+                               vllm="quantized expert activations", candidate="BF16 expert activations" +
+                               ("; tensor prefill 2048" if getattr(args, "tensor_prefill", False) else "")),
                 device="GB10", host=args.host, sampling="greedy", vllm_build=args.baseline_build,
                 candidate_build=_digest(root/"native/decode/libtrepannink.so"), trace_spec_sha256=pin,
                 repeats=args.repeats, cases=entries)
@@ -178,6 +179,7 @@ def main():
     p.add_argument("--baseline-build", required=True)
     p.add_argument("--host", required=True, help="anonymous label for this single machine")
     p.add_argument("--repeats", type=int, default=12)
+    p.add_argument("--tensor-prefill", action="store_true")
     p.add_argument("--include-short", action="store_true",
                    help="also time five- and eight-ID counting prompts")
     args = p.parse_args()
@@ -186,6 +188,7 @@ def main():
     need(_digest(args.model/"config.json") == RELEASE, "expected release")
     args.out.mkdir(mode=0o700)
     with Decoder(args.model, 512, packing="both", block_prefill=True,
+                 prefill_window=2048 if args.tensor_prefill else None, mma_attention=args.tensor_prefill,
                  release_file_cache=True, head_dtype="float32") as d:
         tok = Tokenizer.from_file(str(args.model/"tokenizer.json"))
         tok.encode_special_tokens = True

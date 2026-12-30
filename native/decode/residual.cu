@@ -13,7 +13,8 @@ struct Vector {
     float x[D];
     B normalized[D];
 };
-struct Work {
+// Keep every row aligned for the tiled loads, including after active.
+struct alignas(128) Work {
     Vector branch[3], message[4];
     float down[3][R];
     float residual[D];
@@ -180,6 +181,37 @@ __global__ void pre(const B* blocks, int n, const B* hidden, const float* query,
     else write_norm(r, x, out.y[b]+offset, out.scale[b]);
 }
 
+// Once t >= 3 every tap is in the input tensor. Only the CTA for
+// t == 3 touches the persistent cache, including the first three steps.
+// This avoids cross-CTA dependencies while preserving scalar FMA order.
+template<bool post_mlp>
+__global__ void parallel_history(const B* input, const B* conv, Cache* cache, Work* w,
+                                 B* out, int rows, History* before_last) {
+    int i = blockIdx.x*T + threadIdx.x;
+    int t = blockIdx.y + 3;
+    if (t == 3) {
+        History& h = post_mlp ? cache->mlp : cache->attention;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            float v = convolve(input+j*D, conv, h, i);
+            if constexpr (post_mlp) out[j*D+i] = w[j].residual[i] + v;
+            else w[j].residual[i] = v;
+        }
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            if (before_last) before_last->tap[j][i] = input[(rows-4+j)*D+i];
+            h.tap[j][i] = input[(rows-3+j)*D+i];
+        }
+    }
+    float y = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j)
+        y = fmaf(float(input[(t-3+j)*D+i]), float(conv[4*i+j]), y);
+    float v = float(B((float(input[t*D+i]) + y) / sqrtf(5.f)));
+    if constexpr (post_mlp) out[t*D+i] = w[t].residual[i] + v;
+    else w[t].residual[i] = v;
+}
+
 // One thread per channel walks the shared history in chronological order.
 // The following retrievals can then proceed in parallel across positions.
 __global__ void attention_history(const B* attention, const B* conv, Cache* cache, Work* w,
@@ -268,6 +300,98 @@ __global__ void gate_norm(Work* w, const __grid_constant__ Output out) {
     write_norm(r, x, out.y[b]+blockIdx.z*D, out.scale[b]);
 }
 
+// A batch shares one previous-pass pointer, so the first active flag
+// applies to the whole tile. One warp per token in the up projection.
+constexpr int GateTokens = T/32, GateRanks = 4;
+
+// Each thread reuses normalized inputs across M ranks and rank weights
+// across N tokens, preserving all 18 FMAs per output in scalar order.
+__global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int first) {
+    constexpr int N = GateTokens, M = GateRanks;
+    w += blockIdx.z*N;
+    if (!w->active) return;
+    int b = blockIdx.y, row = blockIdx.x*M;
+    const B* weights = gates.branch[b].down + row * 2 * D;
+    float sums[N][M]{};
+    #pragma unroll
+    for (int j = 0; j < L; ++j) {
+        int i = j*T + threadIdx.x;
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float x = weights[2*m*D+i], y = weights[(2*m+1)*D+i];
+            #pragma unroll
+            for (int t = 0; t < N; ++t) {
+                float u = w[t].branch[b].normalized[i];
+                float v = w[t].message[first+b].normalized[i];
+                sums[t][m] = fmaf(y, v, fmaf(x, u, sums[t][m]));
+            }
+        }
+    }
+    // Match Reduction::sum, one final 8-lane group per token/rank pair.
+    constexpr int warps = T / 32;
+    static_assert(N*M*warps == T);
+    __shared__ float partial[N*M*warps];
+    #pragma unroll
+    for (int t = 0; t < N; ++t) {
+        #pragma unroll
+        for (int m = 0; m < M; ++m) {
+            float v = sums[t][m];
+            #pragma unroll
+            for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+            if (!(threadIdx.x & 31)) partial[(t*M+m)*warps + threadIdx.x/32] = v;
+        }
+    }
+    __syncthreads();
+    float v = partial[threadIdx.x];
+    #pragma unroll
+    for (int d = warps/2; d; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+    int k = threadIdx.x/warps;
+    if (!(threadIdx.x % warps)) w[k/M].down[b][row+k%M] = float(B(v));
+}
+
+// Reproduce the scalar warp reduction tree in one thread. The scalar
+// lane first accumulates offsets 0 and 32, then shuffles by 16,8,4,2,1.
+template<int Step>
+__device__ __forceinline__ float2 gate_dot(const float* x, const float2* w) {
+    if constexpr (Step == 32) {
+        float2 a = w[0], b = w[32];
+        return make_float2(__fmaf_rn(x[32], b.x, __fmaf_rn(x[0], a.x, 0.f)),
+                           __fmaf_rn(x[32], b.y, __fmaf_rn(x[0], a.y, 0.f)));
+    } else {
+        float2 a = gate_dot<2*Step>(x, w);
+        float2 b = gate_dot<2*Step>(x+Step, w+Step);
+        return make_float2(__fadd_rn(a.x,b.x), __fadd_rn(a.y,b.y));
+    }
+}
+
+// Each CTA computes 32 output channels for eight tokens. Padding the
+// shared rows distributes simultaneous channel reads across banks.
+__global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int first) {
+    constexpr int N = GateTokens;
+    static_assert(R == 64);
+    w += blockIdx.z*N;
+    if (!w->active) return;
+    int b = blockIdx.y, lane = threadIdx.x & 31;
+    int row = blockIdx.x * 32 + lane;
+    Controller g = gates.branch[b];
+    __shared__ float2 weights[32][R+1];
+    __shared__ float down[N][R];
+    for (int i = threadIdx.x; i < 32*R; i += T) {
+        int offset = blockIdx.x * 32*R + i;
+        weights[i/R][i%R] = make_float2(float(g.forget[offset]), float(g.gain[offset]));
+    }
+    for (int i = threadIdx.x; i < N*R; i += T)
+        down[i/R][i%R] = w[i/R].down[b][i%R];
+    __syncthreads();
+    int t = threadIdx.x/32;
+    float2 v = gate_dot<1>(down[t], weights[lane]);
+    float& x = w[t].branch[b].x[row];
+    // Match gate_up's contraction on SM121. Fusing the gain term
+    // instead changes BF16 results after normalization.
+    float gain = __fmul_rn(tanhf(v.y), w[t].message[first+b].x[row]);
+    x = __fmaf_rn(1.f - tanhf(v.x), x, gain);
+}
+
 void apply_gates(W weights, const std::string& p, int first, Work* w, Output out, cudaStream_t s, int rows) {
     const char* names[] = {"attn", "k", "v", "mlp"};
     int count = first == 0 ? 3 : 1;
@@ -277,8 +401,14 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
         gates.branch[b] = {bf(weights,key+"down_weight"), bf(weights,key+"forget_weight"),
                            bf(weights,key+"gain_weight")};
     }
-    gate_down<<<dim3(R, count, rows), T, 0, s>>>(w, gates, first);
-    gate_up<<<dim3(D*32/T, count, rows), T, 0, s>>>(w, gates, first);
+    if (rows % GateTokens == 0) {
+        int tiles = rows / GateTokens;
+        gate_down_rows<<<dim3(R/GateRanks, count, tiles), T, 0, s>>>(w, gates, first);
+        gate_up_rows<<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first);
+    } else {
+        gate_down<<<dim3(R, count, rows), T, 0, s>>>(w, gates, first);
+        gate_up<<<dim3(D*32/T, count, rows), T, 0, s>>>(w, gates, first);
+    }
     gate_norm<<<dim3(count, 1, rows), T, 0, s>>>(w, out);
 }
 
@@ -331,7 +461,10 @@ void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
     auto p = prefix(layer);
     Output out{{(B*)mlp_in}, {bf(w,p+"mlp_norm.weight")}};
     auto conv = bf(w,p+"attn_sconv.weight");
-    if (rows > 1)
+    if (rows >= 4)
+        parallel_history<false><<<dim3(D/T,rows-3),T,0,s>>>(
+            (B*)attention,conv,(Cache*)postcache,(Work*)work,nullptr,rows,(History*)before_last);
+    else if (rows > 1)
         attention_history<<<D/T,T,0,s>>>((B*)attention,conv,(Cache*)postcache,(Work*)work,rows,
                                         (History*)before_last);
     auto launch = rows > 1 ? mid<true> : mid<false>;
@@ -343,6 +476,12 @@ void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
 
 void ink_post(W w, int layer, void* mlp_out, void* postcache, void* out, void* work, cudaStream_t s,
               int rows, void* before_last) {
+    if (rows >= 4) {
+        parallel_history<true><<<dim3(D/T,rows-3),T,0,s>>>(
+            (B*)mlp_out,bf(w,prefix(layer)+"mlp_sconv.weight"),(Cache*)postcache,
+            (Work*)work,(B*)out,rows,(History*)before_last);
+        return;
+    }
     post<<<D/T,T,0,s>>>((B*)mlp_out, bf(w,prefix(layer)+"mlp_sconv.weight"),
                         (Cache*)postcache, (Work*)work, (B*)out, rows, (History*)before_last);
 }

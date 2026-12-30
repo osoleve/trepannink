@@ -55,7 +55,10 @@ def decision(path):
     require(not np.any((states & 0x7f80) == 0x7f80), 'nonfinite BF16')
     require(np.isfinite(logits).all(), 'nonfinite logits')
     winner = int(np.argmax(logits))
-    require(type(meta) is dict and meta.keys() in (FIELDS, FIELDS | {'head_dtype'}), 'metadata fields')
+    require(type(meta) is dict and meta.keys() in (
+        FIELDS, FIELDS | {'head_dtype'}, FIELDS | {'head_dtype', 'tensor_prefill'}), 'metadata fields')
+    if 'tensor_prefill' in meta:
+        require(meta['tensor_prefill'] is True, 'invalid tensor prefill marker')
     if 'head_dtype' in meta:
         require(meta['head_dtype'] in ('bfloat16', 'float32'), 'invalid head dtype')
     require(type(meta['token']) is int and meta['token'] == winner, 'greedy argmax mismatch')
@@ -86,11 +89,16 @@ def audit(folder, ids, steps=None):
     require(type(n) is int and 1 <= n <= 65536 - len(ids), 'invalid step count')
     source = None
     head_dtype = None  # Legacy receipts do not assert precision.
+    tensor_prefill = None
     if 'source' in summary:
         source = summary.pop('source')
         fields = {'backend', 'checkpoint', 'requested_steps', 'records_sha256'}
-        require(type(source) is dict and source.keys() in (fields, fields | {'head_dtype'}),
+        require(type(source) is dict and source.keys() in (
+                    fields, fields | {'head_dtype'}, fields | {'head_dtype', 'tensor_prefill'}),
                 'invalid provenance')
+        if 'tensor_prefill' in source:
+            tensor_prefill = source['tensor_prefill']
+            require(tensor_prefill is True, 'invalid tensor prefill provenance')
         require(source['backend'] in ('native','reference'), 'invalid backend')
         if 'head_dtype' in source:
             head_dtype = source['head_dtype']
@@ -118,6 +126,7 @@ def audit(folder, ids, steps=None):
                     files.update(hashlib.file_digest(src, 'sha256').digest())
             m, tied = decision(path)
             require(m.get('head_dtype') == head_dtype, 'head dtype differs from receipt')
+            require(m.get('tensor_prefill') is tensor_prefill, 'tensor prefill differs from receipt')
             if source and source['backend'] == 'native':
                 require(m['readout'] == 'cuda', 'native run with non-native readout')
             key = identity(m)
@@ -146,6 +155,8 @@ def audit(folder, ids, steps=None):
     result = dict(steps=n, tied_steps=ties)
     if head_dtype is not None:
         result['head_dtype'] = head_dtype
+    if tensor_prefill:
+        result['tensor_prefill'] = True
     return result
 
 
