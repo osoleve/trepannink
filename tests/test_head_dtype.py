@@ -145,9 +145,11 @@ class PrecisionTest(unittest.TestCase):
             self.assertIs(decoder.call_args.kwargs["mma_attention"], tensor)
 
     def test_tensor_lane_startup(self):
-        for width in (2, 4):
+        for width, shut_off in ((2, False), (4, False), (4, True)):
             argv = ["serve", str(self.root), "--cpu-sampling", "--tensor-prefill",
                     "--nvfp4-prefill", "--lanes", str(width)]
+            if shut_off:
+                argv.append("--no-fork-cache")
             with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()),
                   patch.dict(sys.modules, {"tokenizers": Mock()}),
                   patch.object(serve, "_digest", return_value=serve.RELEASE),
@@ -157,7 +159,8 @@ class PrecisionTest(unittest.TestCase):
                 serve.main()
                 self.assertTrue(decoder.call_args.kwargs["nvfp4_prefill"])
                 self.assertEqual(decoder.call_args.kwargs["row_major_experts"], width == 4)
-                self.assertEqual(continuous.call_args.kwargs, dict(width=width, snapshots=width == 4))
+                self.assertEqual(continuous.call_args.kwargs, dict(
+                    width=width, snapshots=width == 4, fork_cache=width == 4 and not shut_off))
 
     def test_tensor_service_requires_block_prefill(self):
         for options in (["--no-block-prefill"], ["--lanes", "4", "--no-block-prefill"]):

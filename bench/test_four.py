@@ -3,26 +3,48 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
+from bench.four_boundaries import fresh, segments
 from bench.last_note import main
-from bench.report_four import cache_by_branch, compare, compare_live, extra_hits, read_run, timing
+from bench.report_four import (cache_by_branch, compare, compare_builds, compare_live, extra_hits,
+                               read_run, timing)
 
 
 RESULTS = Path(__file__).with_name("results")
 
 
 class FourClients(unittest.TestCase):
+    def test_fresh_replay_of_consumed_reply_and_sibling_prompt(self):
+        calls = [dict(ids=x) for x in ([1, 2, 3], [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7, 8],
+                                       [1, 2, 3, 4, 5, 9, 10])]
+        rows = [dict(case=0, call=i, prompt=len(calls[i]["ids"]), generated=2,
+                     receipt=dict(cached=n)) for i, n in enumerate((0, 4, 5, 5))]
+        parts = segments(rows, rows[3], calls)
+        self.assertEqual(parts, [("prefill", 0, 2), ("decode", 2, 4),
+                                 ("prefill", 4, 5), ("prefill", 5, 6)])
+        decoder = Mock()
+        decoder.step.return_value = (9, b"scores", None)
+        self.assertEqual(fresh(decoder, calls[3]["ids"], parts), b"scores")
+        self.assertEqual(decoder.mock_calls, [
+            call.reset(), call._prefill([1, 2]), call.step(3, predict=False),
+            call.step(4, predict=False), call._prefill([5]), call._prefill([9]), call.step(10)])
+        calls[3]["ids"][0] = 100
+        with self.assertRaisesRegex(ValueError, "ambiguous prefix history"):
+            segments(rows, rows[3], calls)
+
     def test_storage_switch(self):
         with TemporaryDirectory() as tmp:
             fixture = Path(tmp)/"fixture.json"
             fixture.write_text("[]")
-            for flags in ([], ["--tiled-experts"]):
+            for flags in ([], ["--tiled-experts"], ["--no-fork-cache"]):
                 argv = ["replay", str(fixture), "out", "--candidate", "model", *flags]
                 with patch.object(sys, "argv", argv), patch("bench.four_server.run") as run, \
                         patch("bench.last_note.os.umask"):
                     main()
-                    run.assert_called_once_with([], Path("model"), Path("out"), row_major=not flags)
+                    run.assert_called_once_with([], Path("model"), Path("out"),
+                                                row_major="--tiled-experts" not in flags,
+                                                fork_cache="--no-fork-cache" not in flags)
 
     def test_replay(self):
         baseline = RESULTS/"four-vllm.jsonl"
@@ -55,15 +77,32 @@ class FourClients(unittest.TestCase):
                 compare(baseline, p)
 
     def test_live_runs(self):
-        report = compare_live(RESULTS/"four-live-vllm.jsonl", RESULTS/"four-live-rows.jsonl")
-        for arm in report.values():
-            self.assertGreater(arm["tools"], 0)
-            self.assertGreater(arm["generated"], 0)
-            self.assertEqual((arm["replies"], arm["errors"]), (16, 0))
+        for name in ("four-live-rows.jsonl", "four-fork-live.jsonl"):
+            report = compare_live(RESULTS/"four-live-vllm.jsonl", RESULTS/name)
+            for arm in report.values():
+                self.assertGreater(arm["tools"], 0)
+                self.assertGreater(arm["generated"], 0)
+                self.assertEqual((arm["replies"], arm["errors"]), (16, 0))
+
+    def test_reused_parent(self):
+        run = RESULTS/"four-fork.jsonl"
+        self.assertGreater(compare(RESULTS/"four-vllm.jsonl", run)["speedup"], 0)
+        report = compare_builds(RESULTS/"four-rows.jsonl", run)
+        self.assertEqual(report["extra_hits"], 54708)
+        self.assertEqual(report["same_prefix_length"],
+                         dict(requests=134, generated=27144, same_trace=134, same_output=134))
+        self.assertEqual(report["changed_prefix_length"],
+                         dict(requests=22, generated=4178, same_trace=0, same_output=1))
+        probe = json.loads((RESULTS/"four-fork-boundaries.json").read_bytes())
+        self.assertEqual(probe["fixture"], read_run(run)[0]["fixture"])
+        self.assertEqual(probe["pairs"], report["changed_prefix_length"]["requests"])
+        self.assertEqual(probe["matched_first_payloads"], 2*probe["pairs"])
+        self.assertEqual(probe["different_first_payloads"], probe["pairs"])
+        self.assertEqual(probe["bytes_per_payload"], 814056)
 
     def test_recorded_worker_totals(self):
-        for label in ("four", "four-live"):
-            run = RESULTS/(label+"-rows.jsonl")
+        for label in ("four", "four-live", "four-fork", "four-fork-live"):
+            run = RESULTS/(label+(".jsonl" if label.startswith("four-fork") else "-rows.jsonl"))
             with run.open() as f:
                 meta = json.loads(next(f))
             t = json.loads((RESULTS/(label+"-timing.json")).read_bytes())

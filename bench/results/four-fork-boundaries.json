@@ -1,0 +1,7 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "pairs": 22,
+  "different_first_payloads": 22,
+  "matched_first_payloads": 44,
+  "bytes_per_payload": 814056
+}

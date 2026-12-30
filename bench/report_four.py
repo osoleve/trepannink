@@ -57,13 +57,35 @@ def compare(baseline, candidate):
     b, right, fb = read_run(candidate)
     check((a["arm"], b["arm"]) == ("vllm", "candidate") and a["fixture"] == b["fixture"],
           "unexpected comparison")
-    def work(r):
-        return tuple(r[k] for k in ("case", "call", "branch", "prompt", "generated"))
-    check(list(map(work, left)) == list(map(work, right)), "different workloads")
+    matched(left, right)
     return dict(speedup=a["seconds"]/b["seconds"], saved_seconds=a["seconds"]-b["seconds"],
                 four_active_fraction=dict(vllm=fa, candidate=fb),
                 candidate_faster_requests=sum(x["end"]-x["start"] > y["end"]-y["start"]
                                               for x, y in zip(left, right)))
+
+
+def matched(left, right):
+    def work(r):
+        return tuple(r[k] for k in ("case", "call", "branch", "prompt", "generated"))
+    check(list(map(work, left)) == list(map(work, right)), "different workloads")
+
+
+def compare_builds(previous, candidate):
+    """Separate changes in cache boundaries from changes in decode arithmetic."""
+    a, left, _ = read_run(previous)
+    b, right, _ = read_run(candidate)
+    check(a["arm"] == b["arm"] == "candidate" and a["fixture"] == b["fixture"],
+          "expected matched candidates")
+    matched(left, right)
+    groups = {}
+    receipts = [(x["receipt"], y["receipt"]) for x, y in zip(left, right)]
+    for label, same in (("same_prefix_length", True), ("changed_prefix_length", False)):
+        pairs = [(x, y) for x, y in receipts if (x["cached"] == y["cached"]) == same]
+        groups[label] = dict(requests=len(pairs), generated=sum(y["records"] for _, y in pairs),
+                             same_trace=sum(x["sha256"] == y["sha256"] for x, y in pairs),
+                             same_output=sum(x["output"] == y["output"] for x, y in pairs))
+    return dict(speedup=a["seconds"]/b["seconds"], saved_seconds=a["seconds"]-b["seconds"],
+                extra_hits=b["cached"]-a["cached"], **groups)
 
 
 def read_live(path):
@@ -261,6 +283,7 @@ if __name__ == "__main__":
     p = ArgumentParser(description=__doc__)
     p.add_argument("candidate", type=Path)
     p.add_argument("--baseline", type=Path)
+    p.add_argument("--previous", type=Path, help="compare cache boundaries and hashes across builds")
     p.add_argument("--live", action="store_true", help="compare two closed-loop summary files")
     p.add_argument("--fixture", type=Path)
     p.add_argument("--timing", action="store_true", help="summarize local ticks including drain")
@@ -268,6 +291,8 @@ if __name__ == "__main__":
     if args.baseline:
         report = compare_live if args.live else compare
         print(json.dumps(report(args.baseline, args.candidate), indent=2))
+    if args.previous:
+        print(json.dumps(compare_builds(args.previous, args.candidate), indent=2))
     if args.timing:
         t = dict(timing(args.candidate), branches=cache_by_branch(args.candidate))
         if args.candidate.is_dir() or args.fixture:

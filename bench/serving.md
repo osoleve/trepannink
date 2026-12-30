@@ -78,6 +78,11 @@ Ctrl+C. This has no effect on a client still connected to a different port.
   and `--nvfp4-prefill`. Together with `--lanes 4` these select row-major
   expert weights. Tensor prefill changes rounding. See the
   [numerical checks](compute.md) before comparing states across modes.
+* For controlled replays, keep the cache policy fixed. The server and
+  both Last Note candidate drivers accept `--no-fork-cache`. This disables
+  the extra parent checkpoint while retaining prompt checkpoints. Changing
+  where prefill resumes can [change seeded replies](four-forks.md).
+  The server reports `fork_cache` at startup and in observer events.
 * A context up to 65,536 includes both prompt and requested completion.
   Budget memory for a full cache per lane. With four prompt snapshots and
   four parent snapshots, the caches alone need about 3.22 GiB at 8,448

@@ -1,5 +1,8 @@
 # The Last Note at four clients
 
+See the [follow-up on grouped attention and conversation forks](four-forks.md)
+for the newer decoder. This page records the first benchmark at `0ffe3ee`.
+
 Can we beat vLLM when four agents are reading notes, calling tools and
 answering follow-ups on one DGX Spark?
 
@@ -108,7 +111,7 @@ can overlap them, so this doesn't isolate the cost of observability.
   retaining the last initial prompt checkpoint alongside the current one
   would give an exact match. This would cover another 54,708 tokens, taking
   reuse to 86.3% if other hits stayed fixed. This is an offline token
-  count. We haven't timed that cache policy.
+  count. We later [timed the parent checkpoint](four-forks.md).
 
 ### Did the captures survive?
 
@@ -187,6 +190,7 @@ python -m bench.report_four bench/results/four-rows.jsonl --baseline bench/resul
 python -m bench.report_four bench/results/four-live-rows.jsonl --baseline bench/results/four-live-vllm.jsonl --live
 ```
 
+To reproduce the original scheduling and cache behavior, use `0ffe3ee`.
 Running the workload again requires the original Last Note simulator,
 the budget64 study including its token captures, the pinned release model
 and the existing vLLM service on loopback port 8004. Set `PYTHONPATH` to

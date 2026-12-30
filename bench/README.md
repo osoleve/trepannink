@@ -1,7 +1,7 @@
 # Paired speed screen
 
 For multi-turn throughput with four active clients, see
-[The Last Note](four.md). It includes a closed-loop simulation and a
+[The Last Note](four-forks.md). It includes a closed-loop simulation and a
 separate replay with identical prompts and completion budgets.
 
 For the three-pass GB10 prompt experiments, see the

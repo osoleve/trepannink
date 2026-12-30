@@ -10,7 +10,7 @@ Trepannink is a research inference engine for Inkling 2 Mini on NVIDIA GB10.
 C++ and CUDA run the language model. A Python reader gets all three loop
 endpoints and the full score vector for each prediction.
 
-[The Last Note at four clients](bench/four.md) · [Long prompt results and numerical checks](bench/compute.md) · [GB10 roofline](bench/roofline.md) · [What helped prefill](bench/tensor-prefill.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+[The Last Note at four clients](bench/four-forks.md) · [Long prompt results and numerical checks](bench/compute.md) · [GB10 roofline](bench/roofline.md) · [What helped prefill](bench/tensor-prefill.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
 **Research preview.** Hardware checks cover release and TML-d24. See
 [why two candidates tied](bench/numerics.md) for the release precision

@@ -1,0 +1,115 @@
+{
+  "warmup": 5,
+  "timed": 300,
+  "profiled": 15,
+  "cases": [
+    [
+      0,
+      16
+    ],
+    [
+      1,
+      7
+    ],
+    [
+      2,
+      5
+    ],
+    [
+      3,
+      4
+    ]
+  ],
+  "payload_sha256": [
+    "9fe0a8278d9d5ce1f1c8e04252059d9c116ec098d9a9fa4e69f3da66c87f6403",
+    "d57c2fb2b3475ca2b19e970c0d3380907ec0a94420f1b52922ec69c86624e830",
+    "5955398fcfda7b19a828d2d1329af7f99a094118badf946514d8aa5e4ec88a20",
+    "00b64e2b1011bcad996d39956876444b0b69650763f79cd538f176c7f2686bbb"
+  ],
+  "previous": {
+    "step_ms": 51.82990113,
+    "sampling_ms": 0.72517959,
+    "kernel_ns": 816143872,
+    "kernels": {
+      "grouped": {
+        "launches": 1440,
+        "ns": 427641024
+      },
+      "project_inputs": {
+        "launches": 720,
+        "ns": 103748256
+      },
+      "scores": {
+        "launches": 2880,
+        "ns": 62778432
+      },
+      "vector_mix": {
+        "launches": 2880,
+        "ns": 47815232
+      },
+      "many": {
+        "launches": 15,
+        "ns": 46435488
+      },
+      "project_output": {
+        "launches": 720,
+        "ns": 37949920
+      },
+      "prepare": {
+        "launches": 2880,
+        "ns": 18033728
+      },
+      "probabilities": {
+        "launches": 2880,
+        "ns": 6395776
+      },
+      "apply_gate": {
+        "launches": 2880,
+        "ns": 4381920
+      }
+    }
+  },
+  "candidate": {
+    "step_ms": 49.50822609,
+    "sampling_ms": 0.72555303,
+    "kernel_ns": 755915616,
+    "kernels": {
+      "grouped": {
+        "launches": 1440,
+        "ns": 421658112
+      },
+      "project_inputs": {
+        "launches": 720,
+        "ns": 100831104
+      },
+      "many": {
+        "launches": 15,
+        "ns": 46023552
+      },
+      "lane_scores": {
+        "launches": 720,
+        "ns": 44719712
+      },
+      "project_output": {
+        "launches": 720,
+        "ns": 40450432
+      },
+      "vector_mix": {
+        "launches": 720,
+        "ns": 37124064
+      },
+      "prepare": {
+        "launches": 720,
+        "ns": 5784864
+      },
+      "probabilities": {
+        "launches": 720,
+        "ns": 1960032
+      },
+      "apply_gate": {
+        "launches": 720,
+        "ns": 1065024
+      }
+    }
+  }
+}

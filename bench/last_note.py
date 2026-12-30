@@ -98,7 +98,7 @@ def counters(port):
     return out
 
 
-def replay(queue, port, out, arm, build):
+def replay(queue, port, out, arm, build, *, fork_cache=None, row_major=None):
     check(len(queue) >= 4 and len({x["key"] for x in queue}) == len(queue), "need four distinct cases")
     salt = secrets.token_hex(16)
     barrier = threading.Barrier(5, timeout=60)
@@ -163,6 +163,8 @@ def replay(queue, port, out, arm, build):
                    tokens_s=n*1e9/elapsed, median_ms=median(r["end"]-r["start"] for r in results)/1e6)
     if arm == "vllm":
         summary["preemptions"] = delta["num_preemptions_total"]
+    else:
+        summary.update(fork_cache=fork_cache, row_major=row_major)
     print(json.dumps(summary), flush=True)
     with out.open("x") as f:
         for row in [summary, *results]:
@@ -178,11 +180,12 @@ def main():
     p.add_argument("--port", type=int, default=8004)
     p.add_argument("--build")
     p.add_argument("--candidate", type=Path, help="use the release model in this directory")
+    p.add_argument("--no-fork-cache", action="store_true", help="disable parent checkpoints")
     p.add_argument("--tiled-experts", action="store_true", help="use the earlier tiled storage layout")
     p.add_argument("--limit", type=int)
     args = p.parse_args()
-    if args.tiled_experts and (not args.candidate or args.extract):
-        p.error("--tiled-experts requires a candidate replay")
+    if (args.tiled_experts or args.no_fork_cache) and (not args.candidate or args.extract):
+        p.error("storage and cache switches require a candidate replay")
     if args.extract:
         with args.out.open("x") as f:
             json.dump(extract(args.source), f)
@@ -190,7 +193,8 @@ def main():
     queue = json.loads(args.source.read_bytes())[:args.limit]
     if args.candidate:
         from bench.four_server import run
-        return run(queue, args.candidate, args.out, row_major=not args.tiled_experts)
+        return run(queue, args.candidate, args.out, row_major=not args.tiled_experts,
+                   fork_cache=not args.no_fork_cache)
     check(args.build, "provide vLLM build")
     replay(queue, args.port, args.out, "vllm", args.build)
 

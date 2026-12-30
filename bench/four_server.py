@@ -94,7 +94,7 @@ def handler(engine, sampler, tok, folder):
 
 
 @contextmanager
-def candidate(model, folder, capacity=8448, *, row_major=True):
+def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True):
     from tokenizers import Tokenizer
     check(_digest(model/"config.json") == RELEASE, "release checkpoint only")
     tok = Tokenizer.from_file(str(model/"tokenizer.json"))
@@ -104,7 +104,7 @@ def candidate(model, folder, capacity=8448, *, row_major=True):
                   head_dtype="float32", prefill_window=2048, mma_attention=True,
                   nvfp4_prefill=True, row_major_experts=row_major) as decoder, GpuSampler() as sampler):
         lanes = TimedLanes(verify(decoder))
-        with (Continuous(decoder, lanes=lanes, width=4, snapshots=True) as engine,
+        with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache) as engine,
               ThreadingHTTPServer(("127.0.0.1", 0), handler(engine, sampler, tok, folder)) as server):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -117,8 +117,8 @@ def candidate(model, folder, capacity=8448, *, row_major=True):
                     json.dump(lanes.ticks, f)
 
 
-def run(queue, model, out, *, row_major=True):
+def run(queue, model, out, *, row_major=True, fork_cache=True):
     folder = out.with_suffix(".captures")
     build = _digest(Path(__file__).resolve().parents[1]/"native/decode/libtrepannink.so")
-    with candidate(model, folder, row_major=row_major) as port:
-        replay(queue, port, out, "candidate", build)
+    with candidate(model, folder, row_major=row_major, fork_cache=fork_cache) as port:
+        replay(queue, port, out, "candidate", build, fork_cache=fork_cache, row_major=row_major)

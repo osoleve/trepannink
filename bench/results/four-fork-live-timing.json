@@ -1,0 +1,44 @@
+{
+  "fixture": "3c2e4b20bf74857d8c8ad53b58865b4ab34a34bfa309b1e5bfed76d692e007cb",
+  "prefilled": 8199,
+  "prefill_seconds": 18.932778728,
+  "steps_by_width": [
+    1610,
+    755,
+    438,
+    1682
+  ],
+  "seconds_by_width": [
+    41.962097529,
+    27.344989254,
+    19.064962048,
+    86.688934563
+  ],
+  "other_seconds": 3.468675430000019,
+  "branches": {
+    "initial": {
+      "calls": 55,
+      "prompt": 64360,
+      "cached": 58513
+    },
+    "neutral": {
+      "calls": 6,
+      "prompt": 11978,
+      "cached": 11141
+    },
+    "source": {
+      "calls": 4,
+      "prompt": 6799,
+      "cached": 6016
+    },
+    "direct": {
+      "calls": 4,
+      "prompt": 6817,
+      "cached": 6016
+    }
+  },
+  "fork_estimate": {
+    "additional_requests": 0,
+    "additional_tokens": 0
+  }
+}

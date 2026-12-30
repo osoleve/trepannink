@@ -53,7 +53,7 @@ class Continuous:
     """One GPU thread. HTTP consumers drain at most two waiting rows each."""
     continuous = True
 
-    def __init__(self, decoder, *, lanes=None, width=2, snapshots=False):
+    def __init__(self, decoder, *, lanes=None, width=2, snapshots=False, fork_cache=True):
         self.capacity = decoder.capacity
         if lanes is None:
             from .lanes import Lanes
@@ -61,6 +61,7 @@ class Continuous:
         self.lanes = lanes
         self.width = width
         self.snapshots = snapshots
+        self.fork_cache = snapshots and fork_cache
         self.salts = [None] * width
         self.chunk = getattr(decoder, "prefill_window", None) or 32
         self._local = local()
@@ -137,7 +138,9 @@ class Continuous:
                     continue
                 options = [saved[i]]
                 if self.snapshots:
-                    options += [self.lanes.saved(i), self.lanes.saved(i, fork=True)]
+                    options.append(self.lanes.saved(i))
+                if self.fork_cache:
+                    options.append(self.lanes.saved(i, fork=True))
                 for restore, p in enumerate(options):
                     if p and len(p) < len(j.ids) and tuple(j.ids[:len(p)]) == p:
                         hits.append((len(p), -restore, i))
@@ -151,7 +154,7 @@ class Continuous:
                 # The next user message can start a sibling conversation.
                 # Keep the verified common prefix through subsequent turns
                 # without splitting a prefill block or inspecting prose.
-                if (self.snapshots and neg_bank != -2 and _USER in j.ids[length:]
+                if (self.fork_cache and neg_bank != -2 and _USER in j.ids[length:]
                         and _USER in j.ids[:length]):
                     self.lanes.checkpoint(i, fork=True)
             else:

@@ -106,6 +106,17 @@ class SchedulerTest(unittest.TestCase):
                 self.assertEqual(s.cached_tokens, len(parent)-1)
                 self.assertEqual(out[0].token, sum(sibling) % 1000)
 
+        lanes = Four()
+        lanes.resume.set()
+        with Continuous(SimpleNamespace(capacity=128), lanes=lanes, width=4,
+                        snapshots=True, fork_cache=False) as s:
+            list(request(s, 20, parent, 2))
+            list(request(s, 21, parent+[8, 200000, 22, 23], 2))
+            self.assertEqual(s.cached_tokens, len(parent)-1)
+            list(request(s, 22, parent+[8, 200000, 99, 1], 2))
+            self.assertEqual(s.cached_tokens, 0)
+            self.assertFalse(any(lanes.forks))
+
     def test_independent_clients_and_slot_replacement(self):
         lanes = LaneModel()
         barrier = Barrier(4)
