@@ -39,7 +39,8 @@ void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int la
 
 // Optional tensor-core prefill. Matrix products accumulate in a different
 // order from the scalar reference. NVFP4 mode uses a tensor router and
-// accepts row-major weights or tiles prepared by ink_pack_nvfp4.
+// accepts row-major weights or tiles prepared by ink_pack_nvfp4. Only
+// NVFP4 mode accepts a final partial tile (rows not divisible by 32).
 inline constexpr int InkWideRows = 2048;
 inline constexpr size_t InkWideScratch = (128u << 10) * InkWideRows;
 void ink_moe_wide(const std::unordered_map<std::string, void*>& weights, int layer,

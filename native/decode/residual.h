@@ -12,7 +12,8 @@ using InkResidualWeights = std::unordered_map<std::string, void*>;
 // argument, including blocks[rows][4][2304] and previous[rows][2][2304].
 // Tensor mode supplies 64 BF16 scratch elements per row in extra. On
 // sliding layers without previous, Q is also the K and V input for
-// tensor batches of at least 128 rows divisible by 32.
+// tensor batches of at least 128 rows. A partial final tile clamps
+// its inactive inputs but never writes beyond the live rows.
 // Preserve 128-byte aligned work (128 KiB/row) between pre/mid/post.
 // Multi-row post requires disjoint mlp_out and out buffers so earlier
 // input rows remain readable by parallel history taps. Zero postcache (256 KiB)

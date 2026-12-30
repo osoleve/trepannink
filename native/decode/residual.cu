@@ -420,7 +420,7 @@ __device__ __forceinline__ void multiply32(float (&d)[4],uint4 a,uint4 b,uint4 w
                        "r"(i?w.z:w.x),"r"(i?w.w:w.y));
 }
 
-__global__ void compress_gate(const Work* w, const B* weight, int b, int message, B* down) {
+__global__ void compress_gate(const Work* w, const B* weight, int b, int message, B* down, int rows) {
     int lane=threadIdx.x%4, group=threadIdx.x%32/4;
     constexpr int slices=8;
     int warp=threadIdx.x/32;
@@ -428,8 +428,10 @@ __global__ void compress_gate(const Work* w, const B* weight, int b, int message
     float sums[R/8][4]={};
     #pragma unroll
     for(int side=0;side<2;side++) {
-        const B* lo=side ? w[t].message[message].normalized : w[t].branch[b].normalized;
-        const B* hi=side ? w[t+8].message[message].normalized : w[t+8].branch[b].normalized;
+        const Work& a=w[min(t,rows-1)];
+        const Work& c=w[min(t+8,rows-1)];
+        const B* lo=side ? a.message[message].normalized : a.branch[b].normalized;
+        const B* hi=side ? c.message[message].normalized : c.branch[b].normalized;
         #pragma unroll 2
         for(int k=lane*8+32*warp;k<D;k+=32*slices) {
             uint4 a=*reinterpret_cast<const uint4*>(lo+k), c=*reinterpret_cast<const uint4*>(hi+k);
@@ -456,7 +458,8 @@ __global__ void compress_gate(const Work* w, const B* weight, int b, int message
             x+=partial[i][j].x;
             y+=partial[i][j].y;
         }
-        reinterpret_cast<__nv_bfloat162*>(down)[blockIdx.x*16*R/2+j]=__floats2bfloat162_rn(x,y);
+        int at=blockIdx.x*16*R/2+j;
+        if(at<rows*R/2) reinterpret_cast<__nv_bfloat162*>(down)[at]=__floats2bfloat162_rn(x,y);
     }
 }
 
@@ -464,7 +467,7 @@ __global__ void compress_gate(const Work* w, const B* weight, int b, int message
 // Fuse both rank expansions, residual mixing and normalization. Avoid
 // materializing two [rows,2304] FP32 matrices between kernels.
 __global__ __launch_bounds__(576) void expand_gate(const Work* work, int b,int message,
-                                const B* down,const B* forget,const B* gain,B* dst,const B* scale) {
+                                const B* down,const B* forget,const B* gain,B* dst,const B* scale,int rows) {
     constexpr int N=18;
     __shared__ float partial[16][N];
     int lane=threadIdx.x%4, warp=threadIdx.x/32, group=threadIdx.x%32/4;
@@ -475,8 +478,8 @@ __global__ __launch_bounds__(576) void expand_gate(const Work* work, int b,int m
     uint4 a[2], c[2];
     #pragma unroll
     for(int k=0;k<2;k++) {
-        a[k]=*reinterpret_cast<const uint4*>(down+row*R+8*lane+32*k);
-        c[k]=*reinterpret_cast<const uint4*>(down+(row+8)*R+8*lane+32*k);
+        a[k]=*reinterpret_cast<const uint4*>(down+min(row,rows-1)*R+8*lane+32*k);
+        c[k]=*reinterpret_cast<const uint4*>(down+min(row+8,rows-1)*R+8*lane+32*k);
     }
     #pragma unroll
     for(int j=0;j<16;j++) {
@@ -489,7 +492,7 @@ __global__ __launch_bounds__(576) void expand_gate(const Work* work, int b,int m
         }
         #pragma unroll
         for(int i=0;i<2;i++) {
-            const auto& t=work[row+8*i];
+            const auto& t=work[min(row+8*i,rows-1)];
             int off=col+8*j+2*lane;
             auto x=*reinterpret_cast<const float2*>(t.branch[b].x+off);
             auto y=*reinterpret_cast<const float2*>(t.message[message].x+off);
@@ -512,6 +515,7 @@ __global__ __launch_bounds__(576) void expand_gate(const Work* work, int b,int m
     __syncthreads();
     #pragma unroll
     for(int i=0;i<2;i++) {
+        if(row+8*i>=rows) continue;
         float sum=0;
         #pragma unroll
         for(int j=0;j<N;j++) sum+=partial[group+i*8][j];
@@ -532,8 +536,9 @@ void gate_gemm(const Gates& gates, int first, int count, Work* work, Output out,
     for(int b=0;b<count;b++) {
         auto g=gates.branch[b];
         int branch=shared_input ? 0 : b;
-        compress_gate<<<rows/16,256,0,st>>>(work,g.down,branch,first+b,down);
-        expand_gate<<<rows/16,576,0,st>>>(work,branch,first+b,down,g.forget,g.gain,out.y[b],out.scale[b]);
+        int tiles=(rows+15)/16;
+        compress_gate<<<tiles,256,0,st>>>(work,g.down,branch,first+b,down,rows);
+        expand_gate<<<tiles,576,0,st>>>(work,branch,first+b,down,g.forget,g.gain,out.y[b],out.scale[b],rows);
     }
 }
 
@@ -547,7 +552,7 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
         gates.branch[b] = {bf(weights,key+"down_weight"), bf(weights,key+"forget_weight"),
                            bf(weights,key+"gain_weight")};
     }
-    if (extra && rows>=128 && rows%32==0) {
+    if (extra && rows>=128) {
         gate_gemm(gates,first,count,w,out,s,rows,extra,shared_input);
         return;
     }
@@ -609,7 +614,7 @@ void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
     }
     // Sliding layers use one residual query and normalization for Q/K/V.
     // On later passes all three controllers can read the same branch.
-    bool share=!full && extra && rows>=128 && rows%32==0;
+    bool share=!full && extra && rows>=128;
     pre<<<dim3(previous ? 7 : 3,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
                                     (B*)previous, qm, kv, (Work*)work, out, share);
     if (previous) apply_gates(w, p, 0, (Work*)work, out, s, rows, extra, share);

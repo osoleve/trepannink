@@ -36,6 +36,15 @@ def tokenize(messages, tools):
                        chat_template_kwargs=dict(reasoning_effort="none")))["tokens"]
 
 
+def local_tokenizer(model):
+    """Use the release wire format without a resident reference server."""
+    from tokenizers import Tokenizer
+    from trepannink.chat import encode_chat
+    tok = Tokenizer.from_file(str(model / "tokenizer.json"))
+    tok.encode_special_tokens = True
+    return lambda messages, tools: encode_chat(tok, messages, tools, reasoning_effort="none")
+
+
 _advance = engine._advance
 
 
@@ -51,7 +60,9 @@ def advance(case, state, messages, step):
         messages.append(dict(role="system", content=step["system_after"]))
 
 
-def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=False):
+def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=False, local=None,
+         partial_tiles=False):
+    check(local is None or arm == "candidate", "local formatting requires a candidate")
     salt = secrets.token_hex(16)
     gate = Barrier(5, timeout=90)
 
@@ -60,7 +71,7 @@ def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=Fal
         logs = []
 
         def ask(messages, tools, seed):
-            ids = tokenize(messages, tools)
+            ids = (local if local is not None else tokenize)(messages, tools)
             check(ids[-1] == 200010, "unexpected template")
             if not logs:
                 check(ids == item["first"], "initial prompt differs from recorded rollout")
@@ -110,19 +121,22 @@ def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=Fal
     check(len(plan) == 4, "expected four clients")
     with patch.object(engine, "_advance", advance), ThreadPoolExecutor(4) as pool:
         list(pool.map(warm, plan))
-        before = counters(8004)
+        if local is None:
+            before = counters(8004)
         futures = [pool.submit(rollout, x) for x in plan]
         gate.wait()
         rows = [x.result() for x in futures]
-    after = counters(8004)
+    if local is None:
+        after = counters(8004)
     origin = min(r["start"] for r in rows)
     for r in rows:
         r["start"] -= origin
         r["end"] -= origin
     seconds = max(r["end"] for r in rows)/1e9
     total = {k: sum(r[k] for r in rows) for k in ("prompt", "generated", "calls", "tools", "cached")}
-    for key, name in (("prompt_tokens_total", "prompt"), ("generation_tokens_total", "generated")):
-        check(after[key]-before[key] == (total[name] if arm == "vllm" else 0), "unexpected traffic")
+    if local is None:
+        for key, name in (("prompt_tokens_total", "prompt"), ("generation_tokens_total", "generated")):
+            check(after[key]-before[key] == (total[name] if arm == "vllm" else 0), "unexpected traffic")
     if arm == "vllm":
         total["cached"] = after["prefix_cache_hits_total"] - before["prefix_cache_hits_total"]
         for r in rows:
@@ -130,6 +144,10 @@ def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=Fal
     result = dict(arm=arm, fixture=digest(plan), seconds=seconds,
                   tokens_s=total["generated"]/seconds, **total)
     if arm == "candidate":
+        if local is not None:
+            result["standalone"] = True
+        if partial_tiles:
+            result["partial_tiles"] = True
         result["fork_cache"] = fork_cache
         result["direct_trace"] = direct
         result["compact_decode"] = compact
@@ -145,13 +163,17 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument("--standalone", action="store_true",
+                        help="use the local release tokenizer and run without a vLLM service")
     parser.add_argument("--no-fork-cache", action="store_true", help="disable parent checkpoints")
     parser.add_argument("--extract", action="store_true")
     parser.add_argument("--compact-decode", action="store_true", help="pack keys and expert scales for four lanes")
+    parser.add_argument("--partial-tiles", action="store_true", help="keep prompt tails in the wide NVFP4 pass")
     parser.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
     args = parser.parse_args()
-    if (args.no_fork_cache or args.direct_trace or args.compact_decode) and (not args.candidate or args.extract):
-        parser.error("cache and storage switches require a candidate run")
+    if (args.no_fork_cache or args.direct_trace or args.compact_decode or args.standalone or args.partial_tiles) and (
+            not args.candidate or args.extract):
+        parser.error("cache, storage and standalone switches require a candidate run")
     if args.extract:
         with args.out.open("x") as out:
             json.dump(extract(args.source), out)
@@ -162,10 +184,12 @@ def main():
     if args.candidate:
         from bench.four_server import candidate
         ctx = candidate(args.candidate, args.out/"captures", CAP, fork_cache=not args.no_fork_cache,
-                        direct=args.direct_trace, compact=args.compact_decode)
+                        direct=args.direct_trace, compact=args.compact_decode, partial_tiles=args.partial_tiles)
     with ctx as port:
         live(plan, port, args.out, "candidate" if args.candidate else "vllm",
-             fork_cache=bool(args.candidate and not args.no_fork_cache), direct=args.direct_trace, compact=args.compact_decode)
+             fork_cache=bool(args.candidate and not args.no_fork_cache), direct=args.direct_trace,
+             compact=args.compact_decode, local=local_tokenizer(args.candidate) if args.standalone else None,
+             partial_tiles=args.partial_tiles)
 
 
 if __name__ == "__main__":

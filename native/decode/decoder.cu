@@ -145,7 +145,7 @@ struct ink_decoder {
     static constexpr size_t WideResidual=InkWideRows*(128u<<10);
     int lane_pos[4]{}, lane_saved[2][4]{};
     int lanes=0;
-    bool compact=false, encoded[4]{};
+    bool compact=false, encoded[4]{}, partial_tiles=false;
     Memory scale_cache;
     Byte* exceptions=nullptr;
     size_t head_bytes=0;
@@ -255,6 +255,9 @@ struct ink_decoder {
         require(!row_major || nvfp4,"row-major option requires NVFP4");
         require(!nvfp4 || (mma_experts && ink_has_nvfp4()),"NVFP4 prefill unavailable");
         if(mma_experts) max_window=InkWideRows >> ((options>>10)&7);
+        partial_tiles=options & 65536;
+        require(!partial_tiles || (nvfp4 && mma_attention && max_window>InkPromptRows),
+                "partial tiles need wide NVFP4 prefill and tensor attention");
         require(max_window>=InkPromptRows, "invalid prefill window");
         gpu(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
         if(mma_attention && mma_experts && max_window>InkPromptRows) {
@@ -831,13 +834,16 @@ struct ink_decoder {
             if(!wide.p) wide.reserve(WideHeader+WideStates+WideResidual+InkWideScratch);
             destination=wide.p;
             if(n>InkPromptRows) {
-                require(n<=max_window && n%InkPromptRows==0,"invalid wide graph");
+                require(n<=max_window && (n%InkPromptRows==0 || (partial_tiles && !aligned)),
+                        "invalid wide graph");
                 g=aligned ? AlignedGraph+n/64-2 : (!position ? FreshGraph : WideGraph)+n/InkPromptRows-2;
             }
         }
         // Avoid retaining a graph for every (slot, length, fresh) triple.
         // The legacy two-slot small prompt graphs have fixed cache addresses.
-        bool reusable=slot<0 || (lanes==2 && n<=InkPromptRows);
+        // A partial tile cannot use a graph captured for a shorter prompt.
+        bool reusable=(slot<0 || (lanes==2 && n<=InkPromptRows)) &&
+                      (n<=InkPromptRows || n%InkPromptRows==0);
         int host[2*InkWideRows];
         for(int i=0;i<n;++i) { host[i]=ids[i]; host[n+i]=position+i; }
         gpu(cudaMemcpyAsync(destination,host,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
@@ -897,7 +903,7 @@ struct ink_decoder {
         while(count>=3) {
             int n=std::min(count,InkPromptRows);
             if(mma_experts && count>=InkPromptRows)
-                n=std::min(count-count%InkPromptRows,max_window);
+                n=std::min(partial_tiles ? count : count-count%InkPromptRows,max_window);
             block(ids,n,slot);
             gpu(cudaStreamSynchronize(st));
             ids+=n;
@@ -1036,6 +1042,7 @@ extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int cap
 }
 extern "C" void ink_close(ink_decoder *d) { delete d; }
 extern "C" int ink_compact_decode(const ink_decoder *d) { return d && d->compact; }
+extern "C" int ink_partial_tiles(const ink_decoder *d) { return d && d->partial_tiles; }
 extern "C" int ink_lanes_enable(ink_decoder *d) {
     try { require(d,"null decoder"); d->enable_lanes(); return 0; }
     catch(const std::exception& e) { failure=e.what(); return -1; }

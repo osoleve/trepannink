@@ -28,6 +28,9 @@ int ink_nvfp4_prefill(const ink_decoder *);
 /* Option 32768 enables lossless key and scale packing for four lanes.
  * Requires row-major NVFP4 and capacity <= 16384. */
 int ink_compact_decode(const ink_decoder *);
+/* Option 65536 allows a partial last tile in wide NVFP4 prefill.
+ * Changes prefill arithmetic. No padding is committed to the cache. */
+int ink_partial_tiles(const ink_decoder *);
 /* Exclusive mode for two or four independent causal streams. Enable on an idle,
  * reset decoder without a saved prefix. Once enabled use only these lane
  * calls and ink_close. Each array index denotes a fixed physical slot.

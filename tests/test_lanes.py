@@ -26,6 +26,51 @@ def _fake():
 
 
 class LaneTests(unittest.TestCase):
+    def test_partial_tile_options_before_open(self):
+        for wide, nvfp4, mma, partial in ((None, False, False, True), (32, True, True, True),
+                                         (64, True, False, True), (64, False, True, True),
+                                         (64, True, True, 1)):
+            with self.subTest(window=wide, quantized=nvfp4, attention=mma, partial=partial):
+                with self.assertRaisesRegex(ValueError, "partial tiles"):
+                    Decoder("unused", 2048, block_prefill=True, prefill_window=wide,
+                            nvfp4_prefill=nvfp4, mma_attention=mma, partial_tiles=partial)
+
+    @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in wide tail check")
+    def test_partial_tile_device(self):
+        # Alternate aligned and partial shapes which used to share a graph
+        # index. Include a continuation across a wrap in the sliding cache.
+        with Decoder(os.environ["TREPANNINK_FOUR_MODEL"], 2048, head_dtype="float32",
+                     block_prefill=True, release_file_cache=True, prefill_window=1024,
+                     mma_attention=True, nvfp4_prefill=True, row_major_experts=True,
+                     compact_decode=True, partial_tiles=True) as d:
+            ids = [(i*997+23) % 31001 for i in range(2048)]
+            chunks = [(64, 97), (65, 96), (129, 143), (1023, 33), (513, 1024, 510)]
+            ref = []
+            for sizes in chunks:
+                d.reset()
+                start = 0
+                for n in sizes:
+                    d._prefill(ids[start:start+n])
+                    start += n
+                ref.append(d.step(99)[:2])
+            d.reset()
+            lanes = Lanes(d, 4)
+            for i, sizes in enumerate(chunks):
+                slot = i % 4
+                lanes.reset(slot)
+                start = 0
+                for n in sizes:
+                    lanes.prefill(slot, ids[start:start+n], i)
+                    start += n
+                self.assertEqual(lanes.prefix(slot), tuple(ids[:start]))
+                lanes.checkpoint(slot)
+                for req in (i, i+10):
+                    if req != i:
+                        lanes.restore(slot, req)
+                    got = lanes.step({slot: (99, req, 0, True)})[slot]
+                    self.assertEqual((got[0], sha256(got[1]).digest()),
+                                     (ref[i][0], sha256(ref[i][1]).digest()))
+
     def test_compact_options_before_open(self):
         for cap, row_major, compact in ((2048, False, True), (16385, True, True), (2048, True, 1)):
             with self.subTest(cap=cap, mode=compact), self.assertRaisesRegex(ValueError, "compact decode"):

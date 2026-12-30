@@ -593,15 +593,18 @@ __device__ __forceinline__ void tile_mma(float *out, uint4 a0, uint4 a1, Fragmen
 
 // The tensor path can form 16 tokens x 32 experts per warp. Reuse
 // each input fragment across 32 outputs, with FP32 accumulation.
-__global__ void tensor_route(const BF *x,const BF *gate,Work* s) {
+__global__ void tensor_route(const BF *x,const BF *gate,Work* s,int rows) {
     int lane=threadIdx.x%4, group=threadIdx.x%32/4;
     int first=blockIdx.x*32;
     int t=(blockIdx.y*2+threadIdx.x/32)*16+group;
+    // Fill the last MMA tile from an in-bounds input. Only scratch
+    // receives the extra scores. tile_slots dispatches exactly rows*K.
+    const BF *lo=x+min(t,rows-1)*H, *hi=x+min(t+8,rows-1)*H;
     float acc[4][4]={};
     #pragma unroll 2
     for(int k=8*lane;k<H;k+=32) {
-        uint4 a=*reinterpret_cast<const uint4*>(x+t*H+k);
-        uint4 b=*reinterpret_cast<const uint4*>(x+(t+8)*H+k);
+        uint4 a=*reinterpret_cast<const uint4*>(lo+k);
+        uint4 b=*reinterpret_cast<const uint4*>(hi+k);
         #pragma unroll
         for(int j=0;j<4;j++) {
             auto w=reinterpret_cast<const uint4*>(gate+(first+group+8*j)*H+k);
@@ -810,13 +813,14 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
     auto input1 = static_cast<const BF*>(x1);
     auto s = static_cast<Work*>(scratch);
     if constexpr (wide) {
-        if (!n || n > InkWideRows || n%32) throw std::invalid_argument("invalid wide expert batch");
+        static_assert(InkWideRows%32==0);
+        if (!n || n > InkWideRows || (!nvfp4 && n%32)) throw std::invalid_argument("invalid wide expert batch");
         const unsigned count = (n*K)/Tile + E;
         auto work = static_cast<WideBlock*>(scratch);
         const dim3 jobs=projection_grid(count);
-        if(nvfp4) tensor_route<<<dim3(E/32,n/32),64,0,stream>>>(input, gate, s);
+        if(nvfp4) tensor_route<<<dim3(E/32,(n+31)/32),64,0,stream>>>(input, gate, s, n);
         else route_rows<4,8><<<dim3(E/8,n/4), 256, 0, stream>>>(input, gate, s);
-        select_experts<false><<<n/8,256,0,stream>>>(s, bias, a, b);
+        select_experts<false><<<(n+7)/8,256,0,stream>>>(s, bias, a, b);
         tile_slots<<<1,256,0,stream>>>(work,n,count);
 #ifdef INK_SM121
         if(nvfp4 && nv4) {

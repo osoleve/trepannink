@@ -88,7 +88,8 @@ int main() {
     auto buf = upload(std::vector<B>(7*D));
     void *cache, *work;
     check(cudaMalloc(&cache, 256*1024));
-    check(cudaMalloc(&work, 16*1024*1024));
+    constexpr int N = 160;
+    check(cudaMalloc(&work, N*128*1024));
     cudaStream_t s;
     check(cudaStreamCreate(&s));
     for (int layer : {6,11}) for (bool gated : {false,true}) {
@@ -129,7 +130,6 @@ int main() {
     }
     puts("synthetic residual graph: 16 replays passed");
     // Compare varied token-major rows, including both shared four-tap histories.
-    constexpr int N = 128;
     std::vector<int> ids(N);
     for (int i = 0; i < N; ++i) ids[i] = i%3;
     auto tokens = upload(ids);
@@ -214,6 +214,27 @@ int main() {
             printf("tensor gates layer %d field %d relative L2 %.7g\n",layer,field,error);
             if(!(error<.01)) return 1;
         }
+        // The fast branch above filled got for a whole tile. Compare
+        // partial tiles with its prefix and guard every output boundary.
+        for (int n : {128,129,135,136,137,143,145,159}) {
+            check(cudaMemsetAsync(cache,0,saved.size(),s));
+            check(cudaMemsetAsync(rows,0xff,count*sizeof(B),s));
+            ink_embed(w,tokens,rows,s,n);
+            ink_pre(w,layer,blocks,rows,previous,rows+stride,rows+2*stride,rows+3*stride,work,s,n,extra);
+            ink_mid(w,layer,blocks,rows,att,cache,rows+4*stride,work,s,n,nullptr,extra);
+            check(cudaStreamSynchronize(s));
+            check(cudaMemcpy(expected.data(),rows,5*stride*sizeof(B),cudaMemcpyDeviceToHost));
+            for(int f=1;f<=4;f++) {
+                auto a=expected.data()+f*stride;
+                if(std::memcmp(a,got.data()+f*stride,n*D*sizeof(B))) return 1;
+                for(int j=n*D;j<stride;j++) {
+                    unsigned short bits;
+                    std::memcpy(&bits,a+j,sizeof(bits));
+                    if(bits!=0xffff) return 1;
+                }
+            }
+        }
+        puts("Partial tensor gates match active rows and preserve canaries");
     }
     check(cudaDeviceReset());
 }

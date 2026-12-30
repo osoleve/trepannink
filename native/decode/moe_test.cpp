@@ -272,6 +272,25 @@ void test(bool nv4) {
         gpu(cudaGraphDestroy(graph));
     }
     std::printf("Wide MoE worst per-row relative L2 %.9g\n", worst);
+    if (ink_has_nvfp4()) {
+        // Token-independent products must agree with the same rows of
+        // the complete tile. The first unused output is a canary.
+        for (int n : {33, 39, 40, 41, 47, 48, 49, 63, 127, 129, 255, 1023, 2047}) {
+            int full=(n+31)/32*32;
+            gpu(cudaMemcpy(bx,batch.data(),full*H*2,cudaMemcpyHostToDevice));
+            ink_moe_wide(weights,layer,bx,by,wide,stream,full,true);
+            gpu(cudaStreamSynchronize(stream));
+            gpu(cudaMemcpy(serial.data(),by,n*H*2,cudaMemcpyDeviceToHost));
+            gpu(cudaMemsetAsync(by,0xff,full*H*2,stream));
+            ink_moe_wide(weights,layer,bx,by,wide,stream,n,true);
+            gpu(cudaStreamSynchronize(stream));
+            gpu(cudaMemcpy(grouped.data(),by,full*H*2,cudaMemcpyDeviceToHost));
+            if (!std::equal(serial.begin(),serial.begin()+n*H,grouped.begin()) ||
+                !std::all_of(grouped.begin()+n*H,grouped.begin()+full*H,[](BF x){return x==0xffff;}))
+                throw std::runtime_error("partial wide MoE differs or writes inactive rows");
+        }
+        std::puts("Partial router tiles match active rows and preserve canaries");
+    }
     gpu(cudaStreamDestroy(stream));
 }
 }

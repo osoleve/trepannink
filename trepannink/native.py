@@ -71,6 +71,8 @@ def _library():
         lib.ink_nvfp4_prefill.argtypes = [ptr]
     if hasattr(lib, "ink_compact_decode"):
         lib.ink_compact_decode.argtypes = [ptr]
+    if hasattr(lib, "ink_partial_tiles"):
+        lib.ink_partial_tiles.argtypes = [ptr]
     if hasattr(lib, "ink_queue_aligned"):
         lib.ink_queue_aligned.argtypes = [ptr, ptr, integer, u64]
     lib.ink_close.argtypes = [ptr]
@@ -142,7 +144,7 @@ class Decoder:
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
                  release_file_cache=False, head_dtype='bfloat16', prefill_window=None,
                  mma_attention=False, nvfp4_prefill=False, row_major_experts=False,
-                 compact_decode=False):
+                 compact_decode=False, partial_tiles=False):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
@@ -174,10 +176,16 @@ class Decoder:
         if type(compact_decode) is not bool or (compact_decode and (not row_major_experts or capacity > 16384)):
             raise ValueError("compact decode requires row-major experts and capacity <= 16384")
         self.compact_decode = compact_decode
+        if type(partial_tiles) is not bool or (partial_tiles and not (
+                nvfp4_prefill and mma_attention and prefill_window > 32)):
+            raise ValueError("partial tiles require wide NVFP4 prefill and tensor attention")
+        self.partial_tiles = partial_tiles
         self.row_major_experts = row_major_experts
         self.nvfp4_prefill = nvfp4_prefill
         root = Path(path).resolve(strict=True)
         self.lib = _library()
+        if partial_tiles and not hasattr(self.lib, "ink_partial_tiles"):
+            raise RuntimeError("Rebuild native/decode for partial tiles")
         if compact_decode and not hasattr(self.lib, "ink_compact_decode"):
             raise RuntimeError("Rebuild native/decode for compact decode")
         if nvfp4_prefill and not hasattr(self.lib, "ink_nvfp4_prefill"):
@@ -202,10 +210,15 @@ class Decoder:
                 flags |= 16384
             if compact_decode:
                 flags |= 32768
+            if partial_tiles:
+                flags |= 65536
             if release_file_cache:
                 flags |= 64
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
         self._check(not self.handle)
+        if partial_tiles and self.lib.ink_partial_tiles(self.handle) != 1:
+            self.close()
+            raise RuntimeError("native library did not enable partial tiles")
         if compact_decode and self.lib.ink_compact_decode(self.handle) != 1:
             self.close()
             raise RuntimeError("native decoder did not enable compact decode")

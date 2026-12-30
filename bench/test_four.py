@@ -1,4 +1,7 @@
 import json
+from contextlib import redirect_stdout
+from importlib.util import module_from_spec, spec_from_file_location
+from io import StringIO
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -15,6 +18,39 @@ RESULTS = Path(__file__).with_name("results")
 
 
 class FourClients(unittest.TestCase):
+    def test_local_live_formatter_without_reference_service(self):
+        from bench.token_stream import digest
+        # The optional simulator lives outside this repository.
+        spec = spec_from_file_location("local_live", Path(__file__).with_name("live_last_note.py"))
+        sim = module_from_spec(spec)
+        simulator = Mock()
+        with patch.dict(sys.modules, lastnote=simulator):
+            spec.loader.exec_module(sim)
+
+        def run(case, model, ask, seed, **limits):
+            ask([case], [], seed)
+            return dict(id=case, initial=dict(steps=[], status="reply"), branches={})
+
+        simulator.engine.run_case.side_effect = run
+        simulator.bridge.parse.return_value = {}
+        sim.tokenize = sim.counters = Mock(side_effect=AssertionError("contacted reference server"))
+        ids = [3, 200010]
+        plan = [dict(first=ids, key=str(i), case=str(i)) for i in range(4)]
+        local = Mock(return_value=ids)
+        sim.request = Mock(return_value=dict(usage=dict(prompt_tokens=2, completion_tokens=1),
+                           choices=[dict(token_ids=[7], text="x", finish_reason="stop")],
+                           receipt=dict(output=digest([7]), cached=0)))
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            folder = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "requires a candidate"):
+                sim.live(plan, 0, folder, "vllm", local=local)
+            sim.live(plan, 0, folder, "candidate", local=local, partial_tiles=True)
+            with (folder/"summary.jsonl").open() as f:
+                meta = json.loads(next(f))
+            self.assertTrue(meta["standalone"] and meta["partial_tiles"])
+            self.assertEqual((local.call_count, meta["generated"], meta["calls"]), (4, 4, 4))
+            sim.counters.assert_not_called()
+
     def test_fresh_replay_of_consumed_reply_and_sibling_prompt(self):
         calls = [dict(ids=x) for x in ([1, 2, 3], [1, 2, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7, 8],
                                        [1, 2, 3, 4, 5, 9, 10])]
@@ -37,7 +73,9 @@ class FourClients(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             fixture = Path(tmp)/"fixture.json"
             fixture.write_text("[]")
-            for flags in ([], ["--tiled-experts"], ["--no-fork-cache"], ["--direct-trace"]):
+            for flags in ([], ["--tiled-experts"], ["--no-fork-cache"], ["--direct-trace"],
+                          ["--compact-decode"], ["--partial-tiles"],
+                          ["--partial-tiles", "--compact-decode", "--direct-trace"]):
                 argv = ["replay", str(fixture), "out", "--candidate", "model", *flags]
                 with patch.object(sys, "argv", argv), patch("bench.four_server.run") as run, \
                         patch("bench.last_note.os.umask"):
@@ -45,7 +83,9 @@ class FourClients(unittest.TestCase):
                     run.assert_called_once_with([], Path("model"), Path("out"),
                                                 row_major="--tiled-experts" not in flags,
                                                 fork_cache="--no-fork-cache" not in flags,
-                                                direct="--direct-trace" in flags)
+                                                direct="--direct-trace" in flags,
+                                                compact="--compact-decode" in flags,
+                                                partial_tiles="--partial-tiles" in flags)
 
     def test_replay(self):
         baseline = RESULTS/"four-vllm.jsonl"
