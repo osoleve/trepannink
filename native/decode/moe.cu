@@ -408,9 +408,9 @@ __global__ void project(Matrix mat, const BF *x, const BF *x1, Work *s) {
 }
 
 template<bool nv4, bool first, int N, bool packed>
-__device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, const Group &g) {
+__device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, const Group &g,
+                                              int row) {
     constexpr int width = first ? H : M;
-    const int row = blockIdx.y * GroupWarps + threadIdx.x / 32;
     const int r = g.id * H + row;
     int base=packed ? (r/16)*16*width+(r%16)*64 : r*width;
     const Byte *w = mat.weight + base/(nv4 ? 2 : 1);
@@ -438,14 +438,48 @@ __device__ __forceinline__ void grouped_rows(Matrix mat, const BF *x, Work *s, c
 
 template<bool nv4, bool first, bool packed=false>
 __global__ void grouped(Matrix mat, const BF *x, Block *s) {
+    const int row = blockIdx.y * GroupWarps + threadIdx.x / 32;
     for (unsigned index = blockIdx.x; index < s->jobs; index += gridDim.x) {
         const Group g = s->groups[index];
-        if (g.count == 1) grouped_rows<nv4,first,1,packed>(mat, x, s->rows, g);
-        else if (g.count == 2) grouped_rows<nv4,first,2,packed>(mat, x, s->rows, g);
-        else if (g.count == 3) grouped_rows<nv4,first,3,packed>(mat, x, s->rows, g);
-        else if (g.count == 4) grouped_rows<nv4,first,4,packed>(mat, x, s->rows, g);
-        else grouped_rows<nv4,first,5,packed>(mat, x, s->rows, g);
+        if (g.count == 1) grouped_rows<nv4,first,1,packed>(mat, x, s->rows, g, row);
+        else if (g.count == 2) grouped_rows<nv4,first,2,packed>(mat, x, s->rows, g, row);
+        else if (g.count == 3) grouped_rows<nv4,first,3,packed>(mat, x, s->rows, g, row);
+        else if (g.count == 4) grouped_rows<nv4,first,4,packed>(mat, x, s->rows, g, row);
+        else grouped_rows<nv4,first,5,packed>(mat, x, s->rows, g, row);
     }
+}
+
+// With up to four tokens an expert appears at most once per token.
+// Traverse its contiguous output rows before the next expert. A bounded
+// grid walks only the real jobs without a CPU readback of the route count.
+constexpr int LaneWarps = 3;
+static_assert(H % LaneWarps == 0);
+template<bool nv4, bool first>
+__global__ void lane_groups(Matrix mat, const BF *x, Block *s) {
+    constexpr unsigned chunks = H / LaneWarps;
+    for (unsigned job = blockIdx.x; job < s->jobs * chunks; job += gridDim.x) {
+        const Group g = s->groups[job / chunks];
+        int row = (job % chunks) * LaneWarps + threadIdx.x / 32;
+        if (g.count == 1) grouped_rows<nv4,first,1,false>(mat, x, s->rows, g, row);
+        else if (g.count == 2) grouped_rows<nv4,first,2,false>(mat, x, s->rows, g, row);
+        else if (g.count == 3) grouped_rows<nv4,first,3,false>(mat, x, s->rows, g, row);
+        else grouped_rows<nv4,first,4,false>(mat, x, s->rows, g, row);
+    }
+}
+
+template<bool first>
+void launch_groups(Matrix mat, const BF *x, Block *block, unsigned n, bool adaptive,
+                   bool nv4, bool packed, cudaStream_t stream) {
+    if (n <= 4 && !packed) {
+        const unsigned jobs = std::min(n*K*H, 32768u) / LaneWarps;
+        if (nv4) lane_groups<true,first><<<jobs,LaneWarps*32,0,stream>>>(mat,x,block);
+        else lane_groups<false,first><<<jobs,LaneWarps*32,0,stream>>>(mat,x,block);
+        return;
+    }
+    const dim3 jobs(adaptive ? 32 : 48, H/GroupWarps);
+    if (packed) grouped<true,first,true><<<jobs,GroupWarps*32,0,stream>>>(mat,x,block);
+    else if (nv4) grouped<true,first><<<jobs,GroupWarps*32,0,stream>>>(mat,x,block);
+    else grouped<false,first><<<jobs,GroupWarps*32,0,stream>>>(mat,x,block);
 }
 
 // One list for both projections. Slots stay in token-major order in Work,
@@ -758,23 +792,18 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
     if constexpr (batch) {
         auto block = static_cast<Block*>(scratch);
         if (!n || n > InkPromptRows) throw std::invalid_argument("invalid expert batch");
-        const dim3 jobs(adaptive ? 32 : 48, H/GroupWarps);
         const dim3 more(H/(HotWarps*16), n);
         router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
         select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);
         group_slots<<<1, K*n, 0, stream>>>(block, nv4, adaptive);
-        if (packed) grouped<true,true,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
-        else if (nv4) grouped<true,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
-        else grouped<false,true><<<jobs, GroupWarps*32, 0, stream>>>(a, input, block);
+        launch_groups<true>(a,input,block,n,adaptive,nv4,packed,stream);
         if (adaptive) {
             if (packed) hot_tiles<true,true,true><<<more,HotWarps*32,0,stream>>>(a,input,block);
             else if (nv4) hot_tiles<true,true><<<more,HotWarps*32,0,stream>>>(a,input,block);
             else hot_tiles<false,true><<<more,HotWarps*32,0,stream>>>(a,input,block);
         }
         activate<true><<<dim3(M/128,K,n), 128, 0, stream>>>(s);
-        if (packed) grouped<true,false,true><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
-        else if (nv4) grouped<true,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
-        else grouped<false,false><<<jobs, GroupWarps*32, 0, stream>>>(b, input, block);
+        launch_groups<false>(b,input,block,n,adaptive,nv4,packed,stream);
         if (adaptive) {
             if (packed) hot_tiles<true,false,true><<<more,HotWarps*32,0,stream>>>(b,input,block);
             else if (nv4) hot_tiles<true,false><<<more,HotWarps*32,0,stream>>>(b,input,block);
