@@ -8,7 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .engine import Record, ROW_BYTES, VOCAB, WIDTH
+from .engine import Record, ROW_BYTES, VOCAB, WIDTH, row_bytes
+from .output import Ink88591
 from .loop import _SHARD, _verify_checkpoint
 from .sampling import Settings
 
@@ -54,11 +55,22 @@ def _table(f):
     return (_Tensor * len(table))(*table)
 
 
-def _library():
-    lib = C.CDLL(str(Path(__file__).resolve().parents[1]/"native/decode/libtrepannink.so"))
+def library_path(ink_8859_1=False):
+    name = "libtrepannink_ink88591.so" if ink_8859_1 else "libtrepannink.so"
+    return Path(__file__).resolve().parents[1]/"native/decode"/name
+
+
+def _library(ink_8859_1=False):
+    path = library_path(ink_8859_1)
+    if ink_8859_1 and not path.is_file():
+        raise RuntimeError("Build the experimental decoder with make -C native/decode ink-8859-1")
+    lib = C.CDLL(str(path))
     ptr, integer, u64 = C.c_void_p, C.c_int, C.c_uint64
-    lib.ink_open.argtypes = [integer, C.POINTER(_Tensor), C.c_size_t, integer, integer]
-    lib.ink_open.restype = ptr
+    op = lib.ink_open_8859_1 if ink_8859_1 else lib.ink_open
+    op.argtypes = [integer, C.POINTER(_Tensor), C.c_size_t, integer, integer]
+    if ink_8859_1:
+        op.argtypes += [ptr, C.c_size_t]
+    op.restype = ptr
     try:
         lib.ink_fp32_head.argtypes = [ptr]
         lib.ink_queue_prompt.argtypes = [ptr, ptr, integer, u64, integer]
@@ -140,11 +152,14 @@ class Decoder:
     prefill_window = None
     mma_attention = False
 
+    output_map = None
+    row_bytes = ROW_BYTES
+
     def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
                  release_file_cache=False, head_dtype='bfloat16', prefill_window=None,
                  mma_attention=False, nvfp4_prefill=False, row_major_experts=False,
-                 compact_decode=False, partial_tiles=False):
+                 compact_decode=False, partial_tiles=False, ink_8859_1=False):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
@@ -183,7 +198,9 @@ class Decoder:
         self.row_major_experts = row_major_experts
         self.nvfp4_prefill = nvfp4_prefill
         root = Path(path).resolve(strict=True)
-        self.lib = _library()
+        if type(ink_8859_1) is not bool:
+            raise ValueError("expected a boolean INK-8859-1 flag")
+        self.lib = _library(True) if ink_8859_1 else _library()
         if partial_tiles and not hasattr(self.lib, "ink_partial_tiles"):
             raise RuntimeError("Rebuild native/decode for partial tiles")
         if compact_decode and not hasattr(self.lib, "ink_compact_decode"):
@@ -195,6 +212,9 @@ class Decoder:
         if release_file_cache:
             self._check(self.lib.ink_prepare_device())
         _verify_checkpoint(root)
+        if ink_8859_1:
+            self.output_map = Ink88591.from_tokenizer(root / "tokenizer.json")
+            self.row_bytes = row_bytes(self.output_map)
         with (root / _SHARD).open("rb") as f:
             table = _table(f)
             flags = int(bool(graph)) + 2*int(bool(profile)) + 4*int(bool(hf_scales)) + modes[packing]
@@ -214,7 +234,12 @@ class Decoder:
                 flags |= 65536
             if release_file_cache:
                 flags |= 64
-            self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
+            args = (f.fileno(), table, len(table), capacity, flags)
+            if ink_8859_1:
+                ids = self.output_map.ids
+                self.handle = self.lib.ink_open_8859_1(*args, ids.ctypes.data, len(ids))
+            else:
+                self.handle = self.lib.ink_open(*args)
         self._check(not self.handle)
         if partial_tiles and self.lib.ink_partial_tiles(self.handle) != 1:
             self.close()
@@ -232,8 +257,8 @@ class Decoder:
                 and self.lib.ink_tensor_prefill(self.handle) != (prefill_window or 0) + int(mma_attention)):
             self.close()
             raise RuntimeError("native prefill mode mismatch")
-        self._out = C.create_string_buffer(ROW_BYTES)
-        self._two = C.create_string_buffer(2*ROW_BYTES)
+        self._out = C.create_string_buffer(self.row_bytes)
+        self._two = C.create_string_buffer(2*self.row_bytes)
         self._active = False
         self._prefix = None
         self._live = ()
@@ -389,7 +414,7 @@ class Decoder:
         self._check(count < 0)
         if count != 1 + (chosen[0] == guess):
             raise RuntimeError("wrong number of accepted decisions")
-        return [(chosen[i], self._verified(chosen[i], self._two[i*ROW_BYTES:(i+1)*ROW_BYTES]))
+        return [(chosen[i], self._verified(chosen[i], self._two[i*self.row_bytes:(i+1)*self.row_bytes]))
                 for i in range(count)]
 
     def _read_queued(self, request, step):
@@ -403,7 +428,7 @@ class Decoder:
         scores = np.frombuffer(payload, "<f4", offset=3*WIDTH*2)
         vectors = np.frombuffer(payload, "<u2", count=3*WIDTH)
         if (not np.isfinite(scores).all() or ((vectors & 0x7f80) == 0x7f80).any()
-                or token != int(np.argmax(scores))):
+                or (self.output_map.index(token) if self.output_map else token) != int(np.argmax(scores))):
             raise RuntimeError("nonfinite trace or incorrect greedy ID")
         return payload
 
@@ -539,10 +564,12 @@ class Decoder:
                 if settings.temperature:
                     token, retained = (sampler or select)(
                         np.frombuffer(payload, "<f4", offset=3*WIDTH*2), u, settings)
+                    if self.output_map:
+                        token = self.output_map.token(token)
                 if incremental:
                     history.append(token)
                 yield Record(request, i, len(ids)+i-1, prefix.hexdigest(), settings,
-                             seed, u, token, payload, retained, intervention, "cuda")
+                             seed, u, token, payload, retained, intervention, "cuda", self.output_map)
                 if token in stop_ids:
                     break
                 if lookup:

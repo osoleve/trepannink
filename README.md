@@ -8,9 +8,9 @@ happens next. Can we keep that instrument running and still beat vLLM?
 
 Trepannink is a research inference engine for Inkling 2 Mini on NVIDIA GB10.
 C++ and CUDA run the language model. A Python reader gets all three loop
-endpoints and the full score vector for each prediction.
+endpoints and the full score vector for each prediction by default.
 
-[Prompt tails and sampling drift](bench/four-partial.md) · [Lossless cache and scale packing](bench/four-compact.md) · [Four-client expert bandwidth](bench/four-experts.md) · [The Last Note at four clients](bench/four-attention.md) · [Long prompt results and numerical checks](bench/compute.md) · [GB10 roofline](bench/roofline.md) · [What helped prefill](bench/tensor-prefill.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
+[INK-8859-1 and the six-pair comparisons](bench/ink-8859-1.md) · [Prompt tails and sampling drift](bench/four-partial.md) · [Lossless cache and scale packing](bench/four-compact.md) · [Four-client expert bandwidth](bench/four-experts.md) · [The Last Note at four clients](bench/four-attention.md) · [Long prompt results and numerical checks](bench/compute.md) · [GB10 roofline](bench/roofline.md) · [What helped prefill](bench/tensor-prefill.md) · [Matched vLLM timings and validation](bench/release-results.md) · [Native speed comparison](bench/paired-results.md) · [Correctness checks](bench/native-results.md) · [Compare two forks](bench/compare.md) · [How to score a speed claim](bench/README.md)
 
 **Research preview.** Hardware checks cover release and TML-d24. See
 [why two candidates tied](bench/numerics.md) for the release precision
@@ -59,6 +59,22 @@ and finishes with `complete.json` binding the requested limit, backend,
 checkpoint and ordered record hashes. A missing receipt means an incomplete
 capture. The [audit](bench/audit_capture.md) checks greedy decisions offline.
 For serial sampling omit `--pipeline` and add `--temperature 0.65 --top-p 0.95 --seed 77`.
+
+### Try the experimental output vocabulary
+
+[INK-8859-1](bench/ink-8859-1.md) keeps the full input vocabulary and
+computes 104,530 of 200,058 output scores. Sampling normalizes over those
+rows, which can change answers. Use the default for full-vocabulary analysis.
+
+```sh
+make -C native/decode -j4 ink-8859-1
+python -m trepannink /model /tmp/ink-run --backend native --ink-8859-1 --ids 11 22 33 --steps 8
+python -B bench/audit_capture.py /tmp/ink-run --ids 11 22 33 --steps 8
+```
+
+The flag also works with `trepannink.serve`, `bench.last_note` and
+`bench.live_last_note` on the native candidate. Omit the flag for the
+standard build. The reference backend and MTP require the full vocabulary.
 
 ### Choose a speed path
 
@@ -144,13 +160,19 @@ a partially consumed generator before starting a new one.
 | Decision | Token, seed, uniform draw, sampler settings and retained support size |
 | Provenance | Request, step, position, prefix digest, readout and intervention label |
 
-That's **814,056 bytes** of vectors and scores, plus a four-byte token ID and metadata. The last prompt
+The default payload is **814,056 bytes** of vectors and scores, plus a
+four-byte token ID and metadata. INK-8859-1 keeps the same three vectors
+and a shorter score array for a **431,944-byte** payload. Its score index
+maps back to an original token ID via `row.output_map.token(index)`.
+Use `row.score_index(id)` to find a retained token's score. The last prompt
 position produces the first prediction. Each native read checks trace identity,
 finite values and the GPU argmax on CPU. The mapped ring lets the CPU verify a
 completed record while the GPU works on the next one. Queued greedy runs keep
 up to three predictions in flight. Stopping or cancelling drains and discards
 any unused work. Serial sampling uses a NumPy FP64 CDF and stores the actual
 sampled ID. For replay use `trepannink.native.select(scores, row.uniform, row.settings)`.
+Its first return value is a score index. Map it back to a token ID when
+`row.output_map` is present.
 
 The normal stream omits prompt interiors, attention maps and per-expert
 activations. For diagnosis, `d.step(token, debug=True)` returns the greedy

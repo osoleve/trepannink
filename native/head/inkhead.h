@@ -6,11 +6,16 @@
 extern "C" {
 #endif
 
-enum { INK_HEAD_WIDTH = 2304, INK_HEAD_VOCAB = 200058 };
+enum { INK_HEAD_WIDTH = 2304, INK_HEAD_INPUT_VOCAB = 200058 };
+#ifdef INK_8859_1
+enum { INK_HEAD_VOCAB = 104530 };
+#else
+enum { INK_HEAD_VOCAB = INK_HEAD_INPUT_VOCAB };
+#endif
 
 /* All data pointers are contiguous, disjoint, caller-owned CUDA buffers.
- * hidden and weight are 16-byte aligned BF16 [2304] and [200058,2304].
- * logits is FP32 [200058]. sampled_id is a 32-bit device scalar.
+ * hidden and weight are 16-byte aligned BF16 [2304] and [INK_HEAD_VOCAB,2304].
+ * logits is FP32 [INK_HEAD_VOCAB]. sampled_id is a 32-bit device scalar.
  * 0 = enqueued on stream, -1 = invalid argument, positive = CUDA error. */
 int ink_head(const void *hidden, const void *weight, float *logits,
              uint32_t *sampled_id, void *stream);
@@ -52,7 +57,7 @@ int ink_head_exceptions(void *packed, const void *raw, void *dst, size_t bytes,
                         unsigned *counter, unsigned *total, void *stream);
 int ink_head_sparse_lanes(int n, const void *hidden, const void *exceptions, const void *packed,
                           float *logits, uint32_t *ids, int fp32, void *stream);
-/* Use the same selector on a frozen 200058-element FP32 score vector. */
+/* Use the same selector on a frozen INK_HEAD_VOCAB-element FP32 score vector. */
 int ink_greedy(const float *logits, uint32_t *sampled_id, void *stream);
 
 #ifdef __cplusplus

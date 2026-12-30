@@ -12,5 +12,15 @@ moe.o: nvfp4.cuh
 endif
 libtrepannink.so: $(CU:.cu=.o) $(HEADERS)
 	$(NVCC) -arch=$(ARCH) --shared -Xcompiler=-fPIC,-pthread -o $@ $(CU:.cu=.o) -lcublas -Xlinker=-rpath,$(CUDA_LIBDIR)
+# Separate head/decoder objects keep the default ABI and binary independent.
+.PHONY: ink-8859-1
+ink-8859-1: libtrepannink_ink88591.so
+libtrepannink_ink88591.so: decoder_ink.o inkhead_ink.o moe.o attention.o residual.o ../inktrace.o
+	$(NVCC) -arch=$(ARCH) --shared -Xcompiler=-fPIC,-pthread -o $@ $^ -lcublas -Xlinker=-rpath,$(CUDA_LIBDIR)
+decoder_ink.o: decoder.cu $(HEADERS) Makefile
+	$(NVCC) $(FLAGS) -DINK_8859_1 -c $< -o $@
+inkhead_ink.o: ../head/inkhead.cu $(HEADERS) Makefile
+	$(NVCC) $(FLAGS) -DINK_8859_1 -c $< -o $@
+
 %.o: %.cu $(HEADERS) Makefile
 	$(NVCC) $(FLAGS) -c $< -o $@

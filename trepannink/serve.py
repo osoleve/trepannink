@@ -299,6 +299,8 @@ def main():
     p.add_argument("--nvfp4-prefill", action="store_true",
                    help="use NVFP4 activations for wide NVFP4 experts with --tensor-prefill")
     p.add_argument("--observe", type=Path, help="new private JSONL file for decision measurements")
+    p.add_argument("--ink-8859-1", action="store_true",
+                   help="experimental reduced output head, changes sampling and removes omitted logits")
     p.add_argument("--vision", action="store_true")
     p.add_argument("--lanes", type=int, choices=(1, 2, 4), default=1,
                    help="number of simultaneous text decoding slots")
@@ -318,7 +320,7 @@ def main():
     from .gpu_sampling import GpuSampler
     with ExitStack() as stack:
         d = stack.enter_context(Decoder(args.model, args.capacity, packing=args.packing,
-                                        head_dtype=args.head_dtype,
+                                        head_dtype=args.head_dtype, ink_8859_1=args.ink_8859_1,
                                         prefill_window=2048 if args.tensor_prefill else None,
                                         mma_attention=args.tensor_prefill,
                                         nvfp4_prefill=args.nvfp4_prefill,
@@ -339,7 +341,7 @@ def main():
             def observer(row):
                 frame = observe(row)
                 _, scores = row.arrays()
-                top = [float(scores[i]) for i in frame["top5_ids"]]
+                top = [float(scores[row.score_index(i)]) for i in frame["top5_ids"]]
                 frame.update(request=str(row.request), head_dtype=args.head_dtype,
                              tensor_prefill=args.tensor_prefill,
                              nvfp4_prefill=args.nvfp4_prefill, lanes=args.lanes, fork_cache=fork_cache,
@@ -358,7 +360,7 @@ def main():
         print(f"Release ready at http://127.0.0.1:{server.server_port}/v1 "
               f"(head_dtype={args.head_dtype}, tensor_prefill={args.tensor_prefill}, "
               f"nvfp4_prefill={args.nvfp4_prefill}, lanes={args.lanes}, fork_cache={fork_cache}, "
-              f"small_nucleus={args.small_nucleus})",
+              f"small_nucleus={args.small_nucleus}, ink_8859_1={args.ink_8859_1})",
               flush=True)
         try:
             server.serve_forever()

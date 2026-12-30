@@ -7,7 +7,7 @@ import struct
 import time
 import uuid
 
-from trepannink.engine import ROW_BYTES
+from trepannink.engine import row_bytes
 from trepannink.observe import observe
 from trepannink.sampling import Settings
 
@@ -29,7 +29,9 @@ def request_body(ids, count, salt):
 class Reader:
     """Record and reduce every payload before acknowledging the request."""
 
-    def __init__(self, folder, request, ids, *, settings=Settings(0, 1), seed=77, direct=False):
+    def __init__(self, folder, request, ids, *, settings=Settings(0, 1), seed=77, direct=False,
+                 output_map=None):
+        self.output_map = output_map
         self.direct = direct
         self.settings, self.seed = settings, seed
         self.prefix = hashlib.sha256(packed(ids))
@@ -63,7 +65,8 @@ class Reader:
         if (row.request != self.request or row.step != self.count or row.position != self.start+self.count
                 or row.prefix_sha256 != self.prefix.hexdigest() or row.settings != self.settings
                 or row.seed != self.seed or row.intervention != "none" or row.readout != "cuda"
-                or row.retained < 1 or len(row.payload) != ROW_BYTES):
+                or row.retained < 1 or row.output_map is not self.output_map
+                or len(row.payload) != row_bytes(self.output_map)):
             raise ValueError("bad trace metadata")
         frame = observe(row)
         if not self.settings.temperature and (frame["top2_ids"][0] != row.token

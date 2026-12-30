@@ -5,13 +5,13 @@ import os
 import unittest
 from unittest.mock import Mock
 
-from trepannink.engine import VOCAB
+from trepannink.engine import ROW_BYTES, VOCAB
 from trepannink.lanes import Lanes
 from trepannink.native import Decoder
 
 
 def _fake():
-    d = Mock(handle=1, capacity=8, _active=False, _prefix=None)
+    d = Mock(handle=1, capacity=8, _active=False, _prefix=None, row_bytes=ROW_BYTES)
 
     def run(handle, slots):
         for slot in slots:

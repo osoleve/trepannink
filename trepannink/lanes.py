@@ -24,7 +24,7 @@ and may be retried.
 import ctypes as C
 from threading import Lock
 
-from .engine import ROW_BYTES, VOCAB
+from .engine import VOCAB
 
 
 class _Slot(C.Structure):
@@ -52,7 +52,7 @@ class Lanes:
         self._decoder = decoder
         self._lock = Lock()
         self._failed = False
-        self._buffers = [C.create_string_buffer(ROW_BYTES) for _ in range(width)]
+        self._buffers = [C.create_string_buffer(decoder.row_bytes) for _ in range(width)]
         self._ids = [[] for _ in range(width)]
         self._saved = [[()] * width for _ in range(2)]
         self._owner = [None] * width

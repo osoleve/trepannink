@@ -5,6 +5,7 @@ import re
 import numpy as np
 
 from .engine import Record, VOCAB
+from .output import metadata
 
 
 def _arrays(record):
@@ -29,9 +30,9 @@ def _relative(a, b):
 
 
 def observe(record: Record) -> dict:
-    """Summarize one prediction using the full, pre-sampler distribution."""
+    """Summarize the pre-sampler distribution over the active score table."""
     passes, scores = _arrays(record)
-    token = record.token
+    token = record.score_index(record.token)
     chosen = scores[token]
     rank = 1 + np.count_nonzero(scores > chosen) + np.count_nonzero(scores[:token] == chosen)
 
@@ -49,13 +50,18 @@ def observe(record: Record) -> dict:
     with np.errstate(under="ignore"):
         np.exp(shifted, out=shifted)
     logprob -= math.log(shifted.sum())
-    return dict(request=record.request, step=record.step, position=record.position,
-                prefix_sha256=record.prefix_sha256, token=token,
+    frame = dict(request=record.request, step=record.step, position=record.position,
+                prefix_sha256=record.prefix_sha256, token=record.token,
                 top2_ids=ids[:2], margin=peak - float(scores[ids[1]]), top5_ids=ids,
                 chosen_rank=int(rank), chosen_logprob=logprob,
                 pass_rms=np.sqrt(np.mean(passes**2, axis=1)).tolist(),
                 pair_relative_l2=[_relative(passes[i], passes[j])
                                   for i, j in ((0, 1), (0, 2), (1, 2))])
+    if record.output_map:
+        frame.update(metadata())
+        frame["top5_ids"] = [record.output_map.token(i) for i in ids]
+        frame["top2_ids"] = frame["top5_ids"][:2]
+    return frame
 
 
 def compare(left: Record, right: Record) -> dict:

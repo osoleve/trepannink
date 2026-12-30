@@ -7,10 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
-from bench.audit_capture import audit, Invalid
+from bench.audit_capture import audit, Invalid, INK
 
 
 def digest(ids):
@@ -46,6 +47,28 @@ class AuditTest(unittest.TestCase):
             logits[[7+i, 35]] = 1
         np.savez(self.root / f'{i:05d}.npz', passes_bf16=states, logits=logits,
                  meta=json.dumps(meta | changes))
+
+    def test_ink_axis_maps_greedy_winner_and_checks_sidecar(self):
+        ids = np.arange(5, 5+INK["output_rows"], dtype="<u4")
+        table = self.root / "output_ids.i32"
+        table.write_bytes(ids.tobytes())
+        with patch.dict(INK, output_ids_sha256=digest(ids)):
+            for i in range(2):
+                logits = np.zeros(len(ids), '<f4')
+                logits[2+i] = 1
+                self.save(i, logits=logits, **INK)
+            self.finish(**INK)
+            self.assertEqual(audit(self.root, self.ids)["output_rows"], len(ids))
+            table.write_bytes(ids[::-1].tobytes())
+            with self.assertRaisesRegex(Invalid, "table mismatch"):
+                audit(self.root, self.ids)
+            table.write_bytes(ids.tobytes())
+            self.save(1, logits=logits, token=3, **INK)
+            with self.assertRaisesRegex(Invalid, "argmax"):
+                audit(self.root, self.ids)
+            self.save(1, logits=logits)
+            with self.assertRaisesRegex(Invalid, "vocabulary"):
+                audit(self.root, self.ids)
 
     def test_cli(self):
         cmd = [sys.executable, '-B', str(Path(__file__).with_name('audit_capture.py')),

@@ -87,7 +87,7 @@ class FourClients(unittest.TestCase):
             fixture.write_text("[]")
             for flags in ([], ["--tiled-experts"], ["--no-fork-cache"], ["--direct-trace"],
                           ["--compact-decode"], ["--partial-tiles"], ["--small-nucleus"],
-                          ["--partial-tiles", "--compact-decode", "--direct-trace"]):
+                          ["--ink-8859-1"], ["--partial-tiles", "--compact-decode", "--direct-trace"]):
                 argv = ["replay", str(fixture), "out", "--candidate", "model", *flags]
                 with patch.object(sys, "argv", argv), patch("bench.four_server.run") as run, \
                         patch("bench.last_note.os.umask"):
@@ -98,7 +98,8 @@ class FourClients(unittest.TestCase):
                                                 direct="--direct-trace" in flags,
                                                 compact="--compact-decode" in flags,
                                                 partial_tiles="--partial-tiles" in flags,
-                                                small_nucleus="--small-nucleus" in flags)
+                                                small_nucleus="--small-nucleus" in flags,
+                                                ink_8859_1="--ink-8859-1" in flags)
 
     def test_replay(self):
         baseline = RESULTS/"four-vllm.jsonl"

@@ -1,6 +1,7 @@
 # Paired speed screen
 
-For the latest four-client results, see [attention and trace writes](four-attention.md).
+For four-client results, see [the INK-8859-1 and full-head comparisons](ink-8859-1.md)
+and the earlier [attention and trace writes](four-attention.md).
 The [expert bandwidth study](four-experts.md) covers the preceding kernel change.
 For the conversation cache and multi-turn methodology, see
 [The Last Note](four-forks.md). It includes a closed-loop simulation and a

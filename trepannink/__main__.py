@@ -35,12 +35,22 @@ def archive(folder, ids, rows, *, provenance=None):
     output = hashlib.sha256()
     files = hashlib.sha256()
     count = 0
+    output_map = None
     for row in rows:
+        if count == 0:
+            output_map = row.output_map
+            if output_map:
+                output_map.write(folder)
+        elif row.output_map is not output_map:
+            raise ValueError("output vocabulary changed during capture")
         if (row.step != count or row.prefix_sha256 != prefix.hexdigest()
                 or row.position != len(ids) + count - 1 or not 0 <= row.token < VOCAB):
             raise ValueError("invalid decision sequence")
         states, logits = row.arrays()
-        meta = {k: v for k, v in vars(row).items() if k not in ("payload", "settings")}
+        meta = {k: v for k, v in vars(row).items() if k not in ("payload", "settings", "output_map")}
+        if output_map:
+            from .output import metadata
+            meta.update(metadata())
         meta["settings"] = vars(row.settings)
         if provenance and "head_dtype" in provenance:
             meta["head_dtype"] = provenance["head_dtype"]
@@ -65,6 +75,8 @@ def archive(folder, ids, rows, *, provenance=None):
     if not count:
         raise ValueError("empty generation")
     summary = dict(steps=count, output_sha256=output.hexdigest(), final_prefix_sha256=prefix.hexdigest())
+    if output_map:
+        summary.update(metadata())
     if provenance:
         summary["source"] = dict(provenance, records_sha256=files.hexdigest())
     with (folder / "complete.partial").open("x", encoding="utf-8") as f:
@@ -88,6 +100,8 @@ def main():
     mode.add_argument("--pipeline", action="store_true", help="native greedy, three outstanding records")
     mode.add_argument("--lookahead", action="store_true", help="native greedy, verify a repeated suffix in pairs")
     mode.add_argument("--mtp", action="store_true", help="CUDA DSpark proposals verified by native greedy decisions")
+    p.add_argument("--ink-8859-1", action="store_true",
+                   help="experimental restricted native output head, changes the score axis and sampling")
     p.add_argument("--gpu-sampling", action="store_true", help="CUDA sampler for nonzero temperatures")
     p.add_argument("--small-nucleus", action="store_true", help="try a short list before the full CUDA sort")
     p.add_argument("--block-prefill", action="store_true", help="process up to 32 prompt IDs together, including the first prediction")
@@ -101,6 +115,8 @@ def main():
     p.add_argument("--temperature", type=float, default=0.)
     p.add_argument("--top-p", type=float, default=1.)
     args = p.parse_args()
+    if args.ink_8859_1 and (args.backend != "native" or args.mtp):
+        p.error("--ink-8859-1 requires the native decoder without MTP")
     if args.head_dtype and args.backend != "native":
         p.error("--head-dtype requires --backend native")
     if args.nvfp4_prefill and not args.tensor_prefill:
@@ -152,7 +168,7 @@ def main():
                 block_prefill=args.block_prefill, packing=args.packing or "both",
                 prefill_window=2048 if args.tensor_prefill else None, mma_attention=args.tensor_prefill,
                 nvfp4_prefill=args.nvfp4_prefill,
-                head_dtype=source["head_dtype"]))
+                head_dtype=source["head_dtype"], ink_8859_1=args.ink_8859_1))
             if proposer is not None:
                 rows = speculative_generate(decoder, proposer, args.ids, steps=args.steps, seed=args.seed)
             else:

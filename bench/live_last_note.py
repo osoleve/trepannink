@@ -61,7 +61,7 @@ def advance(case, state, messages, step):
 
 
 def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=False, local=None,
-         partial_tiles=False, small_sampler=None):
+         partial_tiles=False, small_sampler=None, ink_8859_1=False):
     check(local is None or arm == "candidate", "local formatting requires a candidate")
     salt = secrets.token_hex(16)
     gate = Barrier(5, timeout=90)
@@ -148,6 +148,9 @@ def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=Fal
             result["standalone"] = True
         if partial_tiles:
             result["partial_tiles"] = True
+        if ink_8859_1:
+            from trepannink.output import metadata
+            result.update(metadata())
         if small_sampler:
             result.update(small_nucleus=True, sampler=small_sampler)
         result["fork_cache"] = fork_cache
@@ -173,7 +176,10 @@ def main():
     parser.add_argument("--partial-tiles", action="store_true", help="keep prompt tails in the wide NVFP4 pass")
     parser.add_argument("--small-nucleus", action="store_true", help="try a short list before sorting all scores")
     parser.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
+    parser.add_argument("--ink-8859-1", action="store_true", help="experimental 104,530-row output head")
     args = parser.parse_args()
+    if args.ink_8859_1 and (not args.candidate or args.extract):
+        parser.error("--ink-8859-1 requires a candidate run")
     if (args.no_fork_cache or args.direct_trace or args.compact_decode or args.standalone
             or args.partial_tiles or args.small_nucleus) and (not args.candidate or args.extract):
         parser.error("candidate switches require a candidate run")
@@ -191,12 +197,12 @@ def main():
             sampler = sampler_digest()
         ctx = candidate(args.candidate, args.out/"captures", CAP, fork_cache=not args.no_fork_cache,
                         direct=args.direct_trace, compact=args.compact_decode, partial_tiles=args.partial_tiles,
-                        small_nucleus=args.small_nucleus)
+                        small_nucleus=args.small_nucleus, ink_8859_1=args.ink_8859_1)
     with ctx as port:
         live(plan, port, args.out, "candidate" if args.candidate else "vllm",
              fork_cache=bool(args.candidate and not args.no_fork_cache), direct=args.direct_trace,
              compact=args.compact_decode, local=local_tokenizer(args.candidate) if args.standalone else None,
-             partial_tiles=args.partial_tiles, small_sampler=sampler)
+             partial_tiles=args.partial_tiles, small_sampler=sampler, ink_8859_1=args.ink_8859_1)
 
 
 if __name__ == "__main__":

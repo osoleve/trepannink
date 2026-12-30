@@ -8,12 +8,17 @@ import random
 import struct
 import time
 
+from .output import Ink88591
 from .sampling import Settings, distribution
 
 VOCAB = 200058
 WIDTH = 2304
 LAYERS = 3
 ROW_BYTES = LAYERS * WIDTH * 2 + VOCAB * 4
+
+
+def row_bytes(output_map):
+    return ROW_BYTES if output_map is None else LAYERS*WIDTH*2 + 4*len(output_map.ids)
 
 
 @dataclass(frozen=True)
@@ -30,11 +35,15 @@ class Record:
     retained: int
     intervention: str
     readout: str = "eager"
+    output_map: Ink88591 | None = None
+
+    def score_index(self, token):
+        return token if self.output_map is None else self.output_map.index(token)
 
     def arrays(self):
         """Non-owning views of this immutable row. BF16 stored as raw bits."""
         import numpy as np
-        if len(self.payload) != ROW_BYTES:
+        if len(self.payload) != row_bytes(self.output_map):
             raise ValueError("wrong payload size")
         return (np.frombuffer(self.payload, "<u2", count=LAYERS*WIDTH).reshape(LAYERS,WIDTH),
                 np.frombuffer(self.payload, "<f4", offset=2*LAYERS*WIDTH))

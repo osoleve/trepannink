@@ -99,7 +99,7 @@ def counters(port):
 
 
 def replay(queue, port, out, arm, build, *, fork_cache=None, row_major=None, direct=False, compact=False,
-           partial_tiles=False, small_sampler=None):
+           partial_tiles=False, small_sampler=None, ink_8859_1=False):
     check(len(queue) >= 4 and len({x["key"] for x in queue}) == len(queue), "need four distinct cases")
     salt = secrets.token_hex(16)
     barrier = threading.Barrier(5, timeout=60)
@@ -168,6 +168,9 @@ def replay(queue, port, out, arm, build, *, fork_cache=None, row_major=None, dir
         summary.update(fork_cache=fork_cache, row_major=row_major, direct_trace=direct, compact_decode=compact)
         if partial_tiles:
             summary["partial_tiles"] = True
+        if ink_8859_1:
+            from trepannink.output import metadata
+            summary.update(metadata())
         if small_sampler:
             summary.update(small_nucleus=True, sampler=small_sampler)
     print(json.dumps(summary), flush=True)
@@ -192,7 +195,10 @@ def main():
     p.add_argument("--partial-tiles", action="store_true", help="keep prompt tails in the wide NVFP4 pass")
     p.add_argument("--small-nucleus", action="store_true", help="try a short list before sorting all scores")
     p.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
+    p.add_argument("--ink-8859-1", action="store_true", help="experimental 104,530-row output head")
     args = p.parse_args()
+    if args.ink_8859_1 and (not args.candidate or args.extract):
+        p.error("--ink-8859-1 requires a candidate run")
     if args.tiled_experts and args.compact_decode:
         p.error("compact decode requires row-major experts")
     if (args.tiled_experts or args.no_fork_cache or args.direct_trace or args.compact_decode
@@ -207,7 +213,8 @@ def main():
         from bench.four_server import run
         return run(queue, args.candidate, args.out, row_major=not args.tiled_experts,
                    fork_cache=not args.no_fork_cache, direct=args.direct_trace, compact=args.compact_decode,
-                   partial_tiles=args.partial_tiles, small_nucleus=args.small_nucleus)
+                   partial_tiles=args.partial_tiles, small_nucleus=args.small_nucleus,
+                   ink_8859_1=args.ink_8859_1)
     check(args.build, "provide vLLM build")
     replay(queue, args.port, args.out, "vllm", args.build)
 

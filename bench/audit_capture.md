@@ -9,8 +9,14 @@ python -B -m unittest discover -s bench
 ```
 
 IDs are visible in shell history and process arguments. Use an isolated host.
-Success (0) prints only JSON counts: `steps` and `tied_steps` (multiple exact
-maxima). Failure (1) reports the reason on stderr; usage errors exit 2.
+Success (0) prints JSON with `steps`, `tied_steps` (multiple exact maxima)
+and any supported precision and output vocabulary markers. Failure (1)
+reports the reason on stderr. Usage errors exit 2.
+
+For [INK-8859-1](ink-8859-1.md), the auditor checks the pinned digest and
+length of `output_ids.i32`, validates the vocabulary fields in each NPZ,
+and maps the first maximum back to the original token ID before checking
+feedback and hashes. The check covers all 104,530 retained scores.
 
 The audit reads one current `archive` decision at a time (stored NPZ, NPY
 1.0, scalar Unicode JSON, no pickle). It checks all three BF16 endpoints as

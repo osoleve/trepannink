@@ -23,6 +23,7 @@ class _Job:
     sampler: object
     ignore_eos: bool = False
     salt: str = ""
+    output_map: object = None
     cached: int = 0
     consumed: int = 0
     step: int = 0
@@ -40,9 +41,11 @@ class _Job:
         if self.settings.temperature:
             scores = np.frombuffer(payload, "<f4", offset=3*WIDTH*2)
             token, retained = (self.sampler or select)(scores, u, self.settings)
+            if self.output_map:
+                token = self.output_map.token(token)
         record = Record(self.request, self.step, len(self.ids)+self.step-1,
                         self.prefix.hexdigest(), self.settings, self.seed, u,
-                        token, payload, retained, "none", "cuda")
+                        token, payload, retained, "none", "cuda", self.output_map)
         self.step += 1
         self.token = token
         self.prefix.update(struct.pack("<I", token))
@@ -55,6 +58,7 @@ class Continuous:
 
     def __init__(self, decoder, *, lanes=None, width=2, snapshots=False, fork_cache=True):
         self.capacity = decoder.capacity
+        self.output_map = getattr(decoder, 'output_map', None)
         if lanes is None:
             from .lanes import Lanes
             lanes = Lanes(decoder, width)
@@ -91,7 +95,8 @@ class Continuous:
         if (image_embeddings is not None or not ids or len(ids)+steps > self.capacity
                 or steps < 1 or any(type(x) is not int or not 0 <= x < VOCAB for x in ids)):
             raise ValueError("bad text request")
-        job = _Job(list(ids), steps, settings, seed, request, sampler, ignore_eos, cache_salt)
+        job = _Job(list(ids), steps, settings, seed, request, sampler, ignore_eos, cache_salt,
+                   output_map=self.output_map)
         with self.cv:
             if self.closing or self.error:
                 raise RuntimeError("worker unavailable")

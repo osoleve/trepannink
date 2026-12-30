@@ -19,7 +19,7 @@
 
 namespace {
 using Byte = unsigned char;
-constexpr size_t H = 2304, V = 200058, Row = H*2, Payload = 3*Row+4*V;
+constexpr size_t H = 2304, V = INK_HEAD_VOCAB, Row = H*2, Payload = 3*Row+4*V;
 constexpr size_t Debug = 338*Row, MiB = 1<<20, Post = 256<<10;
 constexpr size_t RouteSize = 576, Routes = 48*RouteSize;
 // Three prior BF16 rows for each residual convolution, plus K/V history.
@@ -40,9 +40,11 @@ static_assert(logical(41)==17 && logical(47)==23);
 struct Input { int token, position, pass; };
 // Runs after the previous publication on the same stream. Kernel arguments
 // are copied at launch, so no asynchronous host staging buffer is needed.
-__global__ void next_input(Input *in, int token, int position, const uint32_t *id) {
+__global__ void next_input(Input *in, int token, int position, const uint32_t *id,
+                           const uint32_t *output_ids=nullptr) {
     if(token == -1) {
-        in->token = static_cast<int>(*id);
+        if constexpr (V == INK_HEAD_INPUT_VOCAB) in->token = static_cast<int>(*id);
+        else in->token = static_cast<int>(output_ids[*id]);
         ++in->position;
     } else {
         in->token = token;
@@ -150,6 +152,17 @@ struct ink_decoder {
     Byte* exceptions=nullptr;
     size_t head_bytes=0;
     Memory more_cache[2], lane_prefix[2][4], batch_output;
+    std::vector<uint32_t> output_ids;
+    Memory device_ids;
+    // Bind the output map before loading, packing or capturing any graphs.
+    void restrict_head(const uint32_t *ids, size_t count) {
+        require(ids && count==V, "invalid output map length");
+        for(size_t i=0;i<count;++i)
+            require(ids[i]<INK_HEAD_INPUT_VOCAB && (!i || ids[i]>ids[i-1]),"unordered output IDs");
+        output_ids.assign(ids,ids+count);
+        device_ids.reserve(V*sizeof(uint32_t));
+        gpu(cudaMemcpy(device_ids.p,ids,V*sizeof(uint32_t),cudaMemcpyHostToDevice));
+    }
     Byte* lane_cache(int slot) {
         return slot==0 ? cache.p : slot==1 ? second_cache.p : more_cache[slot-2].p;
     }
@@ -212,14 +225,39 @@ struct ink_decoder {
         for(size_t i=0;i<n;++i) {
             const auto& t=table[i];
             require(weights.emplace(t.key,dst).second, "duplicate tensor");
+            // Keep the original allocation for compact expert-scale reuse.
+            // Only the output matrix is filtered. Gather whole rows in the
+            // bounded host staging buffer, preserving ascending token ID.
+            const bool reduce=V!=INK_HEAD_INPUT_VOCAB && !strcmp(t.key,"model.llm.unembed.weight");
+            if(reduce) require(t.bytes>=INK_HEAD_INPUT_VOCAB*Row && !(t.bytes%Row),"short output matrix");
+            const size_t batch=reduce ? (staging.size()/Row)*Row : staging.size();
+            size_t next=0;
             for(size_t j=0;j<t.bytes;) {
-                size_t count=std::min<size_t>(staging.size(),t.bytes-j);
+                size_t count=std::min<size_t>(batch,t.bytes-j);
                 auto got=pread(fd, staging.data(), count, t.offset+j);
                 if(got<0 && errno==EINTR) continue;
                 require(got>0,"incomplete checkpoint");
-                gpu(cudaMemcpy(dst+j,staging.data(),got,cudaMemcpyHostToDevice));
-                j+=got;
+                if(reduce) {
+                    for(size_t read=got;read<count;) {
+                        auto more=pread(fd,staging.data()+read,count-read,t.offset+j+read);
+                        if(more<0 && errno==EINTR) continue;
+                        require(more>0,"incomplete output matrix");
+                        read+=more;
+                    }
+                    size_t first=next;
+                    while(next<V && output_ids[next]*Row<j+count) {
+                        std::memmove(staging.data()+(next-first)*Row,
+                                     staging.data()+(output_ids[next]*Row-j),Row);
+                        ++next;
+                    }
+                    if(next>first) gpu(cudaMemcpy(dst+first*Row,staging.data(),(next-first)*Row,cudaMemcpyHostToDevice));
+                    j+=count;
+                } else {
+                    gpu(cudaMemcpy(dst+j,staging.data(),got,cudaMemcpyHostToDevice));
+                    j+=got;
+                }
             }
+            require(!reduce || next==V,"missing output rows");
             dst+=align_up(t.bytes);
         }
         // Pageable uploads can return before the last DMA completes. The
@@ -432,7 +470,7 @@ struct ink_decoder {
         for(int i=0;i<2;++i) {
             auto& item=slots[i];
             if(item.token==-1 && !item.record) continue;
-            require(item.token>=0 && item.token<int(V) && lane_pos[i]<cap, "invalid lane input");
+            require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap, "invalid lane input");
             mask|=1<<i;
             host[count++]={item.token,lane_pos[i],0};
             predict |= item.record!=nullptr;
@@ -612,7 +650,7 @@ struct ink_decoder {
                 && got.mask==INK_ALL && got.bytes==Payload && got.vocab==V && got.sampled_id<V;
         if(valid) {
             std::memcpy(record,got.payload,Payload);
-            *chosen=got.sampled_id;
+            *chosen=output_ids.empty() ? got.sampled_id : output_ids[got.sampled_id];
         }
         ring_ok(ink_release(ring,got.sequence));
         ++consumed;
@@ -647,8 +685,8 @@ struct ink_decoder {
         if(chain) {
             require(token==-1 && request==last_request && last_step!=UINT64_MAX &&
                     step==last_step+1,"expected consecutive greedy feedback");
-        } else require(token>=0 && token<int(V),"expected explicit first token");
-        next_input<<<1,1,0,st>>>(in,token,pos,id);
+        } else require(token>=0 && token<int(INK_HEAD_INPUT_VOCAB),"expected explicit first token");
+        next_input<<<1,1,0,st>>>(in,token,pos,id,reinterpret_cast<const uint32_t*>(device_ids.p));
         gpu(cudaGetLastError());
         if(graphs[1]) gpu(cudaGraphLaunch(graphs[1],st));
         else forward(true,false);
@@ -789,7 +827,7 @@ struct ink_decoder {
         for(int i=0;i<4;++i) {
             auto& item=slots[i];
             if(item.token==-1 && !item.record) continue;
-            require(item.token>=0 && item.token<int(V) && lane_pos[i]<cap,"invalid lane input");
+            require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap,"invalid lane input");
             for(int j=0;j<i;++j) require(!item.record || item.record!=slots[j].record,"aliased outputs");
             mask |= 1<<i;
             host[n++]=item.token;
@@ -866,7 +904,7 @@ struct ink_decoder {
                 "prompt prediction unavailable");
         require(ids && count>=2 && count<=max_window && count<=cap-pos &&
                 (count<=InkPromptRows || count%InkPromptRows==0),"invalid prediction block");
-        for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(V),"invalid prompt token");
+        for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(INK_HEAD_INPUT_VOCAB),"invalid prompt token");
         tap_count=0;
         if(aligned) require(blas && !pos && count>=128 && count%64==0,"invalid aligned prompt");
         if(snapshot || aligned) {
@@ -902,7 +940,7 @@ struct ink_decoder {
         require(lanes ? (slot>=0 && slot<lanes) : slot==-1,"wrong prefill mode");
         int& position=lanes ? lane_pos[slot] : pos;
         require(ids && count>0 && count<=cap-position,"invalid prompt length");
-        for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(V),"invalid prompt token");
+        for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(INK_HEAD_INPUT_VOCAB),"invalid prompt token");
         if (slot>=0) key_format(slot,false);
         while(count>=3) {
             int n=std::min(count,InkPromptRows);
@@ -947,7 +985,7 @@ struct ink_decoder {
 
     int pair(int a, int b, uint64_t request, uint64_t step, void *records, uint32_t *tokens) {
         require(!lanes && !chain && !edit && !has_embedding && !failed && pos+1<cap,"paired step unavailable");
-        require(a>=0 && b>=0 && a<int(V) && b<int(V),"invalid paired input");
+        require(a>=0 && b>=0 && a<int(INK_HEAD_INPUT_VOCAB) && b<int(INK_HEAD_INPUT_VOCAB),"invalid paired input");
         const bool predict=records!=nullptr;
         require(predict==(tokens!=nullptr) && step!=UINT64_MAX,"invalid paired outputs");
         Input host[]={{a,pos,0},{b,pos+1,0}};
@@ -988,7 +1026,7 @@ struct ink_decoder {
               void *debug, const void *oracle, void *routes=nullptr,
               const void *patches=nullptr, uint64_t patch_mask=0) {
         require(!lanes && !chain,"serial stepping unavailable");
-        require(!failed && pos < cap && token>=0 && token<int(V), "invalid token or position");
+        require(!failed && pos < cap && token>=0 && token<int(INK_HEAD_INPUT_VOCAB), "invalid token or position");
         require((record==nullptr)==(chosen==nullptr), "incomplete output buffers");
         require(!oracle || (!edit && !has_embedding), "isolated replay cannot be steered");
         require((patches!=nullptr)==(patch_mask!=0) && !(patch_mask>>48) &&
@@ -1026,7 +1064,12 @@ extern "C" int ink_prepare_device() {
     try { gpu(cudaSetDevice(0)); return 0; }
     catch(const std::exception& e) { failure=e.what(); return -1; }
 }
+#ifdef INK_8859_1
+extern "C" ink_decoder *ink_open_8859_1(int fd,const ink_tensor *table,size_t n,int capacity,
+                                       int graph,const uint32_t *ids,size_t count) {
+#else
 extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int capacity,int graph) {
+#endif
     try {
         auto d=std::make_unique<ink_decoder>();
         cudaDeviceProp p{};
@@ -1038,6 +1081,9 @@ extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int cap
         // the pages CUDA needs to allocate the model and packed matrices.
         // Only advise on the caller's file, never the system page cache.
         if(graph & 64) posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
+#ifdef INK_8859_1
+        d->restrict_head(ids,count);
+#endif
         d->load(fd,table,n);
         if(graph & 64) posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
         d->init(capacity,graph);

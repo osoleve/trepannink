@@ -32,6 +32,8 @@ def generate(decoder, proposer, ids, *, steps, seed=77, request=0, stop_ids=STOP
     guess leaves exactly one committed input. A second target decision is
     always authoritative even if it invalidates the remaining proposals.
     """
+    if getattr(decoder, "output_map", None) is not None:
+        raise ValueError("MTP requires a full-vocabulary target")
     ids = list(ids)
     if decoder._active:
         raise RuntimeError("finish or close the previous trajectory")

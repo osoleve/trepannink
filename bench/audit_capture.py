@@ -12,6 +12,9 @@ import zipfile
 import numpy as np
 
 VOCAB = 200058
+# Independent constants so an accidental producer change cannot bless its own map.
+INK = dict(output_vocabulary="INK-8859-1", output_rows=104530,
+           output_ids_sha256="c7b2e480f7b471ca35d1787da208fef55041060da36ff0f55de6c10e5773105f")
 FIELDS = set('request step position prefix_sha256 settings seed uniform token retained intervention readout'.split())
 
 
@@ -45,13 +48,20 @@ def array(z, name, shape, dtype):
     return np.frombuffer(data.read(), dtype=dt).reshape(shape)
 
 
-def decision(path):
+def check_axis(meta):
+    require(type(meta) is dict and all(meta.pop(k, None) == v for k, v in INK.items()),
+            'invalid output vocabulary')
+
+
+def decision(path, axis=None):
     with zipfile.ZipFile(path) as z:
         require(sorted(z.namelist()) == ['logits.npy', 'meta.npy', 'passes_bf16.npy'],
                 'unexpected NPZ members')
         meta = json.loads(array(z, 'meta', (), None).item(), object_pairs_hook=unique)
         states = array(z, 'passes_bf16', (3, 2304), '<u2')
-        logits = array(z, 'logits', (VOCAB,), '<f4')
+        if axis is not None:
+            check_axis(meta)
+        logits = array(z, 'logits', (len(axis) if axis is not None else VOCAB,), '<f4')
     require(not np.any((states & 0x7f80) == 0x7f80), 'nonfinite BF16')
     require(np.isfinite(logits).all(), 'nonfinite logits')
     winner = int(np.argmax(logits))
@@ -64,7 +74,8 @@ def decision(path):
         require(meta['tensor_prefill'] is True, 'invalid tensor prefill marker')
     if 'head_dtype' in meta:
         require(meta['head_dtype'] in ('bfloat16', 'float32'), 'invalid head dtype')
-    require(type(meta['token']) is int and meta['token'] == winner, 'greedy argmax mismatch')
+    token = winner if axis is None else int(axis[winner])
+    require(type(meta['token']) is int and meta['token'] == token, 'greedy argmax mismatch')
     return meta, int(np.count_nonzero(logits == logits[winner]) > 1)
 
 
@@ -90,6 +101,15 @@ def audit(folder, ids, steps=None):
     summary = json.loads(receipt.read_text(encoding='utf-8'), object_pairs_hook=unique)
     n = summary.get('steps') if type(summary) is dict else None
     require(type(n) is int and 1 <= n <= 65536 - len(ids), 'invalid step count')
+    axis = None
+    if not INK.keys().isdisjoint(summary):
+        check_axis(summary)
+        table = folder / 'output_ids.i32'
+        require(table.is_file() and not table.is_symlink() and table.stat().st_size == INK['output_rows']*4,
+                'missing or invalid output ID table')
+        data = table.read_bytes()
+        require(hashlib.sha256(data).hexdigest() == INK['output_ids_sha256'], 'output ID table mismatch')
+        axis = np.frombuffer(data, '<u4')
     source = None
     head_dtype = None  # Legacy receipts do not assert precision.
     tensor_prefill = None
@@ -119,7 +139,7 @@ def audit(folder, ids, steps=None):
         steps = source['requested_steps']
     if steps is not None:
         require(n <= steps <= 65536 - len(ids), 'invalid requested limit or excess rows')
-    require(sum(1 for _ in folder.iterdir()) == n + 1, 'missing, extra or partial files')
+    require(sum(1 for _ in folder.iterdir()) == n + 1 + (axis is not None), 'missing, extra or partial files')
     prefix = hashlib.sha256(struct.pack(f'<{len(ids)}I', *ids))
     output = hashlib.sha256()
     files = hashlib.sha256()
@@ -132,7 +152,8 @@ def audit(folder, ids, steps=None):
             if source:
                 with path.open('rb') as src:
                     files.update(hashlib.file_digest(src, 'sha256').digest())
-            m, tied = decision(path)
+            m, tied = decision(path, axis)
+            require(axis is None or m['readout'] == 'cuda', 'invalid INK-8859-1 readout')
             require(m.get('head_dtype') == head_dtype, 'head dtype differs from receipt')
             require(m.get('tensor_prefill') is tensor_prefill, 'tensor prefill differs from receipt')
             require(m.get('nvfp4_prefill') is nvfp4_prefill, 'NVFP4 prefill differs from receipt')
@@ -162,6 +183,8 @@ def audit(folder, ids, steps=None):
     require(summary == dict(steps=n, output_sha256=output.hexdigest(),
                             final_prefix_sha256=prefix.hexdigest()), 'completion receipt mismatch')
     result = dict(steps=n, tied_steps=ties)
+    if axis is not None:
+        result.update(INK)
     if head_dtype is not None:
         result['head_dtype'] = head_dtype
     if tensor_prefill:

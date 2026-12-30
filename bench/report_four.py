@@ -9,9 +9,18 @@ import struct
 
 from bench.last_note import SETTINGS, check, digest
 from bench.token_stream import packed
-from trepannink.engine import Record, ROW_BYTES, VOCAB
+from trepannink.engine import Record, ROW_BYTES, VOCAB, row_bytes
+from trepannink.output import Ink88591, ROWS, SIDECAR, metadata
 from trepannink.observe import observe
 from trepannink.sampling import Settings
+
+
+def _reduced(row):
+    expected = metadata()
+    if not expected.keys().isdisjoint(row):
+        check(all(row.get(k) == v for k, v in expected.items()), "invalid output vocabulary")
+        return True
+    return False
 
 
 def read_run(path):
@@ -46,8 +55,11 @@ def read_run(path):
         receipts = [r["receipt"] for r in rows]
         check(len({r["request"] for r in receipts}) == len(rows), "reused receipt")
         check(sum(r["cached"] for r in receipts) == meta["cached"], "cache total")
+        reduced = _reduced(meta)
+        size = ROW_BYTES - (VOCAB-ROWS)*4 if reduced else ROW_BYTES
         for r, log in zip(rows, receipts):
-            check(log["records"] == r["generated"] and log["bytes"] == (ROW_BYTES+4)*r["generated"]
+            check(_reduced(log) == reduced, "mixed trace vocabularies")
+            check(log["records"] == r["generated"] and log["bytes"] == (size+4)*r["generated"]
                   and 0 <= log["cached"] < r["prompt"], "bad receipt")
     return meta, sorted(rows, key=lambda r: (r["case"], r["call"])), full/prev
 
@@ -246,25 +258,30 @@ def extra_hits(jobs):
     return dict(additional_requests=hits, additional_tokens=extra)
 
 
-def raw(folder, receipt, ids, seed, sampler):
+def raw(folder, receipt, ids, seed, sampler, output_map=None):
     import numpy as np
     n = receipt["request"]
+    size = row_bytes(output_map)
+    check(_reduced(receipt) == (output_map is not None), "wrong trace vocabulary")
+    check(receipt["bytes"] == receipt["records"]*(size+4), "wrong trace length")
     rng = random.Random(seed)
     settings = Settings(SETTINGS["temperature"], SETTINGS["top_p"])
     trace, output, prefix = sha256(), sha256(), sha256(packed(ids))
     with (folder/f"{n:04d}.bin").open("rb") as data, (folder/f"{n:04d}.jsonl").open() as frames:
         for step in range(receipt["records"]):
-            block = data.read(ROW_BYTES+4)
-            check(len(block) == ROW_BYTES+4, "short row")
+            block = data.read(size+4)
+            check(len(block) == size+4, "short row")
             trace.update(block)
             output.update(block[-4:])
-            token, = struct.unpack_from("<I", block, ROW_BYTES)
+            token, = struct.unpack_from("<I", block, size)
             u = rng.random()
-            scores = np.frombuffer(block, "<f4", offset=ROW_BYTES-VOCAB*4, count=VOCAB)
+            scores = np.frombuffer(block[:-4], "<f4", offset=ROW_BYTES-VOCAB*4)
             chosen, retained = sampler(scores, u, settings)
+            if output_map:
+                chosen = output_map.token(chosen)
             check(chosen == token, "sampler replay differs")
             row = Record(n, step, len(ids)+step-1, prefix.hexdigest(), settings, seed, u, token,
-                         block[:-4], retained, "none", "cuda")
+                         block[:-4], retained, "none", "cuda", output_map)
             frame = observe(row)
             frame.update(head_dtype="float32", seed=seed, temperature=settings.temperature,
                          top_p=settings.top_p, intervention="none", readout="cuda",
@@ -291,10 +308,13 @@ def audit(path, fixture=None):
         check(digest(queue) == meta["fixture"], "unexpected fixture")
         receipts = [dict(queue[r["case"]]["calls"][r["call"]], receipt=r["receipt"]) for r in rows]
     check(len({r["receipt"]["request"] for r in receipts}) == meta["calls"], "duplicate receipt")
+    reduced = _reduced(meta)
+    check((folder/SIDECAR).is_file() == reduced, "missing or unexpected output map")
+    output_map = Ink88591((folder/SIDECAR).read_bytes()) if reduced else None
     with GpuSampler() as sampler:
-        n = sum(raw(folder, r["receipt"], r["ids"], r["seed"], sampler) for r in receipts)
+        n = sum(raw(folder, r["receipt"], r["ids"], r["seed"], sampler, output_map) for r in receipts)
     check(n == meta["generated"], "wrong sample count")
-    return dict(fixture=meta["fixture"], requests=meta["calls"], resampled=n, verified_bytes=n*(ROW_BYTES+4))
+    return dict(fixture=meta["fixture"], requests=meta["calls"], resampled=n, verified_bytes=n*(row_bytes(output_map)+4))
 
 
 if __name__ == "__main__":
