@@ -81,8 +81,10 @@ void ink_attention_block(const std::unordered_map<std::string, void*>& weights, 
 // and CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION for split-K GEMMs.
 // Optional snapshot receives the KV ring and raw tap history at absolute
 // position cut. Call on every consecutive chunk of a fresh prompt, cut>=3.
+// live_end is optional. When supplied it must cover every position plus
+// one in this launch. It bounds temporary attention work, never KV storage.
 void ink_attention_wide(const std::unordered_map<std::string, void*>& weights, int layer,
                         const void* q, const void* k, const void* v, void* out, void* cache,
                         int capacity, const int* positions, void* scratch, cudaStream_t stream,
                         int rows, void* history_before_last, void* extra, cublasHandle_t handle,
-                        void* snapshot=nullptr, int cut=0, bool fresh=false);
+                        void* snapshot=nullptr, int cut=0, bool fresh=false, int live_end=0);

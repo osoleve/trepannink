@@ -82,6 +82,7 @@ struct Prompt {
     B* snapshot=nullptr;
     int cut=0;
     bool fresh=false;
+    int live_end=0;
     __host__ __device__ int size() const { return rows; }
     __device__ int first() const { return (threadIdx.x / 32) * Width; }
     __device__ int row() const { return blockIdx.x; }
@@ -1031,7 +1032,13 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
     const B *qs = get(key.qs), *rs = get(key.rs);
     const B *kc = get(key.kc), *vc = get(key.vc);
     const B *bias = get(key.bias);
-    int rows = Full ? capacity : std::min(capacity, Window);
+    const int cache_rows = Full ? capacity : std::min(capacity, Window);
+    // A continuation can have a much shorter history than its reservation.
+    // Only logits and partial sums use this smaller stride. Keys, values
+    // and snapshots always keep the full physical distance between rings.
+    int rows = cache_rows;
+    if constexpr (Full && Group::tiled)
+        if (batch.live_end) rows = batch.live_end;
     dim3 score_grid(std::min(64, (rows + Warps - 1) / Warps), H);
     dim3 mix_grid((rows + Chunk - 1) / Chunk, H);
     Projected* projected = s->projected;
@@ -1083,7 +1090,7 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
     }
     if constexpr (Group::tiled) {
         B* keys = cache + History;
-        B* values = keys + rows * KVWidth;
+        B* values = keys + cache_rows * KVWidth;
         // Each position owns rows logits and ceil(rows/Chunk) partial sums
         // per head. Split only the attention work for large context limits.
         const int limit = std::min(mma ? InkAttentionMaxRows : InkAttentionTile, int(MaxParts / mix_grid.x));
@@ -1097,7 +1104,7 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
             attend_linear<Full>(bias,projected,linear,n,handle,stream);
             if(batch.snapshot)
                 commit_tile<Full,true><<<dim3(n,2),KVWidth/8,0,stream>>>(
-                    keys,values,pos,linear,projected,cache,undo,batch.snapshot,batch.cut,rows);
+                    keys,values,pos,linear,projected,cache,undo,batch.snapshot,batch.cut,cache_rows);
             else commit_tile<Full><<<dim3(n,2),KVWidth/8,0,stream>>>(
                     keys,values,pos,linear,projected,cache,undo);
         } else for (int start = 0; start < batch.rows; start += limit) {
@@ -1131,7 +1138,7 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
                     s, pos, p, mix_grid.x);
             if (batch.snapshot)
                 commit_tile<Full,true><<<dim3(length,2), KVWidth/8, 0, stream>>>(
-                    keys,values,pos,s,p,cache,undo,batch.snapshot,batch.cut,rows);
+                    keys,values,pos,s,p,cache,undo,batch.snapshot,batch.cut,cache_rows);
             else
                 commit_tile<Full><<<dim3(length,2), KVWidth/8, 0, stream>>>(keys, values, pos, s, p, cache, undo);
         }
@@ -1316,11 +1323,12 @@ void ink_attention_wide(const std::unordered_map<std::string, void*>& weights, i
                         const void* q, const void* k, const void* v, void* out, void* cache,
                         int capacity, const int* positions, void* scratch, cudaStream_t stream,
                         int rows, void* history_before_last, void* extra, cublasHandle_t handle,
-                        void* snapshot, int cut, bool fresh) {
+                        void* snapshot, int cut, bool fresh, int live_end) {
     if (rows < 1 || rows > InkAttentionWideRows || !handle || !extra || (uintptr_t(extra) & 15) ||
+        (live_end && (live_end < rows || live_end > capacity)) ||
         (uintptr_t(history_before_last) & 1))
         throw std::invalid_argument("invalid wide attention arguments");
     Prompt<4> batch{token(q, k, v, out, positions), rows, static_cast<Projected*>(extra), true,
-                    static_cast<B*>(snapshot), cut, fresh};
+                    static_cast<B*>(snapshot), cut, fresh, live_end};
     dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_before_last, nullptr, handle);
 }

@@ -66,7 +66,7 @@ extern "C" void* pack(int layer, char** names, void** addresses, int n, void* st
 
 extern "C" void capture_block(int layer, int capacity, char** names, void** addresses, int n,
                               char* inputs, char* output, char* cache, int* position, void* scratch,
-                              int rows, char* histories, void* extra, void* packed, int fast) {
+                              int rows, char* histories, void* extra, void* packed, int fast, int live_end) {
     std::unordered_map<std::string, void*> weights;
     for (int i = 0; i < n; ++i)
         weights["model.llm.layers." + std::to_string(layer) + ".attn." + names[i]] = addresses[i];
@@ -89,7 +89,8 @@ extern "C" void capture_block(int layer, int capacity, char** names, void** addr
     auto target = cache + ink_attention_bytes(capacity, layer);
     if (fast >= 2)
         ink_attention_wide(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
-                           target, capacity, position, scratch, stream, rows, histories+history, extra, handle, nullptr, 0, fast == 3);
+                           target, capacity, position, scratch, stream, rows, histories+history, extra,
+                           handle, nullptr, 0, fast == 3, live_end);
     else
         ink_attention_block(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
                             target, capacity, position, scratch, stream, rows, histories+history, extra, fast != 0);

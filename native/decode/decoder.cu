@@ -676,7 +676,8 @@ struct ink_decoder {
 
     // Prompt execution uses the same visit-local caches, in increasing
     // position order within every convolution and sliding-window update.
-    void prompt_forward(Byte *sequence, int N, bool aligned=false, int mask=0, bool fresh=false) {
+    void prompt_forward(Byte *sequence, int N, bool aligned=false, int mask=0, bool fresh=false,
+                        int live_end=0) {
         const size_t slab = N*Row;
         static_assert(InkPromptRows == 32 && InkPromptRows <= InkAttentionMaxRows);
         static_assert(16*InkPromptRows*Row + InkAttentionExtra <= 4*MiB);
@@ -736,7 +737,7 @@ struct ink_decoder {
                     ink_attention_wide(weights,layer,q+off,(shared_input?q:k)+off,(shared_input?q:v)+off,
                                        attn+off,postcache+Post,cap,positions+t,
                                        scratch,st,rows,save+2*History,residual+WideResidual,blas,
-                                       snapshot ? snapshot+Post : nullptr,cut,fresh && !t);
+                                       snapshot ? snapshot+Post : nullptr,cut,fresh && !t,live_end);
                 }
             } else for(int t=0;t<N;t+=InkPromptRows) {
                 int rows=std::min(N-t,InkPromptRows);
@@ -842,8 +843,11 @@ struct ink_decoder {
         // Avoid retaining a graph for every (slot, length, fresh) triple.
         // The legacy two-slot small prompt graphs have fixed cache addresses.
         // A partial tile cannot use a graph captured for a shorter prompt.
+        // Wide continuation graphs are keyed by length, not starting
+        // position. A reduced attention stride is valid for this call only.
+        int live_end=partial_tiles && n>InkPromptRows && position ? position+n : 0;
         bool reusable=(slot<0 || (lanes==2 && n<=InkPromptRows)) &&
-                      (n<=InkPromptRows || n%InkPromptRows==0);
+                      (n<=InkPromptRows || n%InkPromptRows==0) && !live_end;
         int host[2*InkWideRows];
         for(int i=0;i<n;++i) { host[i]=ids[i]; host[n+i]=position+i; }
         gpu(cudaMemcpyAsync(destination,host,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
@@ -851,7 +855,7 @@ struct ink_decoder {
         else {
             // Launch real work first. Record the same schedule for future
             // calls while the GPU is busy. Capture only records commands.
-            prompt_forward(sequence,n,aligned,0,!position);
+            prompt_forward(sequence,n,aligned,0,!position,live_end);
             if(graphs[0] && reusable) capture(g,[&] { prompt_forward(sequence,n,aligned,0,!position); });
         }
         position+=n;

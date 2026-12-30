@@ -180,7 +180,7 @@ def exercise(cuda, lib, rng, full):
             check(cuda.cudaMemcpy(c.c_void_p(caches.value+size), caches, size, 3))
             for rows in lengths:
                 lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
-                                  rows, history, extra if rows > 16 else None, packing, 0)
+                                  rows, history, extra if rows > 16 else None, packing, 0, 0)
                 for step in (0, 1021, capacity - rows):
                     upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
                     upload(pos, np.arange(step, step + rows, dtype=np.int32))
@@ -206,13 +206,22 @@ def exercise(cuda, lib, rng, full):
     for capacity, rows, packing in [(2048, 9, None), (2048, 14, packed), (2048, 16, None),
                                     (2048, 17, None), (2048, 32, packed), (8193, 31, packed),
                                     (2048, 512, packed), (8193, 65, None),
-                                    (2049, 288, packed), (2049, 1024, packed), (2049, 2048, packed)]:
+                                    (2049, 288, packed), (2049, 1024, packed), (2049, 2048, packed),
+                                    (8448, 33, packed), (8448, 97, None), (8448, 511, packed)]:
         slots = capacity if full else 1024
         size = 12288 + slots*4096
         upload(caches, bits(pair_rng.standard_normal(size // 2, dtype=np.float32)))
-        lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
-                          rows, history, extra, packing, 3 if capacity == 2049 else 2 if rows > 32 else 1)
-        for step in ((0,) if capacity == 2049 else (0, 510, 1021, capacity - rows)):
+        # A smaller scratch pitch is valid only up to the end position
+        # used to capture this graph. Straddle the 32 and 16 query limits.
+        limited = capacity == 8448
+        steps = (0,) if capacity == 2049 else (0, 510, 1021, capacity - rows)
+        if limited:
+            steps = tuple(end-rows for end in (1025, 2048, 2049, 4096, 4097, 8447))
+        for step in steps:
+            if limited or step == steps[0]:
+                lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
+                                  rows, history, extra, packing, 3 if capacity == 2049 else 2 if rows > 32 else 1,
+                                  step+rows if limited else 0)
             check(cuda.cudaMemcpy(c.c_void_p(caches.value+size), caches, size, 3))
             upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
             upload(pos, np.arange(step, step + rows, dtype=np.int32))
@@ -231,7 +240,8 @@ def exercise(cuda, lib, rng, full):
                 compare_fast("K/V", kv[:, :, touched])
                 if not np.array_equal(kv[0, :, ~touched], kv[1, :, ~touched]):
                     raise AssertionError("fast prefill changed unrelated cache slots")
-        lib.release()
+            if limited or step == steps[-1]:
+                lib.release()
         print("fast layer", layer, "capacity", capacity, "rows", rows, "within tolerance")
     for ptr in buffers:
         check(cuda.cudaFree(ptr))

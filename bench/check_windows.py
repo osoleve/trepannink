@@ -77,13 +77,21 @@ def main():
     mode.add_argument('--capture', action='store_true', help="write a private reference with the default math")
     mode.add_argument('--exact', action='store_true', help="require byte equality with the default math")
     mode.add_argument('--nvfp4-prefill', action='store_true', help="test the block-scaled prefill path")
+    parser.add_argument('--partial-tiles', action='store_true', help="include unaligned tails in wide NVFP4 prefill")
+    parser.add_argument('--row-major', action='store_true', help="use the row-major expert layout")
     args = parser.parse_args()
+    if (args.partial_tiles or args.row_major) and not args.nvfp4_prefill:
+        parser.error("partial tiles and row-major layout require --nvfp4-prefill")
     root = Path(__file__).resolve().parents[1]
     binary = _digest(root/"native/decode/libtrepannink.so")
     data = dict(binary=binary, config=_digest(args.model/"config.json"), forced=digest(FORCED))
     options = {} if args.capture or args.exact else dict(prefill_window=2048, mma_attention=True)
     if args.nvfp4_prefill:
         options["nvfp4_prefill"] = True
+        if args.partial_tiles:
+            options["partial_tiles"] = True
+        if args.row_major:
+            options["row_major_experts"] = True
     if not args.capture:
         ref = np.load(args.reference, allow_pickle=False)
         if not all(ref[k].item() == data[k] for k in ("config", "forced")):
