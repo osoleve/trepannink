@@ -69,6 +69,8 @@ The model verifies the guess before releasing a second prediction. Wrong
 guesses cost time. Both modes keep the full trace and the same tie rule.
 Sampling and interventions use the serial path. For CUDA sampling build
 `make -C native/sampler` and add `--gpu-sampling` with a positive temperature.
+For a concentrated top-p distribution, try [`--small-nucleus`](bench/four-nucleus.md)
+with CUDA sampling. See also [the four-client value kernel tests](bench/four-values.md).
 To try a learned proposer on release, build `make -C native/mtp` and use
 `--mtp` instead of `--pipeline`. This [draft path](bench/mtp.md) is experimental.
 

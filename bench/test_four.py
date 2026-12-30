@@ -18,6 +18,16 @@ RESULTS = Path(__file__).with_name("results")
 
 
 class FourClients(unittest.TestCase):
+    def test_nucleus_replay(self):
+        from bench.roof.nucleus_report import summary
+        report = summary()
+        self.assertEqual(report["saved_fixed"]["avoided"], 31321)
+        self.assertEqual(report["saved_live"]["avoided"], 12405)
+        self.assertEqual(report["vs_previous"]["same_prefix_length"]["same_trace"], 156)
+        self.assertAlmostEqual(report["vs_vllm"]["saved_seconds"], 2.158908, places=5)
+        self.assertGreater(report["old_worker_new_other_s"], 436.46)
+        self.assertAlmostEqual(report["reweighted_ms"], report["clocks"]["nucleus"]["full_ms"], places=2)
+
     def test_local_live_formatter_without_reference_service(self):
         from bench.token_stream import digest
         # The optional simulator lives outside this repository.

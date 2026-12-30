@@ -1,0 +1,86 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "decoder": "604db74be2903a12870bb2d7ea7ac771aa53fd79c7022f2adef6d03b0dd7b236",
+  "sampler": "e1f3501564cfaea6e5653aa987bd02a20f41324f7712175fed8b327f2230ed5d",
+  "calls": 156,
+  "decisions": 31322,
+  "single": 21881,
+  "largest": 24,
+  "avoided": 31321,
+  "original_first_ns": [
+    2627903372,
+    1877960993
+  ],
+  "candidate_first_ns": [
+    2943614513,
+    1565062406
+  ],
+  "excluded": [
+    [
+      72,
+      24
+    ]
+  ],
+  "sweep": [
+    {
+      "temperature": 0.65,
+      "top_p": 0.95,
+      "decisions": 312,
+      "avoided": 312,
+      "ns": [
+        59169255,
+        37830990
+      ]
+    },
+    {
+      "temperature": 0.65,
+      "top_p": 0.9999,
+      "decisions": 312,
+      "avoided": 204,
+      "ns": [
+        59114321,
+        52189248
+      ]
+    },
+    {
+      "temperature": 1.0,
+      "top_p": 0.95,
+      "decisions": 312,
+      "avoided": 312,
+      "ns": [
+        58825595,
+        37602071
+      ]
+    },
+    {
+      "temperature": 1.5,
+      "top_p": 0.95,
+      "decisions": 312,
+      "avoided": 302,
+      "ns": [
+        58782207,
+        39077914
+      ]
+    },
+    {
+      "temperature": 2.0,
+      "top_p": 0.95,
+      "decisions": 312,
+      "avoided": 232,
+      "ns": [
+        59162520,
+        48264032
+      ]
+    },
+    {
+      "temperature": 0.65,
+      "top_p": 1.0,
+      "decisions": 312,
+      "avoided": 0,
+      "ns": [
+        59791511,
+        59541855
+      ]
+    }
+  ]
+}

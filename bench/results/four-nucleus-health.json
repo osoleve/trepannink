@@ -1,0 +1,70 @@
+{
+  "worker": {
+    "samples": 435,
+    "span_s": 435.718290292,
+    "max_gap_s": 1.001114292,
+    "temperature.gpu": [
+      63.0,
+      81.0,
+      84.0
+    ],
+    "clocks.current.sm": [
+      2385.0,
+      2392.0,
+      2431.0
+    ],
+    "clocks.current.memory": null,
+    "utilization.gpu": [
+      89.0,
+      95.0,
+      96.0
+    ],
+    "utilization.memory": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "power.draw": [
+      46.23,
+      69.54,
+      72.86
+    ],
+    "clocks_event_reasons.sw_thermal_slowdown": [
+      0,
+      0,
+      0
+    ],
+    "clocks_event_reasons.hw_thermal_slowdown": [
+      0,
+      0,
+      0
+    ],
+    "clocks_event_reasons.sw_power_cap": [
+      0,
+      0,
+      0
+    ],
+    "MemAvailable": [
+      96791260,
+      96973792,
+      97566028
+    ],
+    "Dirty": [
+      1664,
+      9428,
+      15936
+    ],
+    "Writeback": [
+      0,
+      0,
+      396
+    ],
+    "pswpin": 1983,
+    "pswpout": 0,
+    "pgmajfault": 787,
+    "memory_some": 91,
+    "memory_full": 91,
+    "io_some": 5054271,
+    "io_full": 5017876
+  }
+}

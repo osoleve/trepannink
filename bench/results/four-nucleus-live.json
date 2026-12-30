@@ -1,0 +1,18 @@
+{
+  "fixture": "3c2e4b20bf74857d8c8ad53b58865b4ab34a34bfa309b1e5bfed76d692e007cb",
+  "decoder": null,
+  "sampler": "e1f3501564cfaea6e5653aa987bd02a20f41324f7712175fed8b327f2230ed5d",
+  "calls": 81,
+  "decisions": 12405,
+  "single": 7384,
+  "largest": 20,
+  "avoided": 12405,
+  "original_first_ns": [
+    1025227144,
+    739981892
+  ],
+  "candidate_first_ns": [
+    1135691718,
+    622517252
+  ]
+}

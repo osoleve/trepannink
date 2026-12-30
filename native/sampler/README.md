@@ -30,6 +30,30 @@ build, device, scores, settings and uniform. Parallel sums and CUDA exp
 can differ from serial NumPy arithmetic near decision boundaries, including
 where tiny tail probabilities round away.
 
+## Optional short list
+
+Use `GpuSampler(small_nucleus=True)` to try the short list before paying
+for a full sort. The native capture CLI takes `--gpu-sampling --small-nucleus`
+and the release server takes `--small-nucleus`. Rebuild the library first.
+The default remains the CUB sort. Greedy selection is unchanged.
+
+The CUDA preflight sums **all** max-shifted exponentials in FP64. It
+collects IDs within seven temperature units of the maximum and ranks
+them using the same descending score, ascending ID rule. An omitted
+score is too small to precede a collected one. If the collected mass
+can reach top-p, we can find the cutoff within this list and use the
+original uniform to draw from the retained tokens.
+
+The preflight falls back to sorting the original scores if more than
+64 qualify, the list is insufficient, or either CDF comparison is
+within `1e-8` of a boundary. The margin allows for a different FP64
+addition order. This is an engineering guard, without a universal
+bitwise equivalence guarantee. A top-p of one and temperatures below
+`1e-6` bypass the preflight for positive-temperature draws. The
+`hits` counter on the sampler counts decisions made without sorting.
+Broad distributions can incur both costs. See the [measurements and
+replay checks](../../bench/four-nucleus.md) before enabling it.
+
 The benchmark warms up each sampler and compares 64 synthetic normal FP32
 vectors at the full vocabulary size, with shared draws and default settings.
 It measures the synchronous Python call, including validation and transfers.
