@@ -27,6 +27,9 @@ def archive(folder, ids, rows, *, provenance=None):
     if provenance and "nvfp4_prefill" in provenance:
         if not provenance.get("tensor_prefill") or provenance["nvfp4_prefill"] is not True:
             raise ValueError("invalid NVFP4 prefill provenance")
+    if provenance and "small_nucleus" in provenance:
+        if provenance.get("backend") != "native" or provenance["small_nucleus"] is not True:
+            raise ValueError("invalid small-nucleus provenance")
     folder.mkdir(mode=0o700)
     prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids))
     output = hashlib.sha256()
@@ -41,6 +44,8 @@ def archive(folder, ids, rows, *, provenance=None):
         meta["settings"] = vars(row.settings)
         if provenance and "head_dtype" in provenance:
             meta["head_dtype"] = provenance["head_dtype"]
+            if provenance.get("small_nucleus"):
+                meta["small_nucleus"] = True
             if provenance.get("tensor_prefill"):
                 meta["tensor_prefill"] = True
                 if provenance.get("nvfp4_prefill"):
@@ -84,6 +89,7 @@ def main():
     mode.add_argument("--lookahead", action="store_true", help="native greedy, verify a repeated suffix in pairs")
     mode.add_argument("--mtp", action="store_true", help="CUDA DSpark proposals verified by native greedy decisions")
     p.add_argument("--gpu-sampling", action="store_true", help="CUDA sampler for nonzero temperatures")
+    p.add_argument("--small-nucleus", action="store_true", help="try a short list before the full CUDA sort")
     p.add_argument("--block-prefill", action="store_true", help="process up to 32 prompt IDs together, including the first prediction")
     p.add_argument("--tensor-prefill", action="store_true",
                    help="experimental BF16 tensor-core prefill, changes numerical results")
@@ -110,6 +116,8 @@ def main():
         p.error("MTP collects taps during its own serial prefill")
     if args.gpu_sampling and args.temperature == 0:
         p.error("--gpu-sampling requires nonzero temperature")
+    if args.small_nucleus and not args.gpu_sampling:
+        p.error("--small-nucleus requires --gpu-sampling")
     if (args.output.exists() or not args.output.parent.is_dir() or args.steps < 1
             or len(args.ids)+args.steps > capacity or not all(0 <= t < VOCAB for t in args.ids)):
         p.error(f"expected a new output directory, valid tokens and a request that fits in {capacity} positions")
@@ -119,6 +127,8 @@ def main():
                   checkpoint=_WEIGHTS_BY_CONFIG.get(_digest(args.model/"config.json")))
     if args.backend == "native":
         source["head_dtype"] = args.head_dtype or "bfloat16"
+        if args.small_nucleus:
+            source["small_nucleus"] = True
         if args.tensor_prefill:
             source["tensor_prefill"] = True
             if args.nvfp4_prefill:
@@ -131,7 +141,7 @@ def main():
             sampler = proposer = None
             if args.gpu_sampling:
                 from .gpu_sampling import GpuSampler
-                sampler = stack.enter_context(GpuSampler())
+                sampler = stack.enter_context(GpuSampler(small_nucleus=args.small_nucleus))
             if args.mtp:
                 from .mtp import Proposer
                 from .mtp_cuda import GpuProposer

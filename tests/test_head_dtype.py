@@ -121,6 +121,40 @@ class PrecisionTest(unittest.TestCase):
             cli.archive(self.root / "invalid", [11], [decision()],
                         provenance=dict(backend="reference", head_dtype="float32"))
 
+    def test_small_nucleus_cli_and_service(self):
+        path = self.root / "small"
+        argv = ["trepannink", str(self.root), str(path), "--backend", "native", "--ids", "11",
+                "--steps", "1", "--temperature", ".65", "--small-nucleus"]
+        with patch.object(sys, "argv", argv), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            cli.main()
+        with (patch.object(sys, "argv", argv+["--gpu-sampling"]), redirect_stdout(StringIO()),
+              patch("trepannink.loop._digest", return_value=serve.RELEASE),
+              patch("trepannink.gpu_sampling.GpuSampler") as sampler,
+              patch("trepannink.native.Decoder") as decoder):
+            from dataclasses import replace
+            row = replace(decision(), settings=Settings())
+            decoder.return_value.__enter__.return_value.generate.return_value = [row]
+            cli.main()
+            sampler.assert_called_once_with(small_nucleus=True)
+        self.assertTrue(json.loads((path/"complete.json").read_bytes())["source"]["small_nucleus"])
+        with np.load(path/"00000.npz", allow_pickle=False) as data:
+            self.assertTrue(json.loads(data["meta"].item())["small_nucleus"])
+        obs = self.root/"small.jsonl"
+        argv = ["serve", str(self.root), "--small-nucleus", "--observe", str(obs)]
+        with (patch.object(sys, "argv", argv+["--cpu-sampling"]), redirect_stderr(StringIO()),
+              self.assertRaises(SystemExit)):
+            serve.main()
+        with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()),
+              patch.dict(sys.modules, {"tokenizers": Mock()}),
+              patch.object(serve, "_digest", return_value=serve.RELEASE),
+              patch("trepannink.gpu_sampling.GpuSampler") as sampler,
+              patch.object(serve, "Decoder"), patch.object(serve, "Server") as server):
+            server.return_value.__enter__.return_value.serve_forever.side_effect = (
+                lambda: server.call_args.args[0].observer(row))
+            serve.main()
+            sampler.assert_called_once_with(small_nucleus=True)
+        self.assertTrue(json.loads(obs.read_bytes())["small_nucleus"])
+
     def test_service_startup_and_observation(self):
         for dtype, options in [("float32", []), ("bfloat16", ["--head-dtype", "bfloat16"]),
                                ("float32", ["--tensor-prefill"])]:

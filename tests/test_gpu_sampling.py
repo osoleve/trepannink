@@ -61,3 +61,29 @@ class CudaSampling(unittest.TestCase):
         sampler.close()
         with self.assertRaises(RuntimeError):
             sampler(np.ones(1, np.float32), .1, Settings())
+
+    def test_small_nucleus(self):
+        with GpuSampler(small_nucleus=True) as small:
+            def compare(scores, u=.75, temp=.65, p=.95):
+                args = np.asarray(scores, np.float32), u, Settings(temp, p)
+                self.assertEqual(small(*args), self.sample(*args))
+
+            compare([0., -0., -30.])
+            compare([0., -1., 100.])
+            compare([0.]*64)
+            self.assertEqual(small.hits, 3)
+            compare([0.]*65)                              # overflow
+            compare([0., 0.], p=.5)                      # exact nucleus boundary
+            compare([0., 0.], u=.5)                      # exact sample boundary
+            compare([0., 0.], u=.5-1.e-10)               # close to a boundary
+            compare([0., -1.], p=1.)
+            compare([0.] + [-8.]*1000, temp=1.)          # excluded tail determines support
+            self.assertEqual(small.hits, 3)
+            rng = np.random.default_rng(761)
+            for n in (1, 31, 64, 65, 255, 256, 257, 4096, VOCAB):
+                for temp in (.01, .65, 5.):
+                    for p in (.5, .95, 1.):
+                        scores = rng.integers(-40, 11, size=n).astype(np.float32)
+                        scores[0] = 12.
+                        for u in (0., rng.random(), np.nextafter(1., 0.)):
+                            compare(scores, u, temp, p)

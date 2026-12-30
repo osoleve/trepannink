@@ -61,7 +61,7 @@ def advance(case, state, messages, step):
 
 
 def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=False, local=None,
-         partial_tiles=False):
+         partial_tiles=False, small_sampler=None):
     check(local is None or arm == "candidate", "local formatting requires a candidate")
     salt = secrets.token_hex(16)
     gate = Barrier(5, timeout=90)
@@ -148,6 +148,8 @@ def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=Fal
             result["standalone"] = True
         if partial_tiles:
             result["partial_tiles"] = True
+        if small_sampler:
+            result.update(small_nucleus=True, sampler=small_sampler)
         result["fork_cache"] = fork_cache
         result["direct_trace"] = direct
         result["compact_decode"] = compact
@@ -169,11 +171,12 @@ def main():
     parser.add_argument("--extract", action="store_true")
     parser.add_argument("--compact-decode", action="store_true", help="pack keys and expert scales for four lanes")
     parser.add_argument("--partial-tiles", action="store_true", help="keep prompt tails in the wide NVFP4 pass")
+    parser.add_argument("--small-nucleus", action="store_true", help="try a short list before sorting all scores")
     parser.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
     args = parser.parse_args()
-    if (args.no_fork_cache or args.direct_trace or args.compact_decode or args.standalone or args.partial_tiles) and (
-            not args.candidate or args.extract):
-        parser.error("cache, storage and standalone switches require a candidate run")
+    if (args.no_fork_cache or args.direct_trace or args.compact_decode or args.standalone
+            or args.partial_tiles or args.small_nucleus) and (not args.candidate or args.extract):
+        parser.error("candidate switches require a candidate run")
     if args.extract:
         with args.out.open("x") as out:
             json.dump(extract(args.source), out)
@@ -181,15 +184,19 @@ def main():
     plan = json.loads(args.source.read_bytes())
     args.out.mkdir(mode=0o700)
     ctx = nullcontext(8004)
+    sampler = None
     if args.candidate:
-        from bench.four_server import candidate
+        from bench.four_server import candidate, sampler_digest
+        if args.small_nucleus:
+            sampler = sampler_digest()
         ctx = candidate(args.candidate, args.out/"captures", CAP, fork_cache=not args.no_fork_cache,
-                        direct=args.direct_trace, compact=args.compact_decode, partial_tiles=args.partial_tiles)
+                        direct=args.direct_trace, compact=args.compact_decode, partial_tiles=args.partial_tiles,
+                        small_nucleus=args.small_nucleus)
     with ctx as port:
         live(plan, port, args.out, "candidate" if args.candidate else "vllm",
              fork_cache=bool(args.candidate and not args.no_fork_cache), direct=args.direct_trace,
              compact=args.compact_decode, local=local_tokenizer(args.candidate) if args.standalone else None,
-             partial_tiles=args.partial_tiles)
+             partial_tiles=args.partial_tiles, small_sampler=sampler)
 
 
 if __name__ == "__main__":

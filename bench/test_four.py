@@ -44,10 +44,12 @@ class FourClients(unittest.TestCase):
             folder = Path(tmp)
             with self.assertRaisesRegex(ValueError, "requires a candidate"):
                 sim.live(plan, 0, folder, "vllm", local=local)
-            sim.live(plan, 0, folder, "candidate", local=local, partial_tiles=True)
+            sim.live(plan, 0, folder, "candidate", local=local, partial_tiles=True, small_sampler="abc")
             with (folder/"summary.jsonl").open() as f:
                 meta = json.loads(next(f))
             self.assertTrue(meta["standalone"] and meta["partial_tiles"])
+            self.assertTrue(meta["small_nucleus"])
+            self.assertEqual(meta["sampler"], "abc")
             self.assertEqual((local.call_count, meta["generated"], meta["calls"]), (4, 4, 4))
             sim.counters.assert_not_called()
 
@@ -74,7 +76,7 @@ class FourClients(unittest.TestCase):
             fixture = Path(tmp)/"fixture.json"
             fixture.write_text("[]")
             for flags in ([], ["--tiled-experts"], ["--no-fork-cache"], ["--direct-trace"],
-                          ["--compact-decode"], ["--partial-tiles"],
+                          ["--compact-decode"], ["--partial-tiles"], ["--small-nucleus"],
                           ["--partial-tiles", "--compact-decode", "--direct-trace"]):
                 argv = ["replay", str(fixture), "out", "--candidate", "model", *flags]
                 with patch.object(sys, "argv", argv), patch("bench.four_server.run") as run, \
@@ -85,7 +87,8 @@ class FourClients(unittest.TestCase):
                                                 fork_cache="--no-fork-cache" not in flags,
                                                 direct="--direct-trace" in flags,
                                                 compact="--compact-decode" in flags,
-                                                partial_tiles="--partial-tiles" in flags)
+                                                partial_tiles="--partial-tiles" in flags,
+                                                small_nucleus="--small-nucleus" in flags)
 
     def test_replay(self):
         baseline = RESULTS/"four-vllm.jsonl"

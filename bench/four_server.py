@@ -95,7 +95,7 @@ def handler(engine, sampler, tok, folder, *, direct=False):
 
 @contextmanager
 def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, direct=False, compact=False,
-              partial_tiles=False):
+              partial_tiles=False, small_nucleus=False):
     from tokenizers import Tokenizer
     check(_digest(model/"config.json") == RELEASE, "release checkpoint only")
     tok = Tokenizer.from_file(str(model/"tokenizer.json"))
@@ -103,7 +103,8 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
     folder.mkdir(mode=0o700)
     with (Decoder(model, capacity, block_prefill=True, release_file_cache=True,
                   head_dtype="float32", prefill_window=2048, mma_attention=True, partial_tiles=partial_tiles,
-                  nvfp4_prefill=True, row_major_experts=row_major, compact_decode=compact) as decoder, GpuSampler() as sampler):
+                  nvfp4_prefill=True, row_major_experts=row_major, compact_decode=compact) as decoder,
+          GpuSampler(small_nucleus=small_nucleus) as sampler):
         lanes = TimedLanes(verify(decoder))
         with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache) as engine,
               ThreadingHTTPServer(("127.0.0.1", 0), handler(engine, sampler, tok, folder, direct=direct)) as server):
@@ -118,10 +119,16 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
                     json.dump(lanes.ticks, f)
 
 
-def run(queue, model, out, *, row_major=True, fork_cache=True, direct=False, compact=False, partial_tiles=False):
+def sampler_digest():
+    return _digest(Path(__file__).resolve().parents[1]/"native/sampler/libinksampler.so")
+
+
+def run(queue, model, out, *, row_major=True, fork_cache=True, direct=False, compact=False,
+        partial_tiles=False, small_nucleus=False):
     folder = out.with_suffix(".captures")
     build = _digest(Path(__file__).resolve().parents[1]/"native/decode/libtrepannink.so")
+    sampler = sampler_digest() if small_nucleus else None
     with candidate(model, folder, row_major=row_major, fork_cache=fork_cache, direct=direct, compact=compact,
-                   partial_tiles=partial_tiles) as port:
+                   partial_tiles=partial_tiles, small_nucleus=small_nucleus) as port:
         replay(queue, port, out, "candidate", build, fork_cache=fork_cache, row_major=row_major,
-               direct=direct, compact=compact, partial_tiles=partial_tiles)
+               direct=direct, compact=compact, partial_tiles=partial_tiles, small_sampler=sampler)

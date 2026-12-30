@@ -288,7 +288,10 @@ def main():
     p.add_argument("--packing", choices=("none", "head", "attention", "both"), default="both")
     p.add_argument("--head-dtype", choices=("float32", "bfloat16"), default="float32",
                    help="output head precision (default float32)")
-    p.add_argument("--cpu-sampling", action="store_true")
+    sampling = p.add_mutually_exclusive_group()
+    sampling.add_argument("--cpu-sampling", action="store_true")
+    sampling.add_argument("--small-nucleus", action="store_true",
+                          help="try the short CUDA list before the full sort for top-p sampling")
     p.add_argument("--block-prefill", action=argparse.BooleanOptionalAction, default=True,
                    help="batch prompt tokens and predict from the final text block (default on)")
     p.add_argument("--tensor-prefill", action="store_true",
@@ -323,7 +326,7 @@ def main():
                                         block_prefill=args.block_prefill, release_file_cache=args.release_file_cache))
         codec = Tokenizer.from_file(str(args.model/"tokenizer.json"))
         codec.encode_special_tokens = True
-        sampler = None if args.cpu_sampling else stack.enter_context(GpuSampler())
+        sampler = None if args.cpu_sampling else stack.enter_context(GpuSampler(small_nucleus=args.small_nucleus))
         if args.lanes > 1:
             from .batch import Continuous
             d = stack.enter_context(Continuous(d, width=args.lanes, snapshots=args.lanes == 4,
@@ -342,6 +345,8 @@ def main():
                              nvfp4_prefill=args.nvfp4_prefill, lanes=args.lanes, fork_cache=fork_cache,
                              top5_offsets=[s - top[0] for s in top],
                              sampled=bool(row.settings.temperature), retained=row.retained)
+                if args.small_nucleus:
+                    frame["small_nucleus"] = True
                 data = _json(frame) + b"\n"
                 if out.write(data) != len(data):
                     raise OSError("incomplete observation")
@@ -352,7 +357,8 @@ def main():
         server = stack.enter_context(Server(Chat(d, codec, sampler, observer, encoder), args.port))
         print(f"Release ready at http://127.0.0.1:{server.server_port}/v1 "
               f"(head_dtype={args.head_dtype}, tensor_prefill={args.tensor_prefill}, "
-              f"nvfp4_prefill={args.nvfp4_prefill}, lanes={args.lanes}, fork_cache={fork_cache})",
+              f"nvfp4_prefill={args.nvfp4_prefill}, lanes={args.lanes}, fork_cache={fork_cache}, "
+              f"small_nucleus={args.small_nucleus})",
               flush=True)
         try:
             server.serve_forever()

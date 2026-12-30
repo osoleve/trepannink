@@ -16,7 +16,7 @@ class _Decision(C.Structure):
 class GpuSampler:
     """Reusable single-device workspace. Close it or use as a context manager."""
 
-    def __init__(self):
+    def __init__(self, *, small_nucleus=False):
         self._lock = Lock()
         self._handle = C.c_void_p()
         path = Path(__file__).resolve().parents[1] / "native/sampler/libinksampler.so"
@@ -28,6 +28,13 @@ class GpuSampler:
         lib.ink_sample.argtypes = [C.c_void_p, C.c_void_p, C.c_int, C.c_double,
                                    C.c_double, C.c_double, C.POINTER(_Decision)]
         lib.ink_sample.restype = C.c_char_p
+        self._small = small_nucleus
+        self.hits = 0
+        if small_nucleus:
+            if not hasattr(lib, "ink_sample_small"):
+                raise RuntimeError("Rebuild native/sampler for --small-nucleus")
+            lib.ink_sample_small.argtypes = lib.ink_sample.argtypes + [C.POINTER(C.c_int)]
+            lib.ink_sample_small.restype = C.c_char_p
         error = lib.ink_sampler_open(C.byref(self._handle))
         if error:
             self.close()
@@ -59,9 +66,14 @@ class GpuSampler:
                 return int(scores.argmax()), 1
             scores = np.ascontiguousarray(scores)
             result = _Decision()
-            error = self._lib.ink_sample(self._handle, scores.ctypes.data, scores.size,
-                                         settings.temperature, settings.top_p,
-                                         uniform, C.byref(result))
+            args = (self._handle, scores.ctypes.data, scores.size, settings.temperature,
+                    settings.top_p, uniform, C.byref(result))
+            if self._small:
+                hit = C.c_int()
+                error = self._lib.ink_sample_small(*args, C.byref(hit))
+                self.hits += hit.value
+            else:
+                error = self._lib.ink_sample(*args)
             if error:
                 raise RuntimeError(error.decode())
             return result.token, result.retained
