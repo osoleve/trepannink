@@ -482,14 +482,16 @@ __device__ __forceinline__ void tile_group(Matrix mat, const BF *x, Storage *s, 
     }
 }
 template<bool nv4, bool first>
-__global__ void hot_tiles(Matrix mat, const BF *x, Block *s) {
+__global__ __launch_bounds__(128,5) void hot_tiles(Matrix mat, const BF *x, Block *s) {
     if (blockIdx.y>=s->hot_count) return;
     const auto &g=s->hot[blockIdx.y];
     tile_group<nv4,first,1>(mat,x,s,g,g.count);
 }
 
+// Limit register use for the 64-row case. This also sets the occupancy
+// of the 16- and 32-row tail paths in the same kernel on GB10.
 template<bool nv4, bool first>
-__global__ void tiled(Matrix mat, const BF *x, WideBlock *s) {
+__global__ __launch_bounds__(128,4) void tiled(Matrix mat, const BF *x, WideBlock *s) {
     const auto &g=s->tiles[blockIdx.y];
     int n=g.count;
     if (!n) return;

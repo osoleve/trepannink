@@ -1,7 +1,7 @@
 # Paired speed screen
 
 For the three-pass GB10 prompt experiments, see
-[tensor prefill, exact replay and numerical drift](tensor-prefill.md).
+[tensor prefill, exact replay and numerical drift](tensor-tuning.md).
 The prompt-only timer and first parsed HTTP token have different boundaries.
 
 Can Trepannink with full capture finish the same single-stream request faster

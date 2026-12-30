@@ -32,7 +32,7 @@ The tensor tests also replay short adaptive and wide expert batches from
 They compare each row with the default block path, check inactive rows
 and require relative L2 error below 0.005 on this synthetic fixture.
 The worst observed values on GB10 were 0.000540 for NVFP4 and 0.000419
-for MXFP8. [Full-model drift](../../bench/tensor-prefill.md) can be larger.
+for MXFP8. [Full-model drift](../../bench/tensor-tuning.md) can be larger.
 
 For memory and synchronization diagnostics, run the same binary with
 `compute-sanitizer --tool memcheck` and `compute-sanitizer --tool synccheck`.

@@ -80,7 +80,7 @@ The cuBLAS handle has an additional 8 MiB workspace. Cancellation is checked
 between windows. Shorter remainders run separately. The router still picks
 eight experts per position and every slot has exactly one writer. Projection
 and value calculations may use a different accumulation order. See the
-[numerical comparison](../../bench/tensor-prefill.md) before using these
+[numerical comparison](../../bench/tensor-tuning.md) before using these
 states as a reference. For incremental requests the final token runs alone
 when its tail would use tensor arithmetic. This keeps last-token edits on
 the same schedule as a fresh incremental request.

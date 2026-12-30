@@ -428,7 +428,7 @@ __global__ void tile_scores(const B* keys, const int* position, Scratch* s, Proj
     int head = blockIdx.y, lane = threadIdx.x & 31, group = lane/4;
     int t0 = blockIdx.z * 8;
     int first = position[0]+1-count_at<Full>(position[0]);
-    int last = position[length-1];
+    int last = position[min(length-1,t0+7)];
     int base = first + 16*(blockIdx.x*Warps + threadIdx.x/32);
     if (base > last) return;
     const B* key[2];
@@ -554,60 +554,73 @@ __global__ void mix_values(const B* values, const int* position, Scratch* s, int
 
 // Align chunks by absolute position. At a sliding wrap the final chunk
 // covers the additional new keys, masking expired and future positions.
-// Warp of 16 queries x 8 feature channels. Transpose an 8-channel slice
-// of 32 consecutive value rows in warp-private shared memory.
-__global__ void sliding_mix(const B* values, const int* position, Scratch* s, int stride, int length) {
+// A warp handles 16 adjacent queries and 32 feature channels. Read four
+// adjacent uint4 slices per value row. The padded shared stride lets each
+// ldmatrix reuse the same 16 probabilities for four sets of eight channels.
+template<bool Full>
+__global__ void tile_mix(const B* values, const int* position, Scratch* s, int stride, int length) {
     constexpr int groupWarps = 4;
-    static_assert(Window == 2*Chunk);
+    static_assert(Window == 2*Chunk && D == groupWarps*32);
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
-    int head = blockIdx.y, t0 = (blockIdx.z / 4)*16;
-    int channel = ((blockIdx.z%4)*groupWarps + warp)*8;
+    int head = blockIdx.y, t0 = blockIdx.z*16;
+    int channel = warp*32;
     int pos = position[t0], last = position[min(t0+16,length)-1];
-    int first = pos + 1 - count_at<false>(pos);
+    int first = pos + 1 - count_at<Full>(pos);
     int begin = first + blockIdx.x*Chunk;
     if (begin > last) return;
     int end = min(last+1,begin+Chunk);
-    if (blockIdx.x == Window/Chunk-1) end = last+1;
-    __shared__ uint4 buffer[groupWarps][32];
-    float d[4] = {};
+    if (!Full && blockIdx.x == Window/Chunk-1) end = last+1;
+    __shared__ uint4 buffer[groupWarps][16][5];
+    float d[4][4] = {};
     #pragma unroll 2
-    for (int k = begin; k < end; k += 32) {
-        int at = min(k+lane, end-1);
-        const B* v = at >= position[0] ? s->staged[1] + (at-position[0])*KVWidth
-                                      : values + (at%Window)*KVWidth;
-        buffer[warp][lane] = *reinterpret_cast<const uint4*>(v+(head/3)*D+channel);
-        __syncwarp();
-        unsigned ptr = __cvta_generic_to_shared(&buffer[warp][lane]);
-        unsigned b[4];
-        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                     : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(ptr) : "memory");
+    for (int k = begin; k < end; k += 16) {
+        #pragma unroll
+        for (int i=0; i<2; ++i) {
+            int row = lane/4 + 8*i;
+            int at = min(k+row, end-1);
+            const B* v = at >= position[0] ? s->staged[1] + (at-position[0])*KVWidth
+                                          : values + (Full ? at : at%Window)*KVWidth;
+            buffer[warp][row][lane%4] = *reinterpret_cast<const uint4*>(v+(head/3)*D+channel+8*(lane%4));
+        }
+        unsigned a[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int t = t0 + lane/4 + 8*(i%2);
+            int key = k + 8*(i/2) + 2*(lane%4);
+            int idx = key - (position[0]+t+1-count_at<Full>(position[0]+t));
+            float pair[2];
+            #pragma unroll
+            for (int j = 0; j < 2; ++j)
+                pair[j] = t < length && idx+j >= 0 && key+j <= position[0]+t && key+j < end
+                    ? s->logits[head][t*stride+idx+j] : 0.0f;
+            __nv_bfloat162 z = __floats2bfloat162_rn(pair[0],pair[1]);
+            a[i] = __bfloat16_as_ushort(z.x) | (unsigned(__bfloat16_as_ushort(z.y)) << 16);
+        }
         __syncwarp();
         #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            unsigned a[4];
+            unsigned ptr = __cvta_generic_to_shared(&buffer[warp][lane%16][2*h+lane/16]);
+            unsigned b[4];
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(ptr) : "memory");
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                int t = t0 + lane/4 + 8*(i%2);
-                int key = k + h*16 + 8*(i/2) + 2*(lane%4);
-                int idx = key - (position[0]+t+1-count_at<false>(position[0]+t));
-                float pair[2];
-                #pragma unroll
-                for (int j = 0; j < 2; ++j)
-                    pair[j] = t < length && idx+j >= 0 && key+j <= position[0]+t && key+j < end
-                        ? s->logits[head][t*stride+idx+j] : 0.0f;
-                __nv_bfloat162 z = __floats2bfloat162_rn(pair[0],pair[1]);
-                a[i] = __bfloat16_as_ushort(z.x) | (unsigned(__bfloat16_as_ushort(z.y)) << 16);
+            for (int i=0; i<2; ++i) {
+                float* r = d[2*h+i];
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                             : "+f"(r[0]), "+f"(r[1]), "+f"(r[2]), "+f"(r[3])
+                             : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[i*2]), "r"(b[i*2+1]));
             }
-            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-                         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[h*2]), "r"(b[h*2+1]));
         }
+        __syncwarp();
     }
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int t = t0 + lane/4 + 8*(j/2), c = channel + 2*(lane%4) + j%2;
-        if (t < length) s->parts[blockIdx.x+t*gridDim.x][head*D+c] = d[j];
+    for (int i=0; i<4; ++i) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int t = t0 + lane/4 + 8*(j/2), c = channel + 8*i + 2*(lane%4) + j%2;
+            if (t < length) s->parts[blockIdx.x+t*gridDim.x][head*D+c] = d[i][j];
+        }
     }
 }
 
@@ -754,9 +767,11 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
                 project_field(w.vtap, 4*KV, batch.base.v, VTap);
             }
         } else if (mma) {
-            constexpr int grid = ((Full ? End : KTap)+63)/64;
-            if (batch.rows <= 16) inputs_mma<Full,16><<<grid,128,0,stream>>>(w, batch, projected);
-            else inputs_mma<Full,32><<<grid,128,0,stream>>>(w, batch, projected);
+            constexpr int channels = Full ? End : KTap;
+            // Eight warps share the shorter prompt. Keep four when the
+            // warp needs two 16-row accumulator tiles.
+            if (batch.rows <= 16) inputs_mma<Full,16><<<(channels+127)/128,256,0,stream>>>(w, batch, projected);
+            else inputs_mma<Full,32><<<(channels+63)/64,128,0,stream>>>(w, batch, projected);
         }
     }
     if (!mma) {
@@ -783,8 +798,8 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
                 add_relative<Full><<<dim3(Window/Threads,H,length), Threads, 0, stream>>>(bias, pos, s, p, rows);
             } else scores<Full,true><<<score_grid, Threads, 0, stream>>>(keys, bias, pos, s, p, rows);
             probabilities<Full,true><<<dim3(H,1,length), Threads, 0, stream>>>(s, pos, p, rows);
-            if (mma && !Full && length >= 16)
-                sliding_mix<<<dim3(mix_grid.x,H,(length+15)/16*4), 128, 0, stream>>>(values, pos, s, rows, length);
+            if (mma && length >= 16)
+                tile_mix<Full><<<dim3(mix_grid.x,H,(length+15)/16), 128, 0, stream>>>(values, pos, s, rows, length);
             else if (mma && Full && length >= 4)
                 full_mix<4><<<dim3(mix_grid.x,H,(length+3)/4), Threads, 0, stream>>>(values, pos, s, rows, length);
             else mix_values<Full,true><<<mix_grid, Threads, 0, stream>>>(values, pos, s, rows);
@@ -818,7 +833,7 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
         if (handle)
             gemm(wo, 2304, QWidth, projected->gated, pitch, batch.base.out, 2304);
         else if (mma && batch.rows <= 16)
-            output_mma<16><<<2304/64,128,0,stream>>>(wo, batch, projected);
+            output_mma<16><<<2304/128,256,0,stream>>>(wo, batch, projected);
         else if (mma)
             output_mma<32><<<2304/64,128,0,stream>>>(wo, batch, projected);
     }

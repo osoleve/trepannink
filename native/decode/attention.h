@@ -59,7 +59,7 @@ void ink_attention_pair(const std::unordered_map<std::string, void*>& weights, i
 // positions, provide a disjoint 16-byte-aligned InkAttentionExtra buffer.
 // fast opts into BF16 tensor-core projections and QK scores for 9..32
 // rows. This reads raw weights even when packed and changes accumulation
-// order in projections, QK, and sliding-window value mixing.
+// order in projections, QK, and value mixing.
 void ink_attention_block(const std::unordered_map<std::string, void*>& weights, int layer,
                          const void* q, const void* k, const void* v, void* out, void* cache,
                          int capacity, const int* positions, void* scratch, cudaStream_t stream,

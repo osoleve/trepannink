@@ -1,0 +1,1 @@
+{"verified": true, "trace_sha256": {"count": "f4ec55e9c18a548b0d08db4793417136ea7168a6b3b231f08bfa3fbdafac3a5d", "lookup": "e7910d310912922e14293a1fe074194d18ce337e25b89b32c427f911d1ec6fc5"}, "timed_decisions": 1896, "timed_bytes": 1543457760, "matched_requests_including_warmup": 50, "input_sha256": "cd875c6567a978da7de9ba84026aeb5646b5c3061e1ba24af1a564a4e49cd653"}

@@ -1,5 +1,8 @@
 # Which expert work is worth grouping?
 
+This report covers the [first tensor build](https://github.com/osoleve/trepannink/commit/dcec2ae27dd5905b796a9992bf3fb9b9ae851d9f).
+See the [tuned version](tensor-tuning.md) for the latest comparison.
+
 29 December 2026 · DGX Spark · Inkling 2 Mini release · Three passes · One client
 
 **Prefill took 0.573 s at 1,024 tokens and 1.103 s at 2,048.** That's 8.7×

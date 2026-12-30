@@ -306,9 +306,11 @@ constexpr int GateTokens = T/32, GateRanks = 4;
 
 // Each thread reuses normalized inputs across M ranks and rank weights
 // across N tokens, preserving all 18 FMAs per output in scalar order.
-__global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int first) {
+template<bool Tail>
+__global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int first, int rows) {
     constexpr int N = GateTokens, M = GateRanks;
     w += blockIdx.z*N;
+    int live = Tail ? min(N, rows-int(blockIdx.z)*N) : N;
     if (!w->active) return;
     int b = blockIdx.y, row = blockIdx.x*M;
     const B* weights = gates.branch[b].down + row * 2 * D;
@@ -321,8 +323,8 @@ __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int
             float x = weights[2*m*D+i], y = weights[(2*m+1)*D+i];
             #pragma unroll
             for (int t = 0; t < N; ++t) {
-                float u = w[t].branch[b].normalized[i];
-                float v = w[t].message[first+b].normalized[i];
+                float u = w[min(t,live-1)].branch[b].normalized[i];
+                float v = w[min(t,live-1)].message[first+b].normalized[i];
                 sums[t][m] = fmaf(y, v, fmaf(x, u, sums[t][m]));
             }
         }
@@ -346,7 +348,7 @@ __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int
     #pragma unroll
     for (int d = warps/2; d; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
     int k = threadIdx.x/warps;
-    if (!(threadIdx.x % warps)) w[k/M].down[b][row+k%M] = float(B(v));
+    if (k/M < live && !(threadIdx.x % warps)) w[k/M].down[b][row+k%M] = float(B(v));
 }
 
 // Reproduce the scalar warp reduction tree in one thread. The scalar
@@ -366,10 +368,12 @@ __device__ __forceinline__ float2 gate_dot(const float* x, const float2* w) {
 
 // Each CTA computes 32 output channels for eight tokens. Padding the
 // shared rows distributes simultaneous channel reads across banks.
-__global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int first) {
+template<bool Tail>
+__global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int first, int rows) {
     constexpr int N = GateTokens;
     static_assert(R == 64);
     w += blockIdx.z*N;
+    int live = Tail ? min(N, rows-int(blockIdx.z)*N) : N;
     if (!w->active) return;
     int b = blockIdx.y, lane = threadIdx.x & 31;
     int row = blockIdx.x * 32 + lane;
@@ -380,10 +384,11 @@ __global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int f
         int offset = blockIdx.x * 32*R + i;
         weights[i/R][i%R] = make_float2(float(g.forget[offset]), float(g.gain[offset]));
     }
-    for (int i = threadIdx.x; i < N*R; i += T)
+    for (int i = threadIdx.x; i < live*R; i += T)
         down[i/R][i%R] = w[i/R].down[b][i%R];
     __syncthreads();
     int t = threadIdx.x/32;
+    if (t >= live) return;
     float2 v = gate_dot<1>(down[t], weights[lane]);
     float& x = w[t].branch[b].x[row];
     // Match gate_up's contraction on SM121. Fusing the gain term
@@ -403,8 +408,14 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
     }
     if (rows % GateTokens == 0) {
         int tiles = rows / GateTokens;
-        gate_down_rows<<<dim3(R/GateRanks, count, tiles), T, 0, s>>>(w, gates, first);
-        gate_up_rows<<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first);
+        gate_down_rows<false><<<dim3(R/GateRanks, count, tiles), T, 0, s>>>(w, gates, first, rows);
+        gate_up_rows<false><<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first, rows);
+    } else if (rows >= GateTokens) {
+        // Clamp unused reads to the final live token and suppress all
+        // writes for inactive lanes. No extra step enters the cache.
+        int tiles = (rows+GateTokens-1) / GateTokens;
+        gate_down_rows<true><<<dim3(R/GateRanks, count, tiles), T, 0, s>>>(w, gates, first, rows);
+        gate_up_rows<true><<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first, rows);
     } else {
         gate_down<<<dim3(R, count, rows), T, 0, s>>>(w, gates, first);
         gate_up<<<dim3(D*32/T, count, rows), T, 0, s>>>(w, gates, first);
