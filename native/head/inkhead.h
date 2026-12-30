@@ -41,6 +41,9 @@ int ink_head_packed_fp32(const void *hidden, const void *weight, const void *pac
 int ink_head_pair_packed_fp32(const void *h0, const void *h1, const void *weight,
                          const void *packed, float *logits0, float *logits1,
                          uint32_t *id0, uint32_t *id1, void *stream);
+/* One to four independent contiguous rows. Optional compressed cache. */
+int ink_head_lanes(int n, const void *hidden, const void *weight, const void *packed,
+                   float *logits, uint32_t *ids, int fp32, void *stream);
 /* Use the same selector on a frozen 200058-element FP32 score vector. */
 int ink_greedy(const float *logits, uint32_t *sampled_id, void *stream);
 

@@ -719,7 +719,7 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
                 nv4 ? static_cast<float*>(get(i+3)) : nullptr};
     };
     const bool packed=nv4 && weights.count("trepannink.nvfp4.packed");
-    if constexpr (wide) if(nv4 && packed!=nvfp4) throw std::invalid_argument("expert layout mismatch");
+    if constexpr (wide) if(packed && !nvfp4) throw std::invalid_argument("expert layout mismatch");
     auto a = matrix(2), b = matrix(6);
     auto gate = static_cast<BF*>(get(0));
     auto bias = static_cast<float*>(get(1));
@@ -739,9 +739,11 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
         if(nvfp4 && nv4) {
             auto q=reinterpret_cast<QuantStorage*>(work+1);
             quantize4<H><<<n,288,0,stream>>>(input,work,&q->input);
-            scaled4<H><<<jobs,WideWarps*32,0,stream>>>(a,&q->input,work,count);
+            if(packed) scaled4<H><<<jobs,WideWarps*32,0,stream>>>(a,&q->input,work,count);
+            else scaled4<H,false><<<jobs,WideWarps*32,0,stream>>>(a,&q->input,work,count);
             quantize4<M><<<n*K,160,0,stream>>>(nullptr,work,&q->hidden);
-            scaled4<M><<<jobs,WideWarps*32,0,stream>>>(b,&q->hidden,work,count);
+            if(packed) scaled4<M><<<jobs,WideWarps*32,0,stream>>>(b,&q->hidden,work,count);
+            else scaled4<M,false><<<jobs,WideWarps*32,0,stream>>>(b,&q->hidden,work,count);
             combine<false,true><<<dim3(H/128,n),128,0,stream>>>(s,static_cast<BF*>(y),nullptr);
             return;
         }

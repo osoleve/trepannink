@@ -144,8 +144,23 @@ class PrecisionTest(unittest.TestCase):
             self.assertEqual(decoder.call_args.kwargs["prefill_window"], 2048 if tensor else None)
             self.assertIs(decoder.call_args.kwargs["mma_attention"], tensor)
 
-    def test_tensor_service_requires_one_lane_and_block_prefill(self):
-        for options in (["--lanes", "2"], ["--no-block-prefill"]):
+    def test_tensor_lane_startup(self):
+        for width in (2, 4):
+            argv = ["serve", str(self.root), "--cpu-sampling", "--tensor-prefill",
+                    "--nvfp4-prefill", "--lanes", str(width)]
+            with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()),
+                  patch.dict(sys.modules, {"tokenizers": Mock()}),
+                  patch.object(serve, "_digest", return_value=serve.RELEASE),
+                  patch.object(serve, "Decoder") as decoder,
+                  patch("trepannink.batch.Continuous") as continuous,
+                  patch.object(serve, "Server")):
+                serve.main()
+                self.assertTrue(decoder.call_args.kwargs["nvfp4_prefill"])
+                self.assertEqual(decoder.call_args.kwargs["row_major_experts"], width == 4)
+                self.assertEqual(continuous.call_args.kwargs, dict(width=width, snapshots=width == 4))
+
+    def test_tensor_service_requires_block_prefill(self):
+        for options in (["--no-block-prefill"], ["--lanes", "4", "--no-block-prefill"]):
             argv = ["serve", str(self.root), "--tensor-prefill", *options]
             with (patch.object(sys, "argv", argv), redirect_stderr(StringIO()) as msg,
                   self.assertRaises(SystemExit)):

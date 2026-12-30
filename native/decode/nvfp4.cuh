@@ -84,15 +84,19 @@ __device__ __forceinline__ void mma4(float* d, uint4 a, uint2 b, unsigned sa, un
 
 // A quad contributes two row scales from lanes 0 and 1, and the
 // column scale from lane 0. Each scale word covers four K blocks.
-template<int Width,int Strips>
+template<int Width,int Strips,bool Packed>
 __device__ __forceinline__ void product4(Matrix mat,const QuantRows<Width>* src,WideBlock* s,
                                          const TileJobs& g,int n) {
     constexpr bool first=Width==H;
     int lane=threadIdx.x%4, group=threadIdx.x%32/4;
     int col=(blockIdx.y*WideWarps+threadIdx.x/32)*16;
     int weight=g.expert*H+col+group;
-    auto bits=reinterpret_cast<const unsigned*>(mat.weight)+(weight-group)*(Width/8)+group*8+lane;
-    auto scale=reinterpret_cast<const unsigned*>(mat.scale)+(weight-group)*(Width/64)+group;
+    // Row-major weights give decode warps contiguous 128-byte loads.
+    // Keep the same MMA fragments and reduction order in both layouts.
+    auto bits=reinterpret_cast<const unsigned*>(mat.weight)+lane+
+              (Packed ? (weight-group)*(Width/8)+group*8 : weight*(Width/8));
+    auto scale=reinterpret_cast<const unsigned*>(mat.scale)+
+               (Packed ? (weight-group)*(Width/64)+group : weight*(Width/64));
     float outer=mat.amax[g.expert]/mat.denominator[0];
     int row[2*Strips];
     #pragma unroll
@@ -103,9 +107,11 @@ __device__ __forceinline__ void product4(Matrix mat,const QuantRows<Width>* src,
     float f[Strips][2][4]={};
     #pragma unroll 2
     for(int k=0;k<Width/64;k++) {
-        auto w=bits+128*k;
-        uint2 b[2]={{w[0],w[4]},{w[64],w[68]}};
-        unsigned sb[2]={scale[16*k],scale[16*k+8]};
+        auto w=bits+(Packed ? 128 : 8)*k;
+        auto sf=scale+(Packed ? 16 : 1)*k;
+        constexpr int next=Packed ? 64 : Width;
+        uint2 b[2]={{w[0],w[4]},{w[next],w[next+4]}};
+        unsigned sb[2]={sf[0],sf[Packed ? 8 : Width/8]};
         #pragma unroll
         for(int i=0;i<Strips;i++) {
             auto lo=src->bits[row[2*i]]+8*k+lane, hi=src->bits[row[2*i+1]]+8*k+lane;
@@ -131,7 +137,7 @@ __device__ __forceinline__ void product4(Matrix mat,const QuantRows<Width>* src,
     }
 }
 
-template<int Width>
+template<int Width,bool Packed=true>
 __global__ __launch_bounds__(WideWarps*32,2) void scaled4(Matrix mat,const QuantRows<Width>* src,
                                                           WideBlock* s,unsigned count) {
     unsigned job=blockIdx.z*Sweep+blockIdx.x;
@@ -139,7 +145,7 @@ __global__ __launch_bounds__(WideWarps*32,2) void scaled4(Matrix mat,const Quant
     const auto& g=s->tiles[job];
     int n=g.count;
     if(!n) return;
-    if(n<=16) product4<Width,1>(mat,src,s,g,n);
-    else if(n<=32) product4<Width,2>(mat,src,s,g,n);
-    else product4<Width,4>(mat,src,s,g,n);
+    if(n<=16) product4<Width,1,Packed>(mat,src,s,g,n);
+    else if(n<=32) product4<Width,2,Packed>(mat,src,s,g,n);
+    else product4<Width,4,Packed>(mat,src,s,g,n);
 }

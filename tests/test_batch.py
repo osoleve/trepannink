@@ -50,6 +50,47 @@ def request(s, req, ids, n=4):
 
 
 class SchedulerTest(unittest.TestCase):
+    def test_four_snapshot_reuse_and_cache_salt(self):
+        class Four(LaneModel):
+            def __init__(self):
+                super().__init__()
+                self.inputs = [[] for _ in range(4)]
+                self.backup = [()] * 4
+
+            def reset(self, i):
+                super().reset(i)
+                self.backup[i] = ()
+
+            def checkpoint(self, i):
+                self.backup[i] = self.prefix(i)
+
+            def saved(self, i):
+                return self.backup[i]
+
+            def restore(self, i, req):
+                self.inputs[i] = list(self.backup[i])
+
+        lanes = Four()
+        with (Continuous(SimpleNamespace(capacity=128), lanes=lanes, width=4, snapshots=True) as s,
+              ThreadPoolExecutor(4) as pool):
+            work = [pool.submit(list, request(s, i, [21+i], 8)) for i in range(4)]
+            self.assertTrue(lanes.busy.wait(3))
+            with s.cv:
+                self.assertTrue(s.cv.wait_for(lambda: len(s.waiting)+len(s.slots) == 4, timeout=3))
+            lanes.resume.set()
+            for i, job in enumerate(work):
+                self.assertEqual(job.result(5)[0].token, 21+i)
+            self.assertIn(4, lanes.sizes)
+            list(request(s, 10, [13, 12], 8))
+            # Same prompt prefix, followed by a different reply.
+            again = list(request(s, 11, [13, 12, 42, 43], 2))
+            self.assertEqual(again[0].token, 110)
+            self.assertEqual(s.cached_tokens, 1)
+            list(s.generate([13, 12, 42, 43], steps=1, settings=Settings(0, 1), seed=33,
+                            request=12, sampler=None, incremental=True, pipeline=True,
+                            cancelled=lambda: False, image_embeddings=None, cache_salt="other"))
+            self.assertEqual(s.cached_tokens, 0)
+
     def test_independent_clients_and_slot_replacement(self):
         lanes = LaneModel()
         barrier = Barrier(4)

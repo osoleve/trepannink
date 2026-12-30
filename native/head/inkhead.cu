@@ -61,6 +61,45 @@ __global__ void project(const Pack *__restrict__ hidden, const Pack *__restrict_
     if constexpr (Pair) finish<FullPrecision>(acc2, other, row);
 }
 
+// Each warp reads a weight tile once for every active sequence.
+template<int N, bool Packed, bool FP32>
+__global__ void many(const Pack* hidden, const Pack* weight, const void* cache, float* out) {
+    unsigned row = blockIdx.x*rows + threadIdx.x/32, lane=threadIdx.x%32;
+    if(row >= vocab) return;
+    float acc[N][8]{};
+    #pragma unroll 3
+    for(unsigned i=0; i<width/256; ++i) {
+        const unsigned j=i*32+lane;
+        Pack w;
+        if constexpr(Packed) w=ink_pack::unpack(cache,weight,tiles,row*(width/256)+i,lane);
+        else w=weight[row*(width/8)+j];
+        #pragma unroll
+        for(int t=0;t<N;++t) {
+            Pack x=hidden[t*(width/8)+j];
+            #pragma unroll
+            for(int p=0;p<4;++p) {
+                float2 a=__bfloat1622float2(x.pair[p]), b=__bfloat1622float2(w.pair[p]);
+                acc[t][2*p]=fmaf(a.x,b.x,acc[t][2*p]);
+                acc[t][2*p+1]=fmaf(a.y,b.y,acc[t][2*p+1]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<N;++t) finish<FP32>(acc[t],out+t*vocab,row);
+}
+
+template<int N>
+int launch_many(const void* h, const void* w, const void* packed, float* logits, uint32_t* ids,
+                bool fp32, cudaStream_t st) {
+    auto fn=packed ? (fp32 ? many<N,true,true> : many<N,true,false>)
+                   : (fp32 ? many<N,false,true> : many<N,false,false>);
+    fn<<<(vocab+rows-1)/rows,rows*32,0,st>>>(static_cast<const Pack*>(h),
+        static_cast<const Pack*>(w),packed,logits);
+    if(int err=cudaGetLastError()) return err;
+    for(int i=0;i<N;++i) if(int err=ink_greedy(logits+i*vocab,ids+i,st)) return err;
+    return 0;
+}
+
 struct Choice { float score; unsigned id; };
 
 __device__ Choice better(Choice a, Choice b) {
@@ -179,4 +218,11 @@ extern "C" int ink_greedy(const float *logits, uint32_t *sampled_id, void *strea
         return -1;
     greedy<<<1, 1024, 0, static_cast<cudaStream_t>(stream)>>>(logits, sampled_id);
     return cudaGetLastError();
+}
+
+extern "C" int ink_head_lanes(int n, const void* h, const void* w, const void* packed,
+                              float* logits, uint32_t* ids, int fp32, void* stream) {
+    if(!h || !w || !logits || !ids || n<1 || n>4) return -1;
+    auto run = n==4 ? launch_many<4> : n==3 ? launch_many<3> : n==2 ? launch_many<2> : launch_many<1>;
+    return run(h,w,packed,logits,ids,fp32,static_cast<cudaStream_t>(stream));
 }

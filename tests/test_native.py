@@ -87,7 +87,8 @@ class NativeTest(unittest.TestCase):
 
     def test_tensor_prefill_validation(self):
         for kw in (dict(prefill_window=512), dict(mma_attention=True),
-                   dict(nvfp4_prefill=True), dict(block_prefill=True, prefill_window=128, nvfp4_prefill=1),
+                   dict(nvfp4_prefill=True), dict(row_major_experts=True),
+                   dict(block_prefill=True, prefill_window=128, nvfp4_prefill=1),
                    dict(block_prefill=True, mma_attention=1),
                    *(dict(block_prefill=True, prefill_window=n) for n in (True, 31, 128., 224, 4096))):
             with self.assertRaises(ValueError):

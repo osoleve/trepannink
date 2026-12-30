@@ -1,4 +1,5 @@
 // Independent scalar reference for the SM121 activation packer and MMA.
+#include <memory>
 #include "../../native/decode/moe.cu"
 #include <cstdio>
 #include <random>
@@ -151,6 +152,21 @@ void test(std::mt19937& rng,WideBlock* s,QuantRows<W>* q) {
         for(int i=0;i<n;i++) { int r=(29*i+3)%N; s->tiles[0].slot[i]=r*K+r%K; }
         scaled4<W><<<projection_grid(1),WideWarps*32>>>(mat,q,s,1);
         check(cudaDeviceSynchronize());
+        auto saved=std::make_unique<Work[]>(N);
+        for(int j=0;j<n;j++) {
+            int i=(29*j+3)%N;
+            saved[i]=s->rows[i];
+        }
+        scaled4<W,false><<<projection_grid(1),WideWarps*32>>>({w,sf,outer,outer+1},q,s,1);
+        check(cudaDeviceSynchronize());
+        for(int j=0;j<n;j++) {
+            int i=(29*j+3)%N;
+            auto result=[&](Work& r) -> BF* {
+                return up ? r.hidden[i%K] : r.down[i%K];
+            };
+            if(memcmp(result(saved[i]),result(s->rows[i]),(up ? M : H)*sizeof(BF)))
+                throw std::runtime_error("row-major MMA differs");
+        }
         for(int j=0;j<n;j++) for(int c=0;c<(up ? M : H);c+=37) {
             int i=(29*j+3)%N;
             float ref,got;

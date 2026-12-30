@@ -23,10 +23,13 @@ void ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, v
              void* extra = nullptr);
 // For multi-row calls, before_last optionally receives the three BF16
 // history rows of this convolution just before the final position.
+// Optional independent, non-consecutive token rows. One history per row.
+struct InkHistories { void* cache[4]{}; };
 void ink_mid(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* attention,
              void* postcache, void* mlp_in, void* work, cudaStream_t, int rows = 1,
              void* before_last = nullptr, void* extra = nullptr,
-             bool active = true);
+             bool active = true, const InkHistories* lanes = nullptr);
 void ink_post(const InkResidualWeights&, int layer, void* mlp_out, void* postcache, void* out,
-              void* work, cudaStream_t, int rows = 1, void* before_last = nullptr);
+              void* work, cudaStream_t, int rows = 1, void* before_last = nullptr,
+              const InkHistories* lanes = nullptr);
 void ink_final(const InkResidualWeights&, void* blocks, void* hidden, void* final, cudaStream_t);

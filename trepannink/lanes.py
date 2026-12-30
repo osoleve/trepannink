@@ -1,10 +1,10 @@
-"""Exclusive two-stream mode for a fresh or reset native Decoder.
+"""Exclusive two- or four-stream mode for a fresh or reset native Decoder.
 
 A single scheduler owns this object and its decoder until decoder.close().
-Call step once per tick with either or both physical slots. Prefill and reset
-never alter the other slot. The prefix includes consumed IDs only.
+Call step once per tick with any nonempty subset of physical slots. Prefill and reset
+never alter another slot. The prefix includes consumed IDs only.
 
-Construction allocates a second full-capacity cache. Slots remain bound to
+Construction allocates one full-capacity cache per additional slot. Slots remain bound to
 distinct uint64 request IDs until reset or an explicit exact-prefix rebind.
 Prediction step numbers must be consecutive within a binding. Prompt-only
 steps consume tokens without advancing that counter.
@@ -17,7 +17,7 @@ steps consume tokens without advancing that counter.
 
 The transport checks sequence, request, step and record shape. Python checks
 finite values and greedy ID before returning an immutable payload. A failed
-native operation or invalid trace retires both lanes. Close the decoder and
+native operation or invalid trace retires all lanes. Close the decoder and
 create a fresh instance before resuming. Input validation runs before launch
 and may be retried.
 """
@@ -32,11 +32,6 @@ class _Slot(C.Structure):
                 ("step", C.c_uint64), ("record", C.c_void_p)]
 
 
-def _slot(slot):
-    if type(slot) is not int or slot not in (0, 1):
-        raise ValueError("expected slot 0 or 1")
-
-
 def _u64(i):
     if type(i) is not int or not 0 <= i < 2**64:
         raise ValueError("expected uint64 request and step")
@@ -48,33 +43,47 @@ def _token(token):
 
 
 class Lanes:
-    def __init__(self, decoder):
+    def __init__(self, decoder, width=2):
+        if type(width) is not int or width not in (2, 4):
+            raise ValueError("expected two or four lanes")
+        self.width = width
         if not decoder.handle or decoder._active or decoder._prefix is not None:
             raise RuntimeError("lanes require an idle decoder without a snapshot")
         self._decoder = decoder
         self._lock = Lock()
         self._failed = False
-        self._buffers = [C.create_string_buffer(ROW_BYTES) for _ in range(2)]
-        self._ids = [[], []]
-        self._owner = [None, None]
-        self._next = [None, None]
+        self._buffers = [C.create_string_buffer(ROW_BYTES) for _ in range(width)]
+        self._ids = [[] for _ in range(width)]
+        self._saved = [()] * width
+        self._owner = [None] * width
+        self._next = [None] * width
         lib = decoder.lib
         ptr = C.c_void_p
-        lib.ink_lanes_enable.argtypes = [ptr]
+        if width == 4 and not hasattr(lib, "ink_four_enable"):
+            raise RuntimeError("Rebuild native/decode for four lanes")
+        enable = lib.ink_four_enable if width == 4 else lib.ink_lanes_enable
+        self._step = lib.ink_four_step if width == 4 else lib.ink_lanes_step
+        enable.argtypes = [ptr]
+        if hasattr(lib, "ink_lane_snapshot"):
+            lib.ink_lane_snapshot.argtypes = [ptr, C.c_int, C.c_int]
         lib.ink_lane_reset.argtypes = [ptr, C.c_int]
         lib.ink_lane_prefill.argtypes = [ptr, C.c_int, C.POINTER(C.c_int32), C.c_int]
-        lib.ink_lanes_step.argtypes = [ptr, C.POINTER(_Slot)]
-        decoder._check(lib.ink_lanes_enable(decoder.handle))
+        self._step.argtypes = [ptr, C.POINTER(_Slot)]
+        decoder._check(enable(decoder.handle))
+
+    def _slot(self, slot):
+        if type(slot) is not int or not 0 <= slot < self.width:
+            raise ValueError("invalid lane index")
 
     def _healthy(self):
         if self._failed or not self._decoder.handle:
             raise RuntimeError("closed or failed lane decoder")
 
     def _request(self, slot, request):
-        _slot(slot)
+        self._slot(slot)
         _u64(request)
-        if self._owner[1-slot] == request:
-            raise ValueError("request already bound to the other slot")
+        if any(other == request and i != slot for i, other in enumerate(self._owner)):
+            raise ValueError("request already bound to another slot")
 
     def _check(self, slot, request, count):
         self._request(slot, request)
@@ -86,7 +95,7 @@ class Lanes:
     def prefix(self, slot):
         with self._lock:
             self._healthy()
-            _slot(slot)
+            self._slot(slot)
             return tuple(self._ids[slot])
 
     def rebind(self, slot, ids, request):
@@ -102,14 +111,48 @@ class Lanes:
             self._owner[slot] = request
             self._next[slot] = None
 
+    def saved(self, slot):
+        with self._lock:
+            self._healthy()
+            self._slot(slot)
+            return self._saved[slot]
+
+    def checkpoint(self, slot):
+        """Preserve the consumed prompt even if a later sampled reply diverges."""
+        with self._lock:
+            self._healthy()
+            self._slot(slot)
+            if not 0 < len(self._ids[slot]) < self._decoder.capacity:
+                raise ValueError("invalid prefix length")
+            d = self._decoder
+            self._failed = True
+            d._check(d.lib.ink_lane_snapshot(d.handle, slot, 1))
+            self._saved[slot] = tuple(self._ids[slot])
+            self._failed = False
+
+    def restore(self, slot, request):
+        with self._lock:
+            self._healthy()
+            self._request(slot, request)
+            if not self._saved[slot] or self._owner[slot] == request:
+                raise ValueError("expected a saved prefix and a new request")
+            d = self._decoder
+            self._failed = True
+            d._check(d.lib.ink_lane_snapshot(d.handle, slot, 0))
+            self._ids[slot] = list(self._saved[slot])
+            self._owner[slot] = request
+            self._next[slot] = None
+            self._failed = False
+
     def reset(self, slot):
         with self._lock:
             self._healthy()
-            _slot(slot)
+            self._slot(slot)
             d = self._decoder
             self._failed = True
             d._check(d.lib.ink_lane_reset(d.handle, slot))
             self._ids[slot].clear()
+            self._saved[slot] = ()
             self._owner[slot] = self._next[slot] = None
             self._failed = False
 
@@ -135,9 +178,9 @@ class Lanes:
         """Map slot -> (token, request, step, predict) to (greedy, bytes) or None."""
         with self._lock:
             self._healthy()
-            if not isinstance(inputs, dict) or not 1 <= len(inputs) <= 2:
-                raise ValueError("expected one or two lane inputs")
-            slots = (_Slot * 2)(_Slot(-1), _Slot(-1))
+            if not isinstance(inputs, dict) or not 1 <= len(inputs) <= self.width:
+                raise ValueError("invalid lane batch size")
+            slots = (_Slot * self.width)(*(_Slot(-1) for _ in range(self.width)))
             for slot, (token, request, step, predict) in inputs.items():
                 self._check(slot, request, 1)
                 _token(token)
@@ -148,13 +191,13 @@ class Lanes:
                     raise ValueError("nonconsecutive prediction step")
                 output = C.addressof(self._buffers[slot]) if predict else None
                 slots[slot] = _Slot(token, 0, request, step, output)
-            if len(inputs) == 2 and slots[0].request == slots[1].request:
+            if len({slots[i].request for i in inputs}) != len(inputs):
                 raise ValueError("duplicate lane request")
-            # Once the kernel may have advanced either cache, any failure,
-            # including a corrupt trace, invalidates both host histories.
+            # Once the kernel may have advanced a cache, any failure,
+            # including a corrupt trace, invalidates all host histories.
             self._failed = True
             d = self._decoder
-            d._check(d.lib.ink_lanes_step(d.handle, slots))
+            d._check(self._step(d.handle, slots))
             results = {}
             for slot, item in enumerate(slots):
                 if item.token == -1:

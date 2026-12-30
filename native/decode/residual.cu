@@ -225,6 +225,16 @@ __global__ void attention_history(const B* attention, const B* conv, Cache* cach
     }
 }
 
+// Unlike prompt blocks these rows have no temporal dependency.
+template<bool mlp>
+__global__ void lane_history(const B* input, const B* conv, InkHistories caches, Work* w, B* out) {
+    int t=blockIdx.y, i=blockIdx.x*T+threadIdx.x;
+    auto cache=static_cast<Cache*>(caches.cache[t]);
+    float v=convolve(input+t*D,conv,mlp ? cache->mlp : cache->attention,i);
+    if constexpr (mlp) out[t*D+i]=w[t].residual[i]+v;
+    else w[t].residual[i]=v;
+}
+
 template<bool batch>
 __global__ void mid(const B* blocks, int n, const B* hidden, bool boundary,
                     const B* attention, const B* conv, Cache* cache, const float* query,
@@ -607,17 +617,19 @@ void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
 
 void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
              void* postcache, void* mlp_in, void* work, cudaStream_t s, int rows, void* before_last,
-             void* extra, bool active) {
+             void* extra, bool active, const InkHistories* lanes) {
     auto p = prefix(layer);
     Output out{{(B*)mlp_in}, {bf(w,p+"mlp_norm.weight")}};
     auto conv = bf(w,p+"attn_sconv.weight");
-    if (rows >= 4)
+    if (lanes)
+        lane_history<false><<<dim3(D/T,rows),T,0,s>>>((B*)attention,conv,*lanes,(Work*)work,nullptr);
+    else if (rows >= 4)
         parallel_history<false><<<dim3(D/T,rows-3),T,0,s>>>(
             (B*)attention,conv,(Cache*)postcache,(Work*)work,nullptr,rows,(History*)before_last);
     else if (rows > 1)
         attention_history<<<D/T,T,0,s>>>((B*)attention,conv,(Cache*)postcache,(Work*)work,rows,
                                         (History*)before_last);
-    auto launch = rows > 1 ? mid<true> : mid<false>;
+    auto launch = lanes || rows > 1 ? mid<true> : mid<false>;
     launch<<<dim3(1,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, layer%6 == 0,
                                     (B*)attention, conv, (Cache*)postcache,
                                     fp(w,"attn_res.mlp_queries."+std::to_string(layer)), (Work*)work, out);
@@ -625,7 +637,12 @@ void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
 }
 
 void ink_post(W w, int layer, void* mlp_out, void* postcache, void* out, void* work, cudaStream_t s,
-              int rows, void* before_last) {
+              int rows, void* before_last, const InkHistories* lanes) {
+    if (lanes) {
+        lane_history<true><<<dim3(D/T,rows),T,0,s>>>(
+            (B*)mlp_out,bf(w,prefix(layer)+"mlp_sconv.weight"),*lanes,(Work*)work,(B*)out);
+        return;
+    }
     if (rows >= 4) {
         parallel_history<true><<<dim3(D/T,rows-3),T,0,s>>>(
             (B*)mlp_out,bf(w,prefix(layer)+"mlp_sconv.weight"),(Cache*)postcache,

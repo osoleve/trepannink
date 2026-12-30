@@ -1,4 +1,4 @@
-"""Continuously admit text requests to two independent native KV lanes."""
+"""Continuously admit text requests to independent native KV lanes."""
 from collections import deque
 from dataclasses import dataclass, field
 import hashlib
@@ -21,6 +21,8 @@ class _Job:
     seed: int
     request: int
     sampler: object
+    ignore_eos: bool = False
+    salt: str = ""
     cached: int = 0
     consumed: int = 0
     step: int = 0
@@ -51,12 +53,16 @@ class Continuous:
     """One GPU thread. HTTP consumers drain at most two waiting rows each."""
     continuous = True
 
-    def __init__(self, decoder, *, lanes=None):
+    def __init__(self, decoder, *, lanes=None, width=2, snapshots=False):
         self.capacity = decoder.capacity
         if lanes is None:
             from .lanes import Lanes
-            lanes = Lanes(decoder)
+            lanes = Lanes(decoder, width)
         self.lanes = lanes
+        self.width = width
+        self.snapshots = snapshots
+        self.salts = [None] * width
+        self.chunk = getattr(decoder, "prefill_window", None) or 32
         self._local = local()
         self.cv = Condition()
         self.waiting = deque()
@@ -80,11 +86,11 @@ class Continuous:
         return self._local.cached
 
     def generate(self, ids, *, steps, settings, seed, request, sampler, incremental,
-                 pipeline, cancelled, image_embeddings):
+                 pipeline, cancelled, image_embeddings, ignore_eos=False, cache_salt=""):
         if (image_embeddings is not None or not ids or len(ids)+steps > self.capacity
                 or steps < 1 or any(type(x) is not int or not 0 <= x < VOCAB for x in ids)):
             raise ValueError("bad text request")
-        job = _Job(list(ids), steps, settings, seed, request, sampler)
+        job = _Job(list(ids), steps, settings, seed, request, sampler, ignore_eos, cache_salt)
         with self.cv:
             if self.closing or self.error:
                 raise RuntimeError("worker unavailable")
@@ -119,21 +125,31 @@ class Continuous:
         for i in list(self.slots):
             if self.slots[i].finished:
                 del self.slots[i]
-        while self.waiting and len(self.slots) < 2:
+        while self.waiting and len(self.slots) < self.width:
             j = self.waiting.popleft()
             if j.finished:
                 continue
-            free = [i for i in (0, 1) if i not in self.slots]
+            free = [i for i in range(self.width) if i not in self.slots]
             saved = {i: self.lanes.prefix(i) for i in free}
-            hits = [i for i, p in saved.items() if p and len(p) < len(j.ids)
-                    and tuple(j.ids[:len(p)]) == p]
+            hits = []
+            for i in free:
+                if self.salts[i] != j.salt:
+                    continue
+                options = [saved[i], self.lanes.saved(i)] if self.snapshots else [saved[i]]
+                for restore, p in enumerate(options):
+                    if p and len(p) < len(j.ids) and tuple(j.ids[:len(p)]) == p:
+                        hits.append((len(p), i, -restore))
             if hits:
-                i = max(hits, key=lambda lane: len(saved[lane]))
-                self.lanes.rebind(i, saved[i], j.request)
-                j.consumed = j.cached = len(saved[i])
+                length, i, restore = max(hits)
+                if restore:
+                    self.lanes.restore(i, j.request)
+                else:
+                    self.lanes.rebind(i, saved[i], j.request)
+                j.consumed = j.cached = length
             else:
                 i = min(free, key=lambda lane: len(saved[lane]))
                 self.lanes.reset(i)
+            self.salts[i] = j.salt
             self.slots[i] = j
 
     def _run(self):
@@ -153,10 +169,12 @@ class Continuous:
                 for i, j in ready.items():
                     remaining = len(j.ids)-1-j.consumed
                     if remaining:
-                        chunk = j.ids[j.consumed:j.consumed+min(32, remaining)]
+                        chunk = j.ids[j.consumed:j.consumed+min(self.chunk, remaining)]
                         self.lanes.prefill(i, chunk, j.request)
                         j.consumed += len(chunk)
                     else:
+                        if self.snapshots and not j.step and j.consumed:
+                            self.lanes.checkpoint(i)
                         inputs[i] = (j.token, j.request, j.step, True)
                 if inputs:
                     results = self.lanes.step(inputs)
@@ -166,7 +184,7 @@ class Continuous:
                         with self.cv:
                             if not j.finished:
                                 j.out.append(row)
-                                j.finished = j.step == j.steps or row.token in STOP_IDS
+                                j.finished = j.step == j.steps or (not j.ignore_eos and row.token in STOP_IDS)
                             self.cv.notify_all()
         except Exception as exc:
             with self.cv:

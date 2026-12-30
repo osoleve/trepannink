@@ -25,6 +25,40 @@ def _fake():
 
 
 class LaneTests(unittest.TestCase):
+    def test_four_sparse_mixed_and_snapshots(self):
+        _, d = _fake()
+        d.lib.ink_four_step.side_effect = d.lib.ink_lanes_step.side_effect
+        lanes = Lanes(d, width=4)
+        for i in range(4):
+            lanes.prefill(i, [10+i], i)
+            lanes.checkpoint(i)
+        self.assertEqual(lanes.step({i: (20+i, i, 0, i != 1) for i in range(4)}),
+                         {0: (21, 20), 1: None, 2: (23, 22), 3: (24, 23)})
+        self.assertEqual(lanes.step({3: (4, 3, 1, True), 1: (5, 1, 0, True)}),
+                         {1: (6, 5), 3: (5, 4)})
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            lanes.restore(0, 3)
+        lanes.restore(3, 42)
+        self.assertEqual(lanes.prefix(3), (13,))
+        self.assertEqual(lanes.prefix(1), (11, 21, 5))
+        lanes.reset(2)
+        self.assertEqual(lanes.saved(2), ())
+        self.assertEqual(lanes.saved(1), (11,))
+        with self.assertRaises(ValueError):
+            lanes.restore(2, 8)
+        with self.assertRaises(ValueError):
+            lanes.prefill(4, [10], 8)
+        d.lib.ink_four_enable.assert_called_once_with(d.handle)
+        self.assertEqual(d.lib.ink_four_step.call_count, 2)
+
+    @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in four-lane CUDA test")
+    def test_four_device(self):
+        from bench.check_four import verify
+        with Decoder(os.environ["TREPANNINK_FOUR_MODEL"], 2048, head_dtype="float32",
+                     block_prefill=True, release_file_cache=True, prefill_window=2048,
+                     mma_attention=True, nvfp4_prefill=True, row_major_experts=True) as d:
+            verify(d)
+
     def test_mixed_single_and_reset(self):
         lanes, d = _fake()
         lanes.prefill(1, [11, 12], 9)

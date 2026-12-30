@@ -22,9 +22,10 @@ int ink_fp32_head(const ink_decoder *);
  * expert window (zero if off) plus one if tensor attention is enabled. */
 int ink_tensor_prefill(const ink_decoder *);
 /* Option 8192 packs private expert weights and enables block-scaled
- * products for wide NVFP4 layers. Requires tensor experts. */
+ * products for wide NVFP4 layers. Requires tensor experts. Add 16384
+ * for row-major storage. Returns 0 for off, 1 tiled, 2 row-major. */
 int ink_nvfp4_prefill(const ink_decoder *);
-/* Exclusive mode for two independent causal streams. Enable on an idle,
+/* Exclusive mode for two or four independent causal streams. Enable on an idle,
  * reset decoder without a saved prefix. Once enabled use only these lane
  * calls and ink_close. Each array index denotes a fixed physical slot.
  * token=-1 means inactive. A null record consumes a prompt token only.
@@ -37,6 +38,10 @@ typedef struct {
     void *record;
 } ink_lane;
 int ink_lanes_enable(ink_decoder *);
+/* Four-slot ABI uses its own step call. One optional prefix per slot. */
+int ink_four_enable(ink_decoder *);
+int ink_four_step(ink_decoder *, ink_lane slots[4]);
+int ink_lane_snapshot(ink_decoder *, int slot, int save);
 int ink_lane_reset(ink_decoder *, int slot);
 int ink_lane_prefill(ink_decoder *, int slot, const int32_t *ids, int count);
 int ink_lanes_step(ink_decoder *, ink_lane slots[2]);

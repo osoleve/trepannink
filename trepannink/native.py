@@ -139,7 +139,7 @@ class Decoder:
     def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
                  release_file_cache=False, head_dtype='bfloat16', prefill_window=None,
-                 mma_attention=False, nvfp4_prefill=False):
+                 mma_attention=False, nvfp4_prefill=False, row_major_experts=False):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
@@ -166,6 +166,9 @@ class Decoder:
             raise ValueError("tensor-core prefill needs block_prefill")
         self.prefill_window = prefill_window
         self.mma_attention = mma_attention
+        if type(row_major_experts) is not bool or (row_major_experts and not nvfp4_prefill):
+            raise ValueError("row-major expert override requires NVFP4 prefill")
+        self.row_major_experts = row_major_experts
         self.nvfp4_prefill = nvfp4_prefill
         root = Path(path).resolve(strict=True)
         self.lib = _library()
@@ -187,11 +190,13 @@ class Decoder:
                 flags |= 512
             if nvfp4_prefill:
                 flags |= 8192
+            if row_major_experts:
+                flags |= 16384
             if release_file_cache:
                 flags |= 64
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
         self._check(not self.handle)
-        if nvfp4_prefill and self.lib.ink_nvfp4_prefill(self.handle) != 1:
+        if nvfp4_prefill and self.lib.ink_nvfp4_prefill(self.handle) != 1 + int(row_major_experts):
             self.close()
             raise RuntimeError("native NVFP4 prefill mode mismatch")
         if self.lib.ink_fp32_head(self.handle) != int(head_dtype == "float32"):
