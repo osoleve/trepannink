@@ -37,14 +37,15 @@ class FourClients(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             fixture = Path(tmp)/"fixture.json"
             fixture.write_text("[]")
-            for flags in ([], ["--tiled-experts"], ["--no-fork-cache"]):
+            for flags in ([], ["--tiled-experts"], ["--no-fork-cache"], ["--direct-trace"]):
                 argv = ["replay", str(fixture), "out", "--candidate", "model", *flags]
                 with patch.object(sys, "argv", argv), patch("bench.four_server.run") as run, \
                         patch("bench.last_note.os.umask"):
                     main()
                     run.assert_called_once_with([], Path("model"), Path("out"),
                                                 row_major="--tiled-experts" not in flags,
-                                                fork_cache="--no-fork-cache" not in flags)
+                                                fork_cache="--no-fork-cache" not in flags,
+                                                direct="--direct-trace" in flags)
 
     def test_replay(self):
         baseline = RESULTS/"four-vllm.jsonl"

@@ -41,7 +41,7 @@ class TimedLanes:
         self.ticks.append(("prefill", len(ids), start, clock()))
 
 
-def handler(engine, sampler, tok, folder):
+def handler(engine, sampler, tok, folder, *, direct=False):
     serial = count(1)
 
     class Adapter(BaseHTTPRequestHandler):
@@ -69,7 +69,7 @@ def handler(engine, sampler, tok, folder):
                                    sampler=sampler, image_embeddings=None, ignore_eos=ignore,
                                    cache_salt=salt)
             tokens = []
-            with Reader(folder, request, ids, settings=settings, seed=seed) as reader:
+            with Reader(folder, request, ids, settings=settings, seed=seed, direct=direct) as reader:
                 for row in rows:
                     reader.add(row)
                     tokens.append(row.token)
@@ -94,7 +94,7 @@ def handler(engine, sampler, tok, folder):
 
 
 @contextmanager
-def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True):
+def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, direct=False):
     from tokenizers import Tokenizer
     check(_digest(model/"config.json") == RELEASE, "release checkpoint only")
     tok = Tokenizer.from_file(str(model/"tokenizer.json"))
@@ -105,7 +105,7 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True):
                   nvfp4_prefill=True, row_major_experts=row_major) as decoder, GpuSampler() as sampler):
         lanes = TimedLanes(verify(decoder))
         with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache) as engine,
-              ThreadingHTTPServer(("127.0.0.1", 0), handler(engine, sampler, tok, folder)) as server):
+              ThreadingHTTPServer(("127.0.0.1", 0), handler(engine, sampler, tok, folder, direct=direct)) as server):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
@@ -117,8 +117,9 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True):
                     json.dump(lanes.ticks, f)
 
 
-def run(queue, model, out, *, row_major=True, fork_cache=True):
+def run(queue, model, out, *, row_major=True, fork_cache=True, direct=False):
     folder = out.with_suffix(".captures")
     build = _digest(Path(__file__).resolve().parents[1]/"native/decode/libtrepannink.so")
-    with candidate(model, folder, row_major=row_major, fork_cache=fork_cache) as port:
-        replay(queue, port, out, "candidate", build, fork_cache=fork_cache, row_major=row_major)
+    with candidate(model, folder, row_major=row_major, fork_cache=fork_cache, direct=direct) as port:
+        replay(queue, port, out, "candidate", build, fork_cache=fork_cache, row_major=row_major,
+               direct=direct)

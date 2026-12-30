@@ -98,7 +98,7 @@ def counters(port):
     return out
 
 
-def replay(queue, port, out, arm, build, *, fork_cache=None, row_major=None):
+def replay(queue, port, out, arm, build, *, fork_cache=None, row_major=None, direct=False):
     check(len(queue) >= 4 and len({x["key"] for x in queue}) == len(queue), "need four distinct cases")
     salt = secrets.token_hex(16)
     barrier = threading.Barrier(5, timeout=60)
@@ -164,7 +164,7 @@ def replay(queue, port, out, arm, build, *, fork_cache=None, row_major=None):
     if arm == "vllm":
         summary["preemptions"] = delta["num_preemptions_total"]
     else:
-        summary.update(fork_cache=fork_cache, row_major=row_major)
+        summary.update(fork_cache=fork_cache, row_major=row_major, direct_trace=direct)
     print(json.dumps(summary), flush=True)
     with out.open("x") as f:
         for row in [summary, *results]:
@@ -183,8 +183,9 @@ def main():
     p.add_argument("--no-fork-cache", action="store_true", help="disable parent checkpoints")
     p.add_argument("--tiled-experts", action="store_true", help="use the earlier tiled storage layout")
     p.add_argument("--limit", type=int)
+    p.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
     args = p.parse_args()
-    if (args.tiled_experts or args.no_fork_cache) and (not args.candidate or args.extract):
+    if (args.tiled_experts or args.no_fork_cache or args.direct_trace) and (not args.candidate or args.extract):
         p.error("storage and cache switches require a candidate replay")
     if args.extract:
         with args.out.open("x") as f:
@@ -194,7 +195,7 @@ def main():
     if args.candidate:
         from bench.four_server import run
         return run(queue, args.candidate, args.out, row_major=not args.tiled_experts,
-                   fork_cache=not args.no_fork_cache)
+                   fork_cache=not args.no_fork_cache, direct=args.direct_trace)
     check(args.build, "provide vLLM build")
     replay(queue, args.port, args.out, "vllm", args.build)
 

@@ -51,7 +51,7 @@ def advance(case, state, messages, step):
         messages.append(dict(role="system", content=step["system_after"]))
 
 
-def live(plan, port, folder, arm, *, fork_cache=False):
+def live(plan, port, folder, arm, *, fork_cache=False, direct=False):
     salt = secrets.token_hex(16)
     gate = Barrier(5, timeout=90)
 
@@ -131,6 +131,7 @@ def live(plan, port, folder, arm, *, fork_cache=False):
                   tokens_s=total["generated"]/seconds, **total)
     if arm == "candidate":
         result["fork_cache"] = fork_cache
+        result["direct_trace"] = direct
     print(json.dumps(result), flush=True)
     with (folder/"summary.jsonl").open("x") as out:
         for r in [result, *rows]:
@@ -145,9 +146,10 @@ def main():
     parser.add_argument("--candidate", type=Path)
     parser.add_argument("--no-fork-cache", action="store_true", help="disable parent checkpoints")
     parser.add_argument("--extract", action="store_true")
+    parser.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
     args = parser.parse_args()
-    if args.no_fork_cache and (not args.candidate or args.extract):
-        parser.error("--no-fork-cache requires a candidate run")
+    if (args.no_fork_cache or args.direct_trace) and (not args.candidate or args.extract):
+        parser.error("cache and storage switches require a candidate run")
     if args.extract:
         with args.out.open("x") as out:
             json.dump(extract(args.source), out)
@@ -157,10 +159,11 @@ def main():
     ctx = nullcontext(8004)
     if args.candidate:
         from bench.four_server import candidate
-        ctx = candidate(args.candidate, args.out/"captures", CAP, fork_cache=not args.no_fork_cache)
+        ctx = candidate(args.candidate, args.out/"captures", CAP, fork_cache=not args.no_fork_cache,
+                        direct=args.direct_trace)
     with ctx as port:
         live(plan, port, args.out, "candidate" if args.candidate else "vllm",
-             fork_cache=bool(args.candidate and not args.no_fork_cache))
+             fork_cache=bool(args.candidate and not args.no_fork_cache), direct=args.direct_trace)
 
 
 if __name__ == "__main__":

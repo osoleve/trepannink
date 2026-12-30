@@ -20,7 +20,15 @@ build/counters: counters.cpp
 build/stream: stream.cu
 	mkdir -p build
 	$(NVCC) $(FLAGS) $< $(LIB) -lcublas -o $@
-.PHONY: diagnostic four-diagnostic
+.PHONY: diagnostic four-diagnostic four-attention
+four-attention: four-diagnostic
+	test -n "$(PREVIOUS)"
+	$(NVCC) $(FLAGS) --shared -Xcompiler=-fPIC,-pthread -I$(D) -o build/previous_attention.so \
+	    attention_variant.cu "$(PREVIOUS)" $(LIB) -lcublas
+	$(NVCC) $(FLAGS) --shared -Xcompiler=-fPIC,-pthread -o build/four/native/decode/libtrepannink.so \
+	    four_swap.cu $(D)/moe.o $(D)/attention.o $(D)/residual.o \
+	    ../../native/head/inkhead.o ../../native/inktrace.o $(LIB) -lcublas
+
 four-diagnostic:
 	$(MAKE) -C $(D)
 	$(MAKE) -C ../../native/sampler

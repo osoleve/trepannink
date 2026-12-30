@@ -29,7 +29,7 @@ from trepannink.sampling import Settings
 from trepannink.serve import RELEASE
 
 
-def run(model, fixture, folder, counters, stages=False):
+def run(model, fixture, folder, counters, stages=False, direct=False):
     check(_digest(model/"config.json") == RELEASE, "release checkpoint only")
     queue = json.loads(fixture.read_bytes())
     reference = Path(__file__).parents[1]/"results/four-fork-routes.json"
@@ -51,7 +51,8 @@ def run(model, fixture, folder, counters, stages=False):
             item = queue[case]["calls"][call]
             ids = item["ids"]
             jobs.append(_Job(ids, STEPS, Settings(), item["seed"], i, sampler, ignore_eos=True))
-            readers.append(stack.enter_context(Reader(folder, i, ids, settings=Settings(), seed=item["seed"])))
+            readers.append(stack.enter_context(Reader(folder, i, ids, settings=Settings(),
+                                                      seed=item["seed"], direct=direct)))
             hashes.append(sha256())
             lanes.prefill(i, ids[:-1], i)
             lanes.checkpoint(i)
@@ -111,7 +112,8 @@ def run(model, fixture, folder, counters, stages=False):
     for reader in readers:
         check(reader.count == STEPS and
               reader.path.with_suffix(".bin").stat().st_size == STEPS*(ROW_BYTES+4), "short capture")
-    return dict(fixture=report["fixture"], payload_sha256=payloads, windows=windows, build=build)
+    return dict(fixture=report["fixture"], payload_sha256=payloads, windows=windows, build=build,
+                direct_trace=direct)
 
 
 if __name__ == "__main__":
@@ -122,8 +124,9 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--counters", choices=("user", "sudo"))
     mode.add_argument("--stages", action="store_true", help="time each stage with extra GPU markers")
+    parser.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
     args = parser.parse_args()
     args.folder.mkdir(mode=0o700)
-    result = run(args.model, args.fixture, args.folder, args.counters, args.stages)
+    result = run(args.model, args.fixture, args.folder, args.counters, args.stages, args.direct_trace)
     with (args.folder/"summary.json").open("x") as f:
         print(json.dumps(result, indent=2), file=f)

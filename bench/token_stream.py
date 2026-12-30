@@ -29,7 +29,8 @@ def request_body(ids, count, salt):
 class Reader:
     """Record and reduce every payload before acknowledging the request."""
 
-    def __init__(self, folder, request, ids, *, settings=Settings(0, 1), seed=77):
+    def __init__(self, folder, request, ids, *, settings=Settings(0, 1), seed=77, direct=False):
+        self.direct = direct
         self.settings, self.seed = settings, seed
         self.prefix = hashlib.sha256(packed(ids))
         self.trace = hashlib.sha256()
@@ -39,7 +40,12 @@ class Reader:
         self.path = folder / f"{request:04d}"
 
     def __enter__(self):
-        self.binary = self.path.with_suffix(".bin").open("xb")
+        path = self.path.with_suffix(".bin")
+        if self.direct:
+            from bench.direct_trace import DirectTrace
+            self.binary = DirectTrace(path)
+        else:
+            self.binary = path.open("xb")
         try:
             self.frames = self.path.with_suffix(".jsonl").open("x", encoding="utf-8")
         except BaseException:
