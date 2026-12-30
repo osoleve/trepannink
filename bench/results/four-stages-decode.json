@@ -1,0 +1,57 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "payload_sha256": [
+    "9fe0a8278d9d5ce1f1c8e04252059d9c116ec098d9a9fa4e69f3da66c87f6403",
+    "d57c2fb2b3475ca2b19e970c0d3380907ec0a94420f1b52922ec69c86624e830",
+    "5955398fcfda7b19a828d2d1329af7f99a094118badf946514d8aa5e4ec88a20",
+    "00b64e2b1011bcad996d39956876444b0b69650763f79cd538f176c7f2686bbb"
+  ],
+  "windows": [
+    {
+      "first": 5,
+      "steps": 100,
+      "lane_ns": 5173866193,
+      "elapsed_ns": 5265055156,
+      "stage_ns": {
+        "embedding": 1108256,
+        "pre": 145034496,
+        "attention": 1768785280,
+        "mid": 140625120,
+        "experts": 2705344768,
+        "post": 32178336,
+        "final_with_head": 325270496
+      }
+    },
+    {
+      "first": 105,
+      "steps": 100,
+      "lane_ns": 5049910568,
+      "elapsed_ns": 5139920204,
+      "stage_ns": {
+        "embedding": 1079552,
+        "pre": 137431968,
+        "attention": 1653770784,
+        "mid": 132440640,
+        "experts": 2723369280,
+        "post": 25869184,
+        "final_with_head": 320812000
+      }
+    },
+    {
+      "first": 205,
+      "steps": 100,
+      "lane_ns": 5142304076,
+      "elapsed_ns": 5234341661,
+      "stage_ns": {
+        "embedding": 1016352,
+        "pre": 138286272,
+        "attention": 1706795648,
+        "mid": 132165792,
+        "experts": 2753941568,
+        "post": 26950912,
+        "final_with_head": 326008800
+      }
+    }
+  ],
+  "build": "f006311ac77ba9fd66b23940c6f94924e87dc03232c8b725ac414e825dbff3c6"
+}

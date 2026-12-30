@@ -20,7 +20,18 @@ build/counters: counters.cpp
 build/stream: stream.cu
 	mkdir -p build
 	$(NVCC) $(FLAGS) $< $(LIB) -lcublas -o $@
-.PHONY: diagnostic
+.PHONY: diagnostic four-diagnostic
+four-diagnostic:
+	$(MAKE) -C $(D)
+	$(MAKE) -C ../../native/sampler
+	mkdir -p build/four/native/decode build/four/native/sampler
+	cp ../../native/sampler/libinksampler.so build/four/native/sampler/
+	cp -R ../../trepannink build/four/
+	$(NVCC) $(FLAGS) --shared -Xcompiler=-fPIC,-pthread -o build/four/native/decode/libtrepannink.so \
+	    four_decoder.cu $(D)/moe.o $(D)/attention.o $(D)/residual.o \
+	    ../../native/head/inkhead.o ../../native/inktrace.o $(LIB) -lcublas
+	$(NVCC) $(FLAGS) --shared -Xcompiler=-fPIC -o build/four_project.so four_project.cu $(D)/moe.o $(LIB)
+
 diagnostic:
 	$(MAKE) -C $(D)
 	mkdir -p $(BUILD)

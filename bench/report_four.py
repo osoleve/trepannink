@@ -120,6 +120,24 @@ def compare_live(baseline, candidate):
     return dict(vllm=summarize(a, left), candidate=summarize(b, right))
 
 
+def live_digest(folder):
+    """Hash the cohort in case and turn order, excluding scheduling and request IDs."""
+    meta, rows = read_live(folder/"summary.jsonl")
+    check(meta["arm"] == "candidate", "live trace receipts required")
+    ordered = []
+    for row in rows:
+        data = json.loads((folder/(row["key"]+".json")).read_bytes())
+        logs = data["logs"]
+        check(data["row"]["id"] == row["key"] and len(logs) == row["calls"] and
+              sum(len(x["tokens"]) for x in logs) == row["generated"], "wrong live logs")
+        for j, x in enumerate(logs):
+            receipt = x["receipt"]
+            ordered.append((row["key"], j, x["ids"], x["seed"], x["tokens"],
+                            receipt["cached"], receipt["sha256"]))
+    return dict(fixture=meta["fixture"], calls=len(ordered), generated=meta["generated"],
+                sha256=digest(ordered))
+
+
 def timing(path):
     """Summarize worker wall times after the four separately salted warm-ups."""
     if path.is_dir():
@@ -284,10 +302,17 @@ if __name__ == "__main__":
     p.add_argument("candidate", type=Path)
     p.add_argument("--baseline", type=Path)
     p.add_argument("--previous", type=Path, help="compare cache boundaries and hashes across builds")
-    p.add_argument("--live", action="store_true", help="compare two closed-loop summary files")
+    p.add_argument("--live", action="store_true",
+                   help="compare live summaries with --baseline or private run folders with --previous")
     p.add_argument("--fixture", type=Path)
     p.add_argument("--timing", action="store_true", help="summarize local ticks including drain")
     args = p.parse_args()
+    if args.live and args.previous:
+        if args.baseline or args.fixture or args.timing:
+            p.error("use --live --previous on its own with two private run folders")
+        print(json.dumps(dict(previous=live_digest(args.previous),
+                              current=live_digest(args.candidate)), indent=2))
+        raise SystemExit(0)
     if args.baseline:
         report = compare_live if args.live else compare
         print(json.dumps(report(args.baseline, args.candidate), indent=2))

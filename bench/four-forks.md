@@ -1,5 +1,8 @@
 # Four clients on one Spark, revisited
 
+See [the next four-client run](four-experts.md) for the expert kernel
+measurements and updated replay.
+
 **The extra prompt checkpoint bought us 54,708 hits on the fixed replay.**
 Trepannink reached 62.02 generated tokens/s with all three loop endpoints
 and every logit recorded. That's 86.4% of the earlier vLLM rate. It still

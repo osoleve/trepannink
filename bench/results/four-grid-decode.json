@@ -1,0 +1,42 @@
+{
+  "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+  "payload_sha256": [
+    "9fe0a8278d9d5ce1f1c8e04252059d9c116ec098d9a9fa4e69f3da66c87f6403",
+    "d57c2fb2b3475ca2b19e970c0d3380907ec0a94420f1b52922ec69c86624e830",
+    "5955398fcfda7b19a828d2d1329af7f99a094118badf946514d8aa5e4ec88a20",
+    "00b64e2b1011bcad996d39956876444b0b69650763f79cd538f176c7f2686bbb"
+  ],
+  "windows": [
+    {
+      "first": 5,
+      "steps": 100,
+      "lane_ns": 5270967111,
+      "elapsed_ns": 5370238369,
+      "read": 943857480192,
+      "write": 63708901888,
+      "bins": 5369,
+      "max_bin_ns": 2568179
+    },
+    {
+      "first": 105,
+      "steps": 100,
+      "lane_ns": 5386128622,
+      "elapsed_ns": 5487517178,
+      "read": 962263792384,
+      "write": 63934919424,
+      "bins": 5490,
+      "max_bin_ns": 2321073
+    },
+    {
+      "first": 205,
+      "steps": 100,
+      "lane_ns": 5207575242,
+      "elapsed_ns": 5308321982,
+      "read": 967826008320,
+      "write": 64496007168,
+      "bins": 5312,
+      "max_bin_ns": 2569106
+    }
+  ],
+  "build": "d39822b5df570d870b7a2cf73366cb31eb055cdbfef1cf98cbe3c9284aeb32c6"
+}

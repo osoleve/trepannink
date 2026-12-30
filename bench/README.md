@@ -1,6 +1,7 @@
 # Paired speed screen
 
-For multi-turn throughput with four active clients, see
+For the latest four-client results, see [expert bandwidth](four-experts.md).
+For the conversation cache and multi-turn methodology, see
 [The Last Note](four-forks.md). It includes a closed-loop simulation and a
 separate replay with identical prompts and completion budgets.
 

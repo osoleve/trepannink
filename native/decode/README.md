@@ -39,9 +39,12 @@ from rows 126, 210 and 294. An intervention runs before publication, and
 the same stream orders publication before the next forward reuses the rows.
 
 For block prefill the router gives each selected expert a contiguous
-range of groups. Each group contains one to five token slots. The grid
-moves across groups in x and strips of four matrix rows in y, so adjacent
-groups can reuse weights. Every valid slot has one writer. Mixing still
+range of groups. Each group contains one to five token slots. For up to
+four rows of input with row-major weights, the [four-client kernel](../../bench/four-experts.md)
+walks a flat list of three-row strips. Consecutive blocks work on adjacent
+output rows of the same expert. This includes the active subsets of the
+four-lane decoder. The other grouped kernels move across groups in x and
+strips of four matrix rows in y. Every valid slot has one writer. Mixing still
 uses sorted expert IDs. The [replay diagnostic](../../bench/expert-traffic.md)
 compares the grouped result with serial evaluation on all 48 visits.
 

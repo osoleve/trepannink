@@ -8,7 +8,7 @@ from unittest.mock import Mock, call, patch
 from bench.four_boundaries import fresh, segments
 from bench.last_note import main
 from bench.report_four import (cache_by_branch, compare, compare_builds, compare_live, extra_hits,
-                               read_run, timing)
+                               live_digest, read_run, timing)
 
 
 RESULTS = Path(__file__).with_name("results")
@@ -77,12 +77,35 @@ class FourClients(unittest.TestCase):
                 compare(baseline, p)
 
     def test_live_runs(self):
-        for name in ("four-live-rows.jsonl", "four-fork-live.jsonl"):
+        for name in ("four-live-rows.jsonl", "four-fork-live.jsonl", "four-projection-live.jsonl"):
             report = compare_live(RESULTS/"four-live-vllm.jsonl", RESULTS/name)
             for arm in report.values():
                 self.assertGreater(arm["tools"], 0)
                 self.assertGreater(arm["generated"], 0)
                 self.assertEqual((arm["replies"], arm["errors"]), (16, 0))
+
+    def test_live_digest_excludes_scheduling(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            inputs = []
+            for i in range(4):
+                row = dict(key=str(i), calls=1, generated=1, prompt=2, tools=0, cached=0, start=0,
+                           end=10**9)
+                inputs.append(row)
+                log = dict(ids=[i, 2], seed=i, tokens=[42],
+                           receipt=dict(request=i, cached=0, sha256="a"*64))
+                case = dict(row=dict(id=str(i)), logs=[log])
+                (path/f"{i}.json").write_text(json.dumps(case))
+            meta = dict(arm="candidate", calls=4, prompt=8, generated=4, tools=0, cached=0, seconds=1,
+                        tokens_s=4, fixture="test")
+            (path/"summary.jsonl").write_text("\n".join(map(json.dumps, [meta, *inputs])))
+            expected = live_digest(path)
+            log["receipt"]["request"] = 100
+            (path/"3.json").write_text(json.dumps(case))
+            self.assertEqual(live_digest(path), expected)
+            log["receipt"]["sha256"] = "b"*64
+            (path/"3.json").write_text(json.dumps(case))
+            self.assertNotEqual(live_digest(path), expected)
 
     def test_reused_parent(self):
         run = RESULTS/"four-fork.jsonl"
@@ -101,8 +124,10 @@ class FourClients(unittest.TestCase):
         self.assertEqual(probe["bytes_per_payload"], 814056)
 
     def test_recorded_worker_totals(self):
-        for label in ("four", "four-live", "four-fork", "four-fork-live"):
-            run = RESULTS/(label+(".jsonl" if label.startswith("four-fork") else "-rows.jsonl"))
+        for label in ("four", "four-live", "four-fork", "four-fork-live",
+                      "four-projection", "four-projection-live"):
+            suffix = "-rows.jsonl" if label in ("four", "four-live") else ".jsonl"
+            run = RESULTS/(label+suffix)
             with run.open() as f:
                 meta = json.loads(next(f))
             t = json.loads((RESULTS/(label+"-timing.json")).read_bytes())
