@@ -1,0 +1,138 @@
+{
+  "long": {
+    "samples": 155,
+    "span_s": 155.195616193,
+    "max_gap_s": 1.001188761,
+    "temperature.gpu": [
+      57.0,
+      72.0,
+      77.0
+    ],
+    "clocks.current.sm": [
+      2405.0,
+      2411.0,
+      2450.0
+    ],
+    "clocks.current.memory": null,
+    "utilization.gpu": [
+      0.0,
+      95.0,
+      95.0
+    ],
+    "utilization.memory": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "power.draw": [
+      35.0,
+      65.42,
+      70.06
+    ],
+    "clocks_event_reasons.sw_thermal_slowdown": [
+      0,
+      0,
+      0
+    ],
+    "clocks_event_reasons.hw_thermal_slowdown": [
+      0,
+      0,
+      0
+    ],
+    "clocks_event_reasons.sw_power_cap": [
+      0,
+      0,
+      0
+    ],
+    "MemAvailable": [
+      96637004,
+      97626308,
+      97695524
+    ],
+    "Dirty": [
+      3552,
+      8708,
+      35496
+    ],
+    "Writeback": [
+      0,
+      0,
+      520
+    ],
+    "pswpin": 640,
+    "pswpout": 0,
+    "pgmajfault": 280,
+    "memory_some": 4,
+    "memory_full": 4,
+    "io_some": 2005502,
+    "io_full": 2003645
+  },
+  "short": {
+    "samples": 134,
+    "span_s": 134.081187464,
+    "max_gap_s": 1.001423681,
+    "temperature.gpu": [
+      70.0,
+      78.0,
+      80.0
+    ],
+    "clocks.current.sm": [
+      2398.0,
+      2411.0,
+      2411.0
+    ],
+    "clocks.current.memory": null,
+    "utilization.gpu": [
+      0.0,
+      95.0,
+      96.0
+    ],
+    "utilization.memory": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "power.draw": [
+      48.47,
+      64.64,
+      71.42
+    ],
+    "clocks_event_reasons.sw_thermal_slowdown": [
+      0,
+      0.0,
+      0
+    ],
+    "clocks_event_reasons.hw_thermal_slowdown": [
+      0,
+      0.0,
+      0
+    ],
+    "clocks_event_reasons.sw_power_cap": [
+      0,
+      0.0,
+      0
+    ],
+    "MemAvailable": [
+      97458160,
+      97675970.0,
+      97697456
+    ],
+    "Dirty": [
+      2900,
+      8842.0,
+      11776
+    ],
+    "Writeback": [
+      0,
+      0.0,
+      128
+    ],
+    "pswpin": 554,
+    "pswpout": 0,
+    "pgmajfault": 211,
+    "memory_some": 5,
+    "memory_full": 5,
+    "io_some": 1845625,
+    "io_full": 1844016
+  }
+}

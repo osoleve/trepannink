@@ -35,7 +35,7 @@ BLOCK = STEPS // len(ORDER)
 WARM = 5
 
 
-def window(lanes, sampler, pool, read, handle, inputs, states, folder, base, direct):
+def window(lanes, sampler, pool, read, handle, inputs, states, folder, base, direct, block=BLOCK):
     jobs, readers = [], []
     generated = [[] for _ in range(4)]
     marks = (C.c_uint64*243)()
@@ -44,7 +44,7 @@ def window(lanes, sampler, pool, read, handle, inputs, states, folder, base, dir
         for i, (ids, seed) in enumerate(inputs):
             req = base+i
             lanes.restore(i, req)
-            job = _Job(ids, BLOCK, Settings(), seed, req, sampler, ignore_eos=True)
+            job = _Job(ids, block, Settings(), seed, req, sampler, ignore_eos=True)
             if states:
                 job.rng.setstate(states[i])
             jobs.append(job)
@@ -52,7 +52,7 @@ def window(lanes, sampler, pool, read, handle, inputs, states, folder, base, dir
                                                        seed=seed, direct=direct)))
 
         pending = []
-        for j in range(BLOCK):
+        for j in range(block):
             if j == WARM:
                 for f in pending:
                     f.result()
@@ -63,11 +63,12 @@ def window(lanes, sampler, pool, read, handle, inputs, states, folder, base, dir
             result = lanes.step(batch)
             elapsed = perf_counter_ns()-tick
             if j >= WARM:
-                check(read(handle, marks) == 0, "missing timing markers")
-                check(all(x < y for x, y in zip(marks, marks[1:])), "unordered markers")
                 lane_ns += elapsed
-                gpu_ns += marks[242]-marks[0]
-                attention_ns += sum(marks[k+1]-marks[k] for k in range(2, 242, 5))
+                if read is not None:
+                    check(read(handle, marks) == 0, "missing timing markers")
+                    check(all(x < y for x, y in zip(marks, marks[1:])), "unordered markers")
+                    gpu_ns += marks[242]-marks[0]
+                    attention_ns += sum(marks[k+1]-marks[k] for k in range(2, 242, 5))
             records = [job.accept(result[i]) for i, job in enumerate(jobs)]
             for f in pending:
                 f.result()
@@ -78,10 +79,10 @@ def window(lanes, sampler, pool, read, handle, inputs, states, folder, base, dir
             f.result()
     # Include reader drain, close, and any partial-block truncation.
     wall_ns = perf_counter_ns()-start
-    check(all(r.count == BLOCK for r in readers), "missing records")
+    check(all(r.count == block for r in readers), "missing records")
     receipt = [r.trace.hexdigest() for r in readers]
     updated = [(ids+generated[i], seed) for i, (ids, seed) in enumerate(inputs)]
-    row = dict(request=base, steps=BLOCK-WARM, wall_ns=wall_ns, lane_ns=lane_ns,
+    row = dict(request=base, steps=block-WARM, wall_ns=wall_ns, lane_ns=lane_ns,
                attention_ns=attention_ns, gpu_ns=gpu_ns, trace=receipt)
     return row, updated, [job.rng.getstate() for job in jobs]
 
