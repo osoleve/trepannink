@@ -56,19 +56,22 @@ class SchedulerTest(unittest.TestCase):
                 super().__init__()
                 self.inputs = [[] for _ in range(4)]
                 self.backup = [()] * 4
+                self.forks = [()] * 4
 
             def reset(self, i):
                 super().reset(i)
-                self.backup[i] = ()
+                self.backup[i] = self.forks[i] = ()
 
-            def checkpoint(self, i):
-                self.backup[i] = self.prefix(i)
+            def checkpoint(self, i, *, fork=False):
+                (self.forks if fork else self.backup)[i] = self.prefix(i)
 
-            def saved(self, i):
-                return self.backup[i]
+            def saved(self, i, *, fork=False):
+                return (self.forks if fork else self.backup)[i]
 
-            def restore(self, i, req):
-                self.inputs[i] = list(self.backup[i])
+            def restore(self, i, req, *, fork=False):
+                self.inputs[i] = list(self.saved(i, fork=fork))
+                if len(self.backup[i]) > len(self.inputs[i]):
+                    self.backup[i] = ()
 
         lanes = Four()
         with (Continuous(SimpleNamespace(capacity=128), lanes=lanes, width=4, snapshots=True) as s,
@@ -90,6 +93,18 @@ class SchedulerTest(unittest.TestCase):
                             request=12, sampler=None, incremental=True, pipeline=True,
                             cancelled=lambda: False, image_embeddings=None, cache_salt="other"))
             self.assertEqual(s.cached_tokens, 0)
+            # A sibling user question after a tool turn can recover the
+            # earlier parent without borrowing a divergent suffix.
+            parent = [200000, 13, 11, 10, 7]
+            list(request(s, 20, parent, 2))
+            list(request(s, 21, parent+[8, 200000, 22, 23], 2))
+            self.assertEqual(s.cached_tokens, len(parent)-1)
+            list(request(s, 22, parent+[8, 200000, 22, 23, 14, 18], 2))
+            for req in (23, 24):
+                sibling = parent+[8, 200000, req, 1]
+                out = list(request(s, req, sibling, 2))
+                self.assertEqual(s.cached_tokens, len(parent)-1)
+                self.assertEqual(out[0].token, sum(sibling) % 1000)
 
     def test_independent_clients_and_slot_replacement(self):
         lanes = LaneModel()

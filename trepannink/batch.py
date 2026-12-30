@@ -8,7 +8,7 @@ from threading import Condition, Thread, local
 
 import numpy as np
 
-from .chat import STOP_IDS
+from .chat import STOP_IDS, _USER
 from .engine import Record, VOCAB, WIDTH
 from .native import select
 
@@ -135,17 +135,25 @@ class Continuous:
             for i in free:
                 if self.salts[i] != j.salt:
                     continue
-                options = [saved[i], self.lanes.saved(i)] if self.snapshots else [saved[i]]
+                options = [saved[i]]
+                if self.snapshots:
+                    options += [self.lanes.saved(i), self.lanes.saved(i, fork=True)]
                 for restore, p in enumerate(options):
                     if p and len(p) < len(j.ids) and tuple(j.ids[:len(p)]) == p:
-                        hits.append((len(p), i, -restore))
+                        hits.append((len(p), -restore, i))
             if hits:
-                length, i, restore = max(hits)
-                if restore:
-                    self.lanes.restore(i, j.request)
+                length, neg_bank, i = max(hits)
+                if neg_bank:
+                    self.lanes.restore(i, j.request, fork=neg_bank == -2)
                 else:
                     self.lanes.rebind(i, saved[i], j.request)
                 j.consumed = j.cached = length
+                # The next user message can start a sibling conversation.
+                # Keep the verified common prefix through subsequent turns
+                # without splitting a prefill block or inspecting prose.
+                if (self.snapshots and neg_bank != -2 and _USER in j.ids[length:]
+                        and _USER in j.ids[:length]):
+                    self.lanes.checkpoint(i, fork=True)
             else:
                 i = min(free, key=lambda lane: len(saved[lane]))
                 self.lanes.reset(i)

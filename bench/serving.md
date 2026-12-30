@@ -67,17 +67,23 @@ Ctrl+C. This has no effect on a client still connected to a different port.
   `--lanes 4`. The GPU owner fills free slots, interleaves prompt blocks
   and shares weight reads during decode. Each slot has independent KV
   and convolution histories. The two-lane scheduler reuses a matching
-  consumed prefix. Four lanes can also restore the previous prompt up to
-  its last token. Both require an exact prefix match. Four HTTP requests
+  consumed prefix. Four lanes also retain the previous prompt up to its
+  last token. When a new user message extends a cached conversation, the
+  scheduler saves the matched parent prefix separately. Sibling questions
+  can reuse that prefix after one branch has added tool results. Restoring
+  a shorter prefix invalidates any longer checkpoint on that lane. Every
+  hit requires an exact token prefix match. Four HTTP requests
   can be admitted, including waiting requests. Excess traffic receives 429.
 * [The Last Note](four.md) used four text slots with `--tensor-prefill`
   and `--nvfp4-prefill`. Together with `--lanes 4` these select row-major
   expert weights. Tensor prefill changes rounding. See the
   [numerical checks](compute.md) before comparing states across modes.
 * A context up to 65,536 includes both prompt and requested completion.
-  Budget memory for a full cache per lane. With all four prompt snapshots,
-  the caches alone need about 2.46 GiB at 8,448 positions and 9.43 GiB
-  at 65,536. A single-stream snapshot needs a second full cache.
+  Budget memory for a full cache per lane. With four prompt snapshots and
+  four parent snapshots, the caches alone need about 3.22 GiB at 8,448
+  positions and 10.19 GiB at 65,536. Each snapshot buffer takes about
+  194 MiB on first use and remains allocated until the decoder closes.
+  A single-stream snapshot needs a second full cache.
   `--packing none` saves about 1.55 GiB. On a machine with limited headroom,
   `--release-file-cache` advises Linux to reclaim clean pages of just the
   model shard after verification and again after copying. It is a hint.

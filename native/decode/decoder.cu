@@ -111,9 +111,9 @@ struct ink_decoder {
     static constexpr size_t WideHeader=2*InkWideRows*sizeof(int);
     static constexpr size_t WideStates=16*InkWideRows*Row;
     static constexpr size_t WideResidual=InkWideRows*(128u<<10);
-    int lane_pos[4]{}, lane_saved[4]{};
+    int lane_pos[4]{}, lane_saved[2][4]{};
     int lanes=0;
-    Memory more_cache[2], lane_prefix[4], batch_output;
+    Memory more_cache[2], lane_prefix[2][4], batch_output;
     Byte* lane_cache(int slot) {
         return slot==0 ? cache.p : slot==1 ? second_cache.p : more_cache[slot-2].p;
     }
@@ -305,19 +305,24 @@ struct ink_decoder {
         require(!failed && slot>=0 && slot<lanes, "invalid lane reset");
         transfer(lane_cache(slot));
         gpu(cudaStreamSynchronize(st));
-        lane_pos[slot]=lane_saved[slot]=0;
+        lane_pos[slot]=lane_saved[0][slot]=lane_saved[1][slot]=0;
     }
 
-    void lane_snapshot(int slot,bool save) {
+    void lane_snapshot(int slot,bool save,int bank=0) {
         require(!failed && slot>=0 && slot<lanes, "invalid snapshot slot");
-        auto& saved_cache=lane_prefix[slot];
+        auto& saved_cache=lane_prefix[bank][slot];
+        auto& length=lane_saved[bank][slot];
         if(save) {
             require(lane_pos[slot]>0 && lane_pos[slot]<cap,"invalid snapshot length");
             if(!saved_cache.p) saved_cache.reserve(48*(Saved+2*1024*(KVHistory/6)));
-            lane_saved[slot]=lane_pos[slot];
+            length=lane_pos[slot];
         } else {
-            require(lane_saved[slot]>0,"no saved prefix");
-            lane_pos[slot]=lane_saved[slot];
+            require(length>0,"no saved prefix");
+            lane_pos[slot]=length;
+            // Appending to this prefix can overwrite the full-attention
+            // rows required by any later checkpoint on this slot.
+            auto& other=lane_saved[1-bank][slot];
+            if(other>length) other=0;
         }
         auto live=lane_cache(slot);
         transfer_cache<<<dim3(256,48),256,0,st>>>(layout,save?saved_cache.p:live,
@@ -950,6 +955,10 @@ extern "C" int ink_four_step(ink_decoder *d,ink_lane slots[4]) {
 }
 extern "C" int ink_lane_snapshot(ink_decoder *d,int slot,int save) {
     try { require(d,"null decoder"); d->lane_snapshot(slot,save); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_lane_fork(ink_decoder *d,int slot,int save) {
+    try { require(d,"null decoder"); d->lane_snapshot(slot,save,1); return 0; }
     catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
 extern "C" int ink_lane_prefill(ink_decoder *d,int slot,const int32_t *ids,int count) {

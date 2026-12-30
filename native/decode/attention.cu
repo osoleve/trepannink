@@ -41,6 +41,10 @@ struct Token {
     B* out;
     const int* position;
 };
+// Lane addresses are baked into each mask-specific graph. Positions are
+// contiguous, while the KV and convolution histories are independent.
+struct LaneCaches { B* base[4]; int rows; };
+
 // Scalar and paired decode retain independent input and output pointers.
 template<int Count>
 struct Batch {
@@ -337,11 +341,20 @@ __device__ float convolve(B input, B* history, int channel, const B* coeff, cons
 
 // One warp per Q, relative, K or V head. The full layers round to BF16
 // between clipping and log scaling. K and V are never log scaled.
-template<bool Full, bool Tile=false>
+template<bool Full, bool Tile=false, bool Lanes=false>
 __global__ void prepare(B* y, const B* q_scale, const B* rel_scale,
                         const B* k_conv, const B* v_conv, B* history,
-                        B* keys, B* values, const int* position, Projected* p = nullptr) {
+                        B* keys, B* values, const int* position, Projected* p = nullptr, LaneCaches lanes = {}) {
     int t = Tile ? blockIdx.y : 0;
+    if constexpr (Lanes) {
+        // A lane index selects a sequence, never a convolution lag.
+        int slot = blockIdx.y;
+        history = lanes.base[slot];
+        keys = history + History;
+        values = keys + lanes.rows * KVWidth;
+        y = p[slot].projections;
+        position += slot;
+    }
     if constexpr (Tile) {
         y = p[t].projections;
         position += t;
@@ -419,6 +432,41 @@ __global__ void scores(const B* keys, const B* bias, const int* position, Scratc
             dot = bf(dot + bf(warp_sum(rel)));
         }
         if (!lane) s->logits[head][t*stride+i] = dot;
+    }
+}
+
+// One warp owns a key row and all three query heads that attend to it.
+// Accumulate each dot in the same component order as scalar decode.
+template<bool Full>
+__global__ void lane_scores(LaneCaches lanes, const B* bias, const int* pos, Scratch* s) {
+    int t=blockIdx.z, lane=threadIdx.x & 31, h=3*blockIdx.y;
+    const B* keys=lanes.base[t]+History+blockIdx.y*D;
+    const B* y=s->projected[t].projections;
+    int n=count_at<Full>(pos[t]), first=pos[t]+1-n;
+    float query[3][4], relative[3];
+    #pragma unroll
+    for(int j=0;j<3;j++) {
+        #pragma unroll
+        for(int k=0;k<4;k++) query[j][k]=float(y[Q+(h+j)*D+lane+k*32]);
+        relative[j]=lane<R ? float(y[Rel+(h+j)*R+lane]) : 0.f;
+    }
+    for (int i=blockIdx.x*Warps+threadIdx.x/32;i<n;i+=gridDim.x*Warps) {
+        const B* key=keys+slot_at<Full>(first,i)*KVWidth;
+        int lag=n-1-i;
+        float rel=lag<Window && lane<R ? float(bias[lane*Window+lag]) : 0.f;
+        float sum[3]={};
+        #pragma unroll
+        for(int k=0;k<4;k++) {
+            float v=float(key[lane+k*32]);
+            #pragma unroll
+            for(int j=0;j<3;j++) sum[j]+=v*query[j][k];
+        }
+        #pragma unroll
+        for(int j=0;j<3;j++) {
+            float dot=bf(bf(warp_sum(sum[j]))*0.08838834764831845f);
+            if(lag<Window) dot=bf(dot+bf(warp_sum(rel*relative[j])));
+            if(!lane) s->logits[h+j][t*lanes.rows+i]=dot;
+        }
     }
 }
 
@@ -647,7 +695,10 @@ __global__ void mix_values(const B* values, const int* position, Scratch* s, int
 // Each warp reads a contiguous four-channel packet once per lane.
 // Keep both the order of keys within each warp and the final reduction.
 template<bool Full>
-__global__ void vector_mix(const B* values, const int* position, Scratch* s) {
+__global__ void vector_mix(const B* values, const int* position, Scratch* s, LaneCaches lanes = {}) {
+    int t=blockIdx.z;
+    position+=t;
+    if (!values) values=lanes.base[t]+History+lanes.rows*KVWidth;
     int pos=*position, n=count_at<Full>(pos), begin=blockIdx.x*Chunk;
     if(begin>=n) return;
     const int head=blockIdx.y, lane=threadIdx.x & 31, warp=threadIdx.x/32;
@@ -659,7 +710,7 @@ __global__ void vector_mix(const B* values, const int* position, Scratch* s) {
         uint2 packet=reinterpret_cast<const uint2*>(v)[lane];
         B x[4];
         memcpy(x,&packet,sizeof(packet));
-        float prob=s->logits[head][i];
+        float prob=s->logits[head][t*lanes.rows+i];
         #pragma unroll
         for(int j=0;j<4;++j) sums[j]+=float(x[j])*prob;
     }
@@ -669,7 +720,7 @@ __global__ void vector_mix(const B* values, const int* position, Scratch* s) {
         float sum=0;
         #pragma unroll
         for(int i=0;i<Warps;++i) sum+=partial[i][threadIdx.x];
-        s->parts[blockIdx.x][head*D+threadIdx.x]=sum;
+        s->parts[blockIdx.x+t*gridDim.x][head*D+threadIdx.x]=sum;
     }
 }
 
@@ -1059,9 +1110,24 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
         }
     } else {
         constexpr int Count = Group::Width;
-        // Complete each token's cache reads before preparing the next. This also
-        // protects the oldest live slot when a sliding window wraps mid-pair.
-        for (int t = 0; t < Count; ++t) {
+        // Share launches across independent decode slots when all logits
+        // and partial sums fit the existing fixed-size workspace.
+        if (lanes && Count>1 && rows*Count <= MaxLen && mix_grid.x*Count <= MaxParts) {
+            LaneCaches group{};
+            group.rows=rows;
+            for(int t=0;t<Count;++t) group.base[t]=static_cast<B*>(lanes[t]);
+            const int* pos=batch.token[0].position;
+            score_grid.z=mix_grid.z=Count;
+            prepare<Full,false,true><<<dim3(2*(H+KV),Count),32,0,stream>>>(nullptr,qs,rs,kc,vc,
+                    nullptr,nullptr,nullptr,pos,projected,group);
+            lane_scores<Full><<<dim3(score_grid.x,KV,Count),Threads,0,stream>>>(group,bias,pos,s);
+            probabilities<Full,true><<<dim3(H,1,Count),Threads,0,stream>>>(s,pos,projected,rows);
+            vector_mix<Full><<<mix_grid,Threads,0,stream>>>(nullptr,pos,s,group);
+            apply_gate<Full,true><<<dim3(QWidth/Threads,1,Count),Threads,0,stream>>>(
+                    s,pos,projected,mix_grid.x);
+        } else for (int t = 0; t < Count; ++t) {
+            // Complete each token's cache reads before preparing the next. This also
+            // protects the oldest live slot when a sliding window wraps mid-pair.
             B* history = lanes ? static_cast<B*>(lanes[t]) : (t == 1 && second_cache ? second_cache : cache);
             B* keys = history + History;
             B* values = keys + rows * KVWidth;

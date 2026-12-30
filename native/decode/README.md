@@ -69,10 +69,16 @@ CUDA graphs stay allocated until decoder close.
 
 In [four-lane mode](../../bench/four.md), the active slots share dense
 and expert projections. Attention and residual convolutions address each
-slot's own cache at its own position. An optional checkpoint per slot
-copies the convolution histories and sliding windows. The full-attention
-prefix stays in place because appending tokens cannot overwrite it. A slot
-reset invalidates its checkpoint.
+slot's own cache at its own position. For multiple independent sequences
+the attention kernels share a launch when the score and partial-sum
+buffers fit. Each warp scores three query heads against a shared key.
+Larger contexts fall back to the per-slot schedule on the affected layers.
+
+Two optional checkpoints per slot hold a prompt and a conversation fork.
+Each copies convolution histories and sliding windows. The full-attention
+prefix stays in place because appending tokens cannot overwrite it. A
+restore invalidates any longer checkpoint before new tokens can overwrite
+its full-attention rows. A slot reset invalidates both checkpoints.
 
 ### Optional tensor prefill
 

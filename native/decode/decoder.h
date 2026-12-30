@@ -38,10 +38,12 @@ typedef struct {
     void *record;
 } ink_lane;
 int ink_lanes_enable(ink_decoder *);
-/* Four-slot ABI uses its own step call. One optional prefix per slot. */
+/* Four-slot ABI uses its own step call. Each slot can hold a prompt and
+ * a fork checkpoint. Restoring either invalidates any longer checkpoint. */
 int ink_four_enable(ink_decoder *);
 int ink_four_step(ink_decoder *, ink_lane slots[4]);
 int ink_lane_snapshot(ink_decoder *, int slot, int save);
+int ink_lane_fork(ink_decoder *, int slot, int save);
 int ink_lane_reset(ink_decoder *, int slot);
 int ink_lane_prefill(ink_decoder *, int slot, const int32_t *ids, int count);
 int ink_lanes_step(ink_decoder *, ink_lane slots[2]);

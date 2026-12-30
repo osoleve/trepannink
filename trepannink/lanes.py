@@ -54,18 +54,20 @@ class Lanes:
         self._failed = False
         self._buffers = [C.create_string_buffer(ROW_BYTES) for _ in range(width)]
         self._ids = [[] for _ in range(width)]
-        self._saved = [()] * width
+        self._saved = [[()] * width for _ in range(2)]
         self._owner = [None] * width
         self._next = [None] * width
         lib = decoder.lib
         ptr = C.c_void_p
-        if width == 4 and not hasattr(lib, "ink_four_enable"):
-            raise RuntimeError("Rebuild native/decode for four lanes")
+        if width == 4 and not (hasattr(lib, "ink_four_enable") and hasattr(lib, "ink_lane_fork")):
+            raise RuntimeError("Rebuild native/decode for four lanes with fork checkpoints")
         enable = lib.ink_four_enable if width == 4 else lib.ink_lanes_enable
         self._step = lib.ink_four_step if width == 4 else lib.ink_lanes_step
         enable.argtypes = [ptr]
         if hasattr(lib, "ink_lane_snapshot"):
             lib.ink_lane_snapshot.argtypes = [ptr, C.c_int, C.c_int]
+        if hasattr(lib, "ink_lane_fork"):
+            lib.ink_lane_fork.argtypes = [ptr, C.c_int, C.c_int]
         lib.ink_lane_reset.argtypes = [ptr, C.c_int]
         lib.ink_lane_prefill.argtypes = [ptr, C.c_int, C.POINTER(C.c_int32), C.c_int]
         self._step.argtypes = [ptr, C.POINTER(_Slot)]
@@ -111,13 +113,13 @@ class Lanes:
             self._owner[slot] = request
             self._next[slot] = None
 
-    def saved(self, slot):
+    def saved(self, slot, *, fork=False):
         with self._lock:
             self._healthy()
             self._slot(slot)
-            return self._saved[slot]
+            return self._saved[bool(fork)][slot]
 
-    def checkpoint(self, slot):
+    def checkpoint(self, slot, *, fork=False):
         """Preserve the consumed prompt even if a later sampled reply diverges."""
         with self._lock:
             self._healthy()
@@ -126,20 +128,25 @@ class Lanes:
                 raise ValueError("invalid prefix length")
             d = self._decoder
             self._failed = True
-            d._check(d.lib.ink_lane_snapshot(d.handle, slot, 1))
-            self._saved[slot] = tuple(self._ids[slot])
+            snapshot = d.lib.ink_lane_fork if fork else d.lib.ink_lane_snapshot
+            d._check(snapshot(d.handle, slot, 1))
+            self._saved[bool(fork)][slot] = tuple(self._ids[slot])
             self._failed = False
 
-    def restore(self, slot, request):
+    def restore(self, slot, request, *, fork=False):
         with self._lock:
             self._healthy()
             self._request(slot, request)
-            if not self._saved[slot] or self._owner[slot] == request:
+            saved = self._saved[bool(fork)][slot]
+            if not saved or self._owner[slot] == request:
                 raise ValueError("expected a saved prefix and a new request")
             d = self._decoder
             self._failed = True
-            d._check(d.lib.ink_lane_snapshot(d.handle, slot, 0))
-            self._ids[slot] = list(self._saved[slot])
+            snapshot = d.lib.ink_lane_fork if fork else d.lib.ink_lane_snapshot
+            d._check(snapshot(d.handle, slot, 0))
+            self._ids[slot] = list(saved)
+            if len(self._saved[not fork][slot]) > len(saved):
+                self._saved[not fork][slot] = ()
             self._owner[slot] = request
             self._next[slot] = None
             self._failed = False
@@ -152,7 +159,7 @@ class Lanes:
             self._failed = True
             d._check(d.lib.ink_lane_reset(d.handle, slot))
             self._ids[slot].clear()
-            self._saved[slot] = ()
+            self._saved[0][slot] = self._saved[1][slot] = ()
             self._owner[slot] = self._next[slot] = None
             self._failed = False
 

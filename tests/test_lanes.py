@@ -90,6 +90,38 @@ class LaneTests(unittest.TestCase):
                     for i in range(width):
                         token, payload = out[i]
                         self.assertEqual((token, sha256(payload).digest()), expected[i])
+                # Restoring an ancestor discards the descendant. Its
+                # full-attention rows may be overwritten on the next step.
+                for i in range(width):
+                    lanes.restore(i, 30+i)
+                    lanes.checkpoint(i, fork=True)
+                    lanes.prefill(i, list(range(1100)), 30+i)
+                    lanes.checkpoint(i)
+                    lanes.restore(i, 40+i, fork=True)
+                    self.assertFalse(lanes.saved(i))
+                    with self.assertRaises(ValueError):
+                        lanes.restore(i, 50+i)
+                out = lanes.step({i: (i+22, 40+i, 0, True) for i in range(width)})
+                for i, (token, payload) in out.items():
+                    self.assertEqual((token, sha256(payload).digest()), expected[i])
+
+    def test_parent_and_child_checkpoint_lifetime(self):
+        lanes, d = _fake()
+        lanes.prefill(0, [1, 2], 1)
+        lanes.checkpoint(0, fork=True)
+        lanes.prefill(0, [3, 4], 1)
+        lanes.checkpoint(0)
+        lanes.restore(0, 2)
+        self.assertEqual(lanes.saved(0, fork=True), (1, 2))
+        lanes.restore(0, 3, fork=True)
+        self.assertEqual(lanes.prefix(0), (1, 2))
+        self.assertEqual(lanes.saved(0), ())
+        lanes.prefill(0, [5], 3)
+        with self.assertRaises(ValueError):
+            lanes.restore(0, 4)
+        lanes.reset(0)
+        self.assertEqual(lanes.saved(0, fork=True), ())
+        d.lib.ink_lane_fork.assert_called_with(1, 0, 0)
 
     def test_mixed_single_and_reset(self):
         lanes, d = _fake()
