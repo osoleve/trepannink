@@ -21,6 +21,9 @@ int ink_fp32_head(const ink_decoder *);
  * rows (minimum 32). Option 512 enables tensor attention. Returns
  * expert window (zero if off) plus one if tensor attention is enabled. */
 int ink_tensor_prefill(const ink_decoder *);
+/* Option 8192 packs private expert weights and enables block-scaled
+ * products for wide NVFP4 layers. Requires tensor experts. */
+int ink_nvfp4_prefill(const ink_decoder *);
 /* Exclusive mode for two independent causal streams. Enable on an idle,
  * reset decoder without a saved prefix. Once enabled use only these lane
  * calls and ink_close. Each array index denotes a fixed physical slot.
@@ -52,6 +55,8 @@ int ink_prefill(ink_decoder *, const int32_t *ids, int count);
  * final prompt token. Queues step zero for ink_read, like ink_queue.
  * snapshot replaces the saved prefix up to but excluding that last token. */
 int ink_queue_prompt(ink_decoder *, const int32_t *ids, int count, uint64_t request, int snapshot);
+// Predict once from a fresh wide prompt, saving its prefix up to count-64.
+int ink_queue_aligned(ink_decoder *, const int32_t *ids, int count, uint64_t request);
 /* Replace lookup and embed_norm for one serial step. Host BF16[2304]
  * copied immediately. Pass NULL to clear a pending replacement. */
 int ink_input_embedding(ink_decoder *, const void *row);

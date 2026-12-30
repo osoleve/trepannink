@@ -76,11 +76,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--capture', action='store_true', help="write a private reference with the default math")
     mode.add_argument('--exact', action='store_true', help="require byte equality with the default math")
+    mode.add_argument('--nvfp4-prefill', action='store_true', help="test the block-scaled prefill path")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
     binary = _digest(root/"native/decode/libtrepannink.so")
     data = dict(binary=binary, config=_digest(args.model/"config.json"), forced=digest(FORCED))
     options = {} if args.capture or args.exact else dict(prefill_window=2048, mma_attention=True)
+    if args.nvfp4_prefill:
+        options["nvfp4_prefill"] = True
     if not args.capture:
         ref = np.load(args.reference, allow_pickle=False)
         if not all(ref[k].item() == data[k] for k in ("config", "forced")):

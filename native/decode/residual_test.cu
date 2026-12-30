@@ -88,7 +88,7 @@ int main() {
     auto buf = upload(std::vector<B>(7*D));
     void *cache, *work;
     check(cudaMalloc(&cache, 256*1024));
-    check(cudaMalloc(&work, 4*1024*1024));
+    check(cudaMalloc(&work, 16*1024*1024));
     cudaStream_t s;
     check(cudaStreamCreate(&s));
     for (int layer : {6,11}) for (bool gated : {false,true}) {
@@ -129,7 +129,7 @@ int main() {
     }
     puts("synthetic residual graph: 16 replays passed");
     // Compare varied token-major rows, including both shared four-tap histories.
-    constexpr int N = 32;
+    constexpr int N = 128;
     std::vector<int> ids(N);
     for (int i = 0; i < N; ++i) ids[i] = i%3;
     auto tokens = upload(ids);
@@ -151,7 +151,7 @@ int main() {
     std::vector<B> expected(count), got(count);
     std::vector<unsigned char> saved(256*1024), after(saved.size());
     for (int layer : {6,11}) for (bool gated : {false,true})
-    for (int length : {3, 4, 5, 7, 8, 9, 14, 15, 16, 17, 23, 24, 31, N}) {
+    for (int length : {3, 4, 5, 7, 8, 9, 14, 15, 16, 17, 23, 24, 31, 32, N}) {
         for (int n : {1,length}) {
             check(cudaMemsetAsync(cache, 0, saved.size(), s));
             check(cudaMemsetAsync(rows, 0xff, count*sizeof(B), s));
@@ -174,5 +174,46 @@ int main() {
         }
     }
     puts("Full and partial residual blocks and histories match serial at both layers with and without gates");
+    // Exercise every rank and channel, with both shared and separate Q/K/V
+    // branches. The tensor reductions can round differently from the serial ones.
+    auto random_weights=[&](int n,float multiplier) {
+        std::vector<B> data(n);
+        for(auto& v : data) {
+            seed=1664525u*seed+1013904223u;
+            v=B((int(seed>>24)-128)*multiplier);
+        }
+        return upload(data);
+    };
+    auto extra=upload(std::vector<B>(N*64));
+    for(int layer : {6,11}) {
+        for(auto name : {"attn","k","v","mlp"}) {
+            auto key=root+"layers."+std::to_string(layer)+".controllers."+name+".";
+            w[key+"down_weight"]=random_weights(64*2*D,.0002f);
+            w[key+"forget_weight"]=random_weights(D*64,.0015f);
+            w[key+"gain_weight"]=random_weights(D*64,.0015f);
+        }
+        int stride=N*D;
+        for(bool fast : {false,true}) {
+            check(cudaMemsetAsync(cache,0,saved.size(),s));
+            check(cudaMemsetAsync(rows,0xff,count*sizeof(B),s));
+            ink_embed(w,tokens,rows,s,N);
+            ink_pre(w,layer,blocks,rows,previous,rows+stride,rows+2*stride,rows+3*stride,
+                    work,s,N,fast?extra:nullptr);
+            ink_mid(w,layer,blocks,rows,att,cache,rows+4*stride,work,s,N,nullptr,fast?extra:nullptr);
+            check(cudaStreamSynchronize(s));
+            check(cudaMemcpy((fast?got:expected).data(),rows,5*stride*sizeof(B),cudaMemcpyDeviceToHost));
+        }
+        for(int field=1;field<=4;field++) {
+            double diff=0,norm=0;
+            for(int j=field*stride;j<(field+1)*stride;j++) {
+                double x=float(expected[j]), delta=float(got[j])-x;
+                diff+=delta*delta;
+                norm+=x*x;
+            }
+            double error=sqrt(diff/norm);
+            printf("tensor gates layer %d field %d relative L2 %.7g\n",layer,field,error);
+            if(!(error<.01)) return 1;
+        }
+    }
     check(cudaDeviceReset());
 }

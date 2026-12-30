@@ -62,6 +62,24 @@ class PrecisionTest(unittest.TestCase):
                 audit(path, [11])
         self.assertEqual(len(hashes), 2)
 
+    def test_nvfp4_prefill_bound_to_receipt(self):
+        path = self.root / "nvfp4"
+        argv = ["trepannink", str(self.root), str(path), "--backend", "native",
+                "--ids", "11", "--steps", "1", "--tensor-prefill", "--nvfp4-prefill"]
+        with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()),
+              patch("trepannink.loop._digest", return_value=serve.RELEASE),
+              patch("trepannink.native.Decoder") as decoder):
+            decoder.return_value.__enter__.return_value.generate.return_value = [decision()]
+            cli.main()
+        self.assertTrue(decoder.call_args.kwargs["nvfp4_prefill"])
+        self.assertIs(audit(path, [11])["nvfp4_prefill"], True)
+        receipt = path / "complete.json"
+        summary = json.loads(receipt.read_bytes())
+        del summary["source"]["nvfp4_prefill"]
+        receipt.write_text(json.dumps(summary))
+        with self.assertRaisesRegex(Invalid, "NVFP4 prefill"):
+            audit(path, [11])
+
     def test_tensor_prefill_bound_to_receipt(self):
         path = self.root / "tensor"
         argv = ["trepannink", str(self.root), str(path), "--backend", "native",

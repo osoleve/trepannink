@@ -3,7 +3,7 @@
 This is a single-owner library. Use [the Python loader](../../trepannink/native.py)
 to verify the checkpoint and packed schema before calling into C++. The C ABI
 assumes verified pointers, sizes, tensor names and strides. The native process
-requires no PyTorch, Transformers, cuBLAS or Triton.
+links CUDA and cuBLAS. It needs no PyTorch, Transformers or Triton.
 
 The loader copies verified weights into the CUDA arena. Direct file-backed
 weight reads were retired after inconsistent cold replays. The shared
@@ -61,7 +61,8 @@ to fit the same 8 MiB scratch space. See [measurements and tests](../../bench/at
 A new shape runs eagerly while the host records the same operations
 for reuse. No padding enters the state. The
 graph for each length and physical lane is shared by ordinary prefill and
-first predictions on that lane. There is no first-block prediction in
+first predictions on that lane. Wide prompts have distinct graphs for
+fresh, continuing and aligned snapshot calls. There is no first-block prediction in
 two-lane mode. CUDA graphs stay allocated until decoder close.
 
 ### Optional tensor prefill
@@ -85,6 +86,21 @@ states as a reference. For incremental requests the final token runs alone
 when its tail would use tensor arithmetic. This keeps last-token edits on
 the same schedule as a fresh incremental request.
 
+With both tensor switches active, fresh blocks of at least 256 tokens
+stage contiguous KV for a whole visit. Groups of up to 256 queries share
+rectangular score and value products. Future keys are masked before the
+softmax. The window also masks keys more than 1,023 positions back on
+sliding layers. Continuations read the existing ring in causal tiles.
+
+Add `nvfp4_prefill=True` or `--nvfp4-prefill` for SM121 block-scaled
+expert prefill. The CLI requires `--tensor-prefill`. The Python API needs
+a prefill window. This repacks **only the device copy** of the first
+20 layers' expert weights in place, in tiles of 16 outputs by 64 inputs.
+The short kernels read this layout with their usual BF16 arithmetic.
+On wide blocks the router uses tensor cores and each NVFP4 expert product
+gets quantized activations. MXFP8 layers retain BF16 activations.
+See the [checks and numerical differences](../../bench/compute.md).
+
 ### Prediction and rewind
 
 `ink_queue_prompt` takes 2 to 32 real IDs or a wide block and queues prediction zero.
@@ -94,6 +110,14 @@ then continues at the next position. The caller reads the normal trace
 and either requests greedy feedback or drains before sending a sampled ID.
 A one-position tail uses the standard single step. Explicit edits, vision
 embeddings and lookahead keep their separate prediction step.
+
+`ink_queue_aligned` predicts from a fresh wide block and saves its
+prefix through position `count - 65` inclusive. The Python caller checks
+`can_save_aligned(len(ids))` before using `generate(..., save_aligned=True)`.
+The count must be a multiple of 64 from 128 to the window size. Only one
+forward pass runs. The snapshot receives its own KV slots and histories
+before the live suffix can overwrite them. A hit uses `reuse=True` with
+matching prefix IDs. Keep the prompt split fixed when comparing traces.
 
 An incremental snapshot stops one position before the live state. We
 preserve the three prior inputs to each convolution before the last row
@@ -107,8 +131,8 @@ feedback cannot mutate the state until the copy is complete.
 The three-slot queue overlaps GPU feedback and CPU consumption. One stream
 orders the result, publication and next input. The reader waits for the oldest
 event before copying and releasing its slot. A reset clears the histories
-without rewinding the transport sequence. Saving a prefix copies the entire
-allocated cache on device. Restoring copies it back and restores the position.
+without rewinding the transport sequence. Saving a prefix copies the live
+slots and histories on device. Restoring copies them back and restores the position.
 Budget for a second cache if you plan to fork.
 
 ## Sharing weight reads

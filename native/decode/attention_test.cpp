@@ -73,7 +73,7 @@ extern "C" void capture_block(int layer, int capacity, char** names, void** addr
     constexpr int row = 4608, history = 12288;
     const int slab = rows*row;
     check(cudaStreamCreate(&stream));
-    if (fast == 2 && (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS ||
+    if (fast >= 2 && (cublasCreate(&handle) != CUBLAS_STATUS_SUCCESS ||
                       cublasSetMathMode(handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION) != CUBLAS_STATUS_SUCCESS ||
                       cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS))
         std::abort();
@@ -87,9 +87,9 @@ extern "C" void capture_block(int layer, int capacity, char** names, void** addr
     }
     if (packed) weights["model.llm.layers." + std::to_string(layer) + ".attn._packed12"] = packed;
     auto target = cache + ink_attention_bytes(capacity, layer);
-    if (fast == 2)
+    if (fast >= 2)
         ink_attention_wide(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
-                           target, capacity, position, scratch, stream, rows, histories+history, extra, handle);
+                           target, capacity, position, scratch, stream, rows, histories+history, extra, handle, nullptr, 0, fast == 3);
     else
         ink_attention_block(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
                             target, capacity, position, scratch, stream, rows, histories+history, extra, fast != 0);

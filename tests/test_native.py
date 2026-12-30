@@ -87,6 +87,7 @@ class NativeTest(unittest.TestCase):
 
     def test_tensor_prefill_validation(self):
         for kw in (dict(prefill_window=512), dict(mma_attention=True),
+                   dict(nvfp4_prefill=True), dict(block_prefill=True, prefill_window=128, nvfp4_prefill=1),
                    dict(block_prefill=True, mma_attention=1),
                    *(dict(block_prefill=True, prefill_window=n) for n in (True, 31, 128., 224, 4096))):
             with self.assertRaises(ValueError):
@@ -118,6 +119,29 @@ class NativeTest(unittest.TestCase):
             else:
                 d.lib.ink_queue_prompt.assert_not_called()
                 self.assertEqual(row.payload, b"scalar")
+
+    def test_cold_aligned_prefix(self):
+        from unittest.mock import Mock
+        d = object.__new__(Decoder)
+        d._active, d.capacity, d.block_prefill = False, 4096, True
+        d.handle, d._prefix = 1, None
+        d.prefill_window, d.mma_attention = 2048, True
+        d.reset, d._prefill = Mock(), Mock()
+        d._read_queued = Mock(return_value=(9, b"block"))
+        d.lib = Mock()
+        d.lib.ink_queue_aligned.return_value = d.lib.ink_discard.return_value = 0
+        for n in (64, 96, 129, 2080):
+            with self.assertRaisesRegex(ValueError, "aligned"):
+                list(d.generate(range(n), steps=1, save_aligned=True))
+        for option in ("reuse", "lookahead", "incremental"):
+            with self.assertRaisesRegex(ValueError, "aligned"):
+                list(d.generate(range(128), steps=1, save_aligned=True, **{option: True}))
+        row, = d.generate(range(2048), steps=1, save_aligned=True)
+        self.assertEqual(d.lib.ink_queue_aligned.call_args.args[2:], (2048, 0))
+        self.assertEqual((row.position, d.cached_tokens), (2047, 0))
+        self.assertEqual(d._prefix, tuple(range(1984)))
+        d.lib.ink_queue_prompt.assert_not_called()
+        d.lib.ink_save_prefix.assert_not_called()
 
     def test_route_order_and_corrected_ties(self):
         self.assertEqual(ROUTE.itemsize, 576)

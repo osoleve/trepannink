@@ -1,0 +1,205 @@
+{
+  "binary": "3f322082eeab528195c04df7e2994a1a9fdbc58a54e14c1f4bc915cbed5c4be7",
+  "model_config": "a7a349601f0984c4abf999c480ef775d8567d21f5f84b4e8a3e035b44f288dc2",
+  "prompts": {
+    "1024": "673f1f8c1e25479c10e3a7608ba16d843a8be11ae32cfe4c4ead4c903019cb72",
+    "2048": "d4421dc5b28084ada1df973802911412c9069ecf3c29c7e4449c713c63dc7c45"
+  },
+  "schedule": [
+    1024,
+    2048,
+    2048,
+    1024,
+    1024,
+    2048,
+    2048,
+    1024,
+    1024,
+    2048,
+    2048,
+    1024
+  ],
+  "nvfp4_prefill": true,
+  "trials": [
+    {
+      "length": 1024,
+      "ns": {
+        "tensor_route": 6692128,
+        "select_experts": 165696,
+        "tile_slots": 804512,
+        "quantize4": 3674944,
+        "scaled4": 89486304,
+        "tiled": 25321632,
+        "combine": 8605184
+      },
+      "useful_flops": 6262062317568,
+      "projection_tflops": 54.54381060877186,
+      "expert_tflops": 46.4715675617141
+    },
+    {
+      "length": 2048,
+      "ns": {
+        "tensor_route": 11225664,
+        "select_experts": 535616,
+        "tile_slots": 2384288,
+        "quantize4": 9456320,
+        "scaled4": 153018720,
+        "tiled": 31633312,
+        "combine": 18175904
+      },
+      "useful_flops": 12524124635136,
+      "projection_tflops": 67.82554461754312,
+      "expert_tflops": 55.31128547419619
+    },
+    {
+      "length": 2048,
+      "ns": {
+        "tensor_route": 10400384,
+        "select_experts": 267872,
+        "tile_slots": 1911295,
+        "quantize4": 9068448,
+        "scaled4": 144453216,
+        "tiled": 30253152,
+        "combine": 17749632
+      },
+      "useful_flops": 12524124635136,
+      "projection_tflops": 71.68670941139364,
+      "expert_tflops": 58.49551943743003
+    },
+    {
+      "length": 1024,
+      "ns": {
+        "tensor_route": 6372832,
+        "select_experts": 165824,
+        "tile_slots": 802240,
+        "quantize4": 3616672,
+        "scaled4": 90139744,
+        "tiled": 25322880,
+        "combine": 8618656
+      },
+      "useful_flops": 6262062317568,
+      "projection_tflops": 54.23454015359983,
+      "expert_tflops": 46.372302565614305
+    },
+    {
+      "length": 1024,
+      "ns": {
+        "tensor_route": 6513152,
+        "select_experts": 164992,
+        "tile_slots": 802496,
+        "quantize4": 3589824,
+        "scaled4": 89440480,
+        "tiled": 25152576,
+        "combine": 8494656
+      },
+      "useful_flops": 6262062317568,
+      "projection_tflops": 54.64608883079268,
+      "expert_tflops": 46.67671031520286
+    },
+    {
+      "length": 2048,
+      "ns": {
+        "tensor_route": 10179456,
+        "select_experts": 248128,
+        "tile_slots": 1855008,
+        "quantize4": 8988352,
+        "scaled4": 142880064,
+        "tiled": 31858528,
+        "combine": 17958400
+      },
+      "useful_flops": 12524124635136,
+      "projection_tflops": 71.67348947813429,
+      "expert_tflops": 58.532716954076704
+    },
+    {
+      "length": 2048,
+      "ns": {
+        "tensor_route": 9965376,
+        "select_experts": 248032,
+        "tile_slots": 1865984,
+        "quantize4": 9054976,
+        "scaled4": 143093728,
+        "tiled": 31539872,
+        "combine": 17766976
+      },
+      "useful_flops": 12524124635136,
+      "projection_tflops": 71.7165805156396,
+      "expert_tflops": 58.65140571622788
+    },
+    {
+      "length": 1024,
+      "ns": {
+        "tensor_route": 6637920,
+        "select_experts": 165344,
+        "tile_slots": 807552,
+        "quantize4": 3630976,
+        "scaled4": 89273600,
+        "tiled": 25286080,
+        "combine": 8503968
+      },
+      "useful_flops": 6262062317568,
+      "projection_tflops": 54.66200950952377,
+      "expert_tflops": 46.62552996787025
+    },
+    {
+      "length": 1024,
+      "ns": {
+        "tensor_route": 6898464,
+        "select_experts": 186112,
+        "tile_slots": 807808,
+        "quantize4": 3644064,
+        "scaled4": 88925120,
+        "tiled": 24850112,
+        "combine": 8618944
+      },
+      "useful_flops": 6262062317568,
+      "projection_tflops": 55.03888858313204,
+      "expert_tflops": 46.7560153947166
+    },
+    {
+      "length": 2048,
+      "ns": {
+        "tensor_route": 10561824,
+        "select_experts": 248928,
+        "tile_slots": 1887104,
+        "quantize4": 9016192,
+        "scaled4": 146467680,
+        "tiled": 31969984,
+        "combine": 17858112
+      },
+      "useful_flops": 12524124635136,
+      "projection_tflops": 70.18767425209064,
+      "expert_tflops": 57.44752417733249
+    },
+    {
+      "length": 2048,
+      "ns": {
+        "tensor_route": 10297216,
+        "select_experts": 273952,
+        "tile_slots": 1918752,
+        "quantize4": 9086848,
+        "scaled4": 144512032,
+        "tiled": 30871232,
+        "combine": 17787584
+      },
+      "useful_flops": 12524124635136,
+      "projection_tflops": 71.41003280185275,
+      "expert_tflops": 58.32020335506775
+    },
+    {
+      "length": 1024,
+      "ns": {
+        "tensor_route": 6711840,
+        "select_experts": 166112,
+        "tile_slots": 803552,
+        "quantize4": 3603072,
+        "scaled4": 89326080,
+        "tiled": 24979136,
+        "combine": 8498976
+      },
+      "useful_flops": 6262062317568,
+      "projection_tflops": 54.78369698866585,
+      "expert_tflops": 46.7008714523203
+    }
+  ]
+}

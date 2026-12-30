@@ -67,6 +67,10 @@ def _library():
         raise RuntimeError("Rebuild native/decode for prompt prediction, head precision and MLP replay") from exc
     if hasattr(lib, "ink_tensor_prefill"):
         lib.ink_tensor_prefill.argtypes = [ptr]
+    if hasattr(lib, "ink_nvfp4_prefill"):
+        lib.ink_nvfp4_prefill.argtypes = [ptr]
+    if hasattr(lib, "ink_queue_aligned"):
+        lib.ink_queue_aligned.argtypes = [ptr, ptr, integer, u64]
     lib.ink_close.argtypes = [ptr]
     lib.ink_close.restype = None
     lib.ink_failure.argtypes = []
@@ -135,7 +139,7 @@ class Decoder:
     def __init__(self, path, capacity, *, graph=True, profile=False, hf_scales=False,
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
                  release_file_cache=False, head_dtype='bfloat16', prefill_window=None,
-                 mma_attention=False):
+                 mma_attention=False, nvfp4_prefill=False):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
@@ -156,12 +160,17 @@ class Decoder:
             raise ValueError("expected a power of two between 32 and 2048 for prefill window")
         if type(mma_attention) is not bool:
             raise ValueError("mma_attention must be a boolean")
+        if type(nvfp4_prefill) is not bool or (nvfp4_prefill and not prefill_window):
+            raise ValueError("NVFP4 prefill requires a tensor prefill window")
         if (prefill_window or mma_attention) and not block_prefill:
             raise ValueError("tensor-core prefill needs block_prefill")
         self.prefill_window = prefill_window
         self.mma_attention = mma_attention
+        self.nvfp4_prefill = nvfp4_prefill
         root = Path(path).resolve(strict=True)
         self.lib = _library()
+        if nvfp4_prefill and not hasattr(self.lib, "ink_nvfp4_prefill"):
+            raise RuntimeError("Rebuild native/decode for NVFP4 prefill")
         if (prefill_window or mma_attention) and not hasattr(self.lib, "ink_tensor_prefill"):
             raise RuntimeError("Rebuild native/decode for tensor prefill")
         if release_file_cache:
@@ -176,10 +185,15 @@ class Decoder:
                 flags |= 256 | (windows.index(prefill_window) << 10)
             if mma_attention:
                 flags |= 512
+            if nvfp4_prefill:
+                flags |= 8192
             if release_file_cache:
                 flags |= 64
             self.handle = self.lib.ink_open(f.fileno(), table, len(table), capacity, flags)
         self._check(not self.handle)
+        if nvfp4_prefill and self.lib.ink_nvfp4_prefill(self.handle) != 1:
+            self.close()
+            raise RuntimeError("native NVFP4 prefill mode mismatch")
         if self.lib.ink_fp32_head(self.handle) != int(head_dtype == "float32"):
             self.close()
             raise RuntimeError("native head precision mismatch")
@@ -362,10 +376,15 @@ class Decoder:
             raise RuntimeError("nonfinite trace or incorrect greedy ID")
         return payload
 
+    def can_save_aligned(self, length):
+        """Can a fresh prompt save all but 64 tokens in a single forward pass?"""
+        return bool(self.mma_attention and self.prefill_window and 128 <= length <= self.prefill_window
+                    and length % 64 == 0 and hasattr(self.lib, "ink_queue_aligned"))
+
     def generate(self, ids, *, steps, seed=77, request=0, stop_ids=(200006,199999),
                  edit=None, intervention="none", settings=Settings(0,1), pipeline=False, reuse=False,
                  lookahead=False, sampler=None, incremental=False, cancelled=None,
-                 image_embeddings=None):
+                 image_embeddings=None, save_aligned=False):
         """edit(step) may return (1-based pass, additive vector). Queue only pure greedy runs."""
         ids = list(ids)
         if self._active:
@@ -379,6 +398,9 @@ class Decoder:
             raise ValueError("pipeline and lookahead require unedited greedy selection")
         if pipeline and lookahead:
             raise ValueError("choose pipeline or lookahead")
+        if save_aligned and (reuse or edit is not None or incremental or lookahead or cancelled is not None
+                             or image_embeddings is not None or not self.can_save_aligned(len(ids))):
+            raise ValueError("aligned prefix requires an independent wide prompt in one block")
         if incremental and (reuse or edit is not None or lookahead):
             raise ValueError("incremental cache requires an independent unedited stream")
         if image_embeddings is not None:
@@ -449,10 +471,14 @@ class Decoder:
                     raise ConnectionAbortedError("cancelled during decode")
                 if fused and i == 0:
                     block = np.ascontiguousarray(ids[end:], dtype=np.int32)
-                    if incremental:
+                    if incremental or save_aligned:
                         self._prefix = None
-                    self._check(self.lib.ink_queue_prompt(self.handle, block.ctypes.data, tail,
-                                                          request, int(incremental)))
+                    if save_aligned:
+                        self._check(self.lib.ink_queue_aligned(self.handle, block.ctypes.data, tail, request))
+                        self._prefix = tuple(ids[:-64])
+                    else:
+                        self._check(self.lib.ink_queue_prompt(self.handle, block.ctypes.data, tail,
+                                                              request, int(incremental)))
                     if incremental:
                         self._prefix = tuple(ids[:-1])
                     sent = 1

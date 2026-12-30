@@ -29,6 +29,30 @@ def prefixes(inputs):
                 yield source, tokens
 
 
+def notes(tok):
+    """Six additional synthetic notebooks, fixed after tuning on prompt()."""
+    rng = Random(31987)
+    sites = ["Pier Nine", "Gannet Hill", "North Jetty", "Willow Pond", "Rail Bridge", "Quarry"]
+    species = ["night heron", "black tern", "swallow", "sandpiper", "raven", "wood duck",
+               "belted kingfisher", "long-tailed duck", "snowy egret", "loon", "plover"]
+    weather = ["fog lifted at noon", "steady rain", "wind from the west", "flat calm",
+               "cold front overnight", "hail for ten minutes", "morning frost", "sunny and warm"]
+    actions = ["checked the count twice", "left the field scope in the truck",
+               "got a clear recording", "lost sight of them in the reeds",
+               "need to ask the afternoon crew to confirm", "saw them from the footpath"]
+    for j, site in enumerate(sites):
+        text = f"# Field book {j+1} / {site}\n"
+        for day in range(1, 100):
+            bird, other = rng.sample(species, 2)
+            text += (f"\nDay {day} at {rng.randrange(5, 19):02d}:{rng.randrange(60):02d}. "
+                     f"{rng.choice(weather).capitalize()}.\n"
+                     f"- {bird}, {rng.randint(1, 90)} seen. I {rng.choice(actions)}.\n"
+                     f"- {other}, {rng.randint(1, 30)} seen near {rng.choice(sites)}.\n")
+        ids = tok.encode(text, add_special_tokens=False).ids
+        need(len(ids) >= 2048, "short notebook")
+        for n in (1024, 2048):
+            yield f"notebook-{j+1}", ids[:n]
+
 def measure(args, native_port, prompts, results):
     checksums = {}
     rng = Random(77)
@@ -72,9 +96,14 @@ def main():
     p.add_argument("--baseline-build", required=True)
     p.add_argument("--repeats", type=int, default=12)
     p.add_argument("--tensor-prefill", action="store_true")
-    p.add_argument("--long", action="store_true",
+    p.add_argument("--nvfp4-prefill", action="store_true", help="use block-scaled NVFP4 for wide NVFP4 experts")
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--notes", action="store_true", help="six synthetic field notebooks at both lengths")
+    group.add_argument("--long", action="store_true",
                    help="run the two long prefill prompts with an empty prefix cache")
     args = p.parse_args()
+    if args.nvfp4_prefill and not args.tensor_prefill:
+        p.error("--nvfp4-prefill needs --tensor-prefill")
     need(args.repeats > 0 and args.repeats % 2 == 0, "use a positive even number of pairs")
     os.umask(0o077)
     from tokenizers import Tokenizer
@@ -84,15 +113,19 @@ def main():
     tok.encode_special_tokens = True
     if args.long:
         prompts = [("prefill", prompt()[:n]) for n in (1024, 2048)]
+    elif args.notes:
+        prompts = list(notes(tok))
     else:
         prompts = list(prefixes(cases(args.model)))
     root = Path(__file__).resolve().parents[1]
-    with Decoder(args.model, 2049 if args.long else 512, packing="both", block_prefill=True,
+    with Decoder(args.model, 2049 if args.long or args.notes else 512, packing="both", block_prefill=True,
                  prefill_window=2048 if args.tensor_prefill else None, mma_attention=args.tensor_prefill,
+                 nvfp4_prefill=args.nvfp4_prefill,
                  release_file_cache=True, head_dtype="float32") as d:
         with (args.out/"sweep.jsonl").open("x") as results:
             plan = dict(schema="cold-first-id-v1", repeats=args.repeats,
                         tensor_prefill=args.tensor_prefill,
+                        nvfp4_prefill=args.nvfp4_prefill,
                         candidate_build=_digest(root/"native/decode/libtrepannink.so"),
                         vllm_build=args.baseline_build, tokenizer=_digest(args.model/"tokenizer.json"),
                         prompts=[dict(source=k, length=len(ids), sha256=digest(ids)) for k, ids in prompts])

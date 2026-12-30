@@ -11,8 +11,8 @@ inline constexpr int InkAttentionRows = 8;  // Default call width.
 inline constexpr int InkAttentionTile = 16;
 inline constexpr int InkAttentionMaxRows = 32;
 inline constexpr size_t InkAttentionExtra = 1u << 20;
-inline constexpr int InkAttentionWideRows = 512;
-inline constexpr size_t InkAttentionWideExtra = 12u << 20;
+inline constexpr int InkAttentionWideRows = 2048;
+inline constexpr size_t InkAttentionWideExtra = 96u << 20;
 
 // Per layer invocation, including a separate cache for each recurrent pass.
 // The one-argument form accommodates either type of layer. The two-argument
@@ -70,7 +70,10 @@ void ink_attention_block(const std::unordered_map<std::string, void*>& weights, 
 // positions. Same contract as fast block, with InkAttentionWideExtra bytes
 // of 16-byte-aligned extra storage. Handle uses host scalars on stream
 // and CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION for split-K GEMMs.
+// Optional snapshot receives the KV ring and raw tap history at absolute
+// position cut. Call on every consecutive chunk of a fresh prompt, cut>=3.
 void ink_attention_wide(const std::unordered_map<std::string, void*>& weights, int layer,
                         const void* q, const void* k, const void* v, void* out, void* cache,
                         int capacity, const int* positions, void* scratch, cudaStream_t stream,
-                        int rows, void* history_before_last, void* extra, cublasHandle_t handle);
+                        int rows, void* history_before_last, void* extra, cublasHandle_t handle,
+                        void* snapshot=nullptr, int cut=0, bool fresh=false);

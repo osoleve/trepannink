@@ -7,6 +7,9 @@ D = ../../native/decode
 BUILD = build/native/decode
 
 all: build/counters build/stream diagnostic
+build/check_scaled: check_scaled.cu $(D)/moe.cu $(D)/moe.h $(D)/nvfp4.cuh
+	mkdir -p build
+	$(NVCC) -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a -DINK_SM121 $< $(LIB) -o $@
 build/check_unpack: check_unpack.cu $(D)/moe.cu $(D)/moe.h
 	mkdir -p build
 	$(NVCC) $(FLAGS) $< $(LIB) -o $@

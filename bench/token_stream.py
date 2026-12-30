@@ -114,16 +114,22 @@ def handler(decoder, tok, folder):
             length = (len(ids)-1)//64*64
             key = (salt, ids[:length])
             hit = bool(length and Handler.saved == key)
+            inline = False
             if length and not hit:
                 Handler.saved = None
-                decoder.save_prefix(ids[:length])
-                Handler.saved = key
+                inline = hasattr(decoder, "can_save_aligned") and decoder.can_save_aligned(len(ids))
+                if not inline:
+                    decoder.save_prefix(ids[:length])
+                    Handler.saved = key
             rows = decoder.generate(ids, steps=count, request=req, seed=77, pipeline=True,
-                                    stop_ids=(), reuse=bool(length))
+                                    stop_ids=(), reuse=bool(length) and not inline,
+                                    **({"save_aligned": True} if inline else {}))
             with Reader(folder, req, ids) as reader, closing(rows):
                 for row in rows:
-                    if decoder.cached_tokens != length:
+                    if decoder.cached_tokens != (0 if inline else length):
                         raise ValueError("unexpected restored prefix")
+                    if inline and not row.step:
+                        Handler.saved = key
                     reader.add(row)
                     emit([dict(index=0, prompt_token_ids=None if row.step else ids,
                                token_ids=[row.token], text=tok.decode([row.token]), logprobs=None,

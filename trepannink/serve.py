@@ -293,11 +293,15 @@ def main():
                    help="batch prompt tokens and predict from the final text block (default on)")
     p.add_argument("--tensor-prefill", action="store_true",
                    help="experimental 2048-row BF16 tensor-core prefill, changes numerical results")
+    p.add_argument("--nvfp4-prefill", action="store_true",
+                   help="use NVFP4 activations for wide NVFP4 experts with --tensor-prefill")
     p.add_argument("--observe", type=Path, help="new private JSONL file for decision measurements")
     p.add_argument("--vision", action="store_true")
     p.add_argument("--lanes", type=int, choices=(1, 2), default=1,
                    help="two independent text streams instead of the incremental single stream")
     args = p.parse_args()
+    if args.nvfp4_prefill and not args.tensor_prefill:
+        p.error("--nvfp4-prefill requires --tensor-prefill")
     if args.tensor_prefill and (not args.block_prefill or args.lanes != 1):
         p.error("--tensor-prefill requires block prefill and a single lane")
     if args.lanes == 2 and args.vision:
@@ -311,6 +315,7 @@ def main():
                                         head_dtype=args.head_dtype,
                                         prefill_window=2048 if args.tensor_prefill else None,
                                         mma_attention=args.tensor_prefill,
+                                        nvfp4_prefill=args.nvfp4_prefill,
                                         block_prefill=args.block_prefill, release_file_cache=args.release_file_cache))
         codec = Tokenizer.from_file(str(args.model/"tokenizer.json"))
         codec.encode_special_tokens = True
@@ -329,6 +334,7 @@ def main():
                 top = [float(scores[i]) for i in frame["top5_ids"]]
                 frame.update(request=str(row.request), head_dtype=args.head_dtype,
                              tensor_prefill=args.tensor_prefill,
+                             nvfp4_prefill=args.nvfp4_prefill,
                              top5_offsets=[s - top[0] for s in top],
                              sampled=bool(row.settings.temperature), retained=row.retained)
                 data = _json(frame) + b"\n"
@@ -340,7 +346,8 @@ def main():
             encoder = VisionEncoder(args.model)
         server = stack.enter_context(Server(Chat(d, codec, sampler, observer, encoder), args.port))
         print(f"Release ready at http://127.0.0.1:{server.server_port}/v1 "
-              f"(head_dtype={args.head_dtype}, tensor_prefill={args.tensor_prefill})", flush=True)
+              f"(head_dtype={args.head_dtype}, tensor_prefill={args.tensor_prefill}, "
+              f"nvfp4_prefill={args.nvfp4_prefill})", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

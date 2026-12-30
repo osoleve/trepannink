@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--window", type=int, choices=(32, 64, 128, 256, 512, 1024, 2048),
                         help="tensor-core experts with up to this many consecutive rows")
     parser.add_argument("--mma-attention", action="store_true")
+    parser.add_argument("--nvfp4-prefill", action="store_true")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("need a positive repeat count")
@@ -29,9 +30,11 @@ def main():
     ids = prompt()
     print(json.dumps(dict(binary=_digest(root/"native/decode/libtrepannink.so"), repeats=args.repeats,
                           window=args.window, mma_attention=args.mma_attention,
+                          nvfp4_prefill=args.nvfp4_prefill,
                           capacity=2049, model_config=_digest(args.model/"config.json"))), flush=True)
     with Decoder(args.model, 2049, packing="both", block_prefill=True, release_file_cache=True,
                  prefill_window=args.window, mma_attention=args.mma_attention,
+                 nvfp4_prefill=args.nvfp4_prefill,
                  head_dtype="float32") as d:
         hashes = {}
         for trial in range(-1, args.repeats):

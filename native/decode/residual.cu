@@ -155,7 +155,7 @@ __device__ void stage(Reduction& r, const float (&x)[L], Vector& v) {
 
 __global__ void pre(const B* blocks, int n, const B* hidden, const float* query, bool full,
                     const B* previous, const float* qm, const float* kv, Work* w,
-                    const __grid_constant__ Output out) {
+                    const __grid_constant__ Output out, bool shared_input) {
     int offset = blockIdx.z * D;
     blocks += 4*offset;
     hidden += offset;
@@ -164,6 +164,7 @@ __global__ void pre(const B* blocks, int n, const B* hidden, const float* query,
     __shared__ Reduction r;
     int b = blockIdx.x;
     if (!b && !threadIdx.x) w->active = previous != nullptr;
+    if (shared_input && (b==1 || b==2)) return;
     float x[L];
     if (b >= 3) {
         int m = b - 3;
@@ -397,7 +398,137 @@ __global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int f
     x = __fmaf_rn(1.f - tanhf(v.x), x, gain);
 }
 
-void apply_gates(W weights, const std::string& p, int first, Work* w, Output out, cudaStream_t s, int rows) {
+// All 64 ranks fit in one warp tile. Read the two normalized vectors
+// directly from the residual workspace and keep the rank outputs live.
+__device__ __forceinline__ void multiply32(float (&d)[4],uint4 a,uint4 b,uint4 w) {
+    #pragma unroll
+    for(int i=0;i<2;++i)
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                     : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3])
+                     : "r"(i?a.z:a.x),"r"(i?b.z:b.x),"r"(i?a.w:a.y),"r"(i?b.w:b.y),
+                       "r"(i?w.z:w.x),"r"(i?w.w:w.y));
+}
+
+__global__ void compress_gate(const Work* w, const B* weight, int b, int message, B* down) {
+    int lane=threadIdx.x%4, group=threadIdx.x%32/4;
+    constexpr int slices=8;
+    int warp=threadIdx.x/32;
+    int t=blockIdx.x*16+group;
+    float sums[R/8][4]={};
+    #pragma unroll
+    for(int side=0;side<2;side++) {
+        const B* lo=side ? w[t].message[message].normalized : w[t].branch[b].normalized;
+        const B* hi=side ? w[t+8].message[message].normalized : w[t+8].branch[b].normalized;
+        #pragma unroll 2
+        for(int k=lane*8+32*warp;k<D;k+=32*slices) {
+            uint4 a=*reinterpret_cast<const uint4*>(lo+k), c=*reinterpret_cast<const uint4*>(hi+k);
+            #pragma unroll
+            for(int j=0;j<R/8;j++) {
+                auto p=weight+((group+8*j)*2+side)*D+k;
+                multiply32(sums[j],a,c,*reinterpret_cast<const uint4*>(p));
+            }
+        }
+    }
+    __shared__ float2 partial[slices][16*R/2];
+    #pragma unroll
+    for(int j=0;j<R/8;j++) {
+        #pragma unroll
+        for(int i=0;i<2;i++)
+            partial[warp][(group+8*i)*R/2+4*j+lane]={sums[j][2*i],sums[j][2*i+1]};
+    }
+    __syncthreads();
+    #pragma unroll
+    for(int j=threadIdx.x;j<16*R/2;j+=32*slices) {
+        float x=0,y=0;
+        #pragma unroll
+        for(int i=0;i<slices;i++) {
+            x+=partial[i][j].x;
+            y+=partial[i][j].y;
+        }
+        reinterpret_cast<__nv_bfloat162*>(down)[blockIdx.x*16*R/2+j]=__floats2bfloat162_rn(x,y);
+    }
+}
+
+// Eighteen warps cover 128 channels each for a group of 16 tokens.
+// Fuse both rank expansions, residual mixing and normalization. Avoid
+// materializing two [rows,2304] FP32 matrices between kernels.
+__global__ __launch_bounds__(576) void expand_gate(const Work* work, int b,int message,
+                                const B* down,const B* forget,const B* gain,B* dst,const B* scale) {
+    constexpr int N=18;
+    __shared__ float partial[16][N];
+    int lane=threadIdx.x%4, warp=threadIdx.x/32, group=threadIdx.x%32/4;
+    int col=warp*128;
+    int row=blockIdx.x*16+group;
+    float vals[16][4];
+    float ss[2]={};
+    uint4 a[2], c[2];
+    #pragma unroll
+    for(int k=0;k<2;k++) {
+        a[k]=*reinterpret_cast<const uint4*>(down+row*R+8*lane+32*k);
+        c[k]=*reinterpret_cast<const uint4*>(down+(row+8)*R+8*lane+32*k);
+    }
+    #pragma unroll
+    for(int j=0;j<16;j++) {
+        float f[4]={},g[4]={};
+        #pragma unroll
+        for(int k=0;k<2;k++) {
+            int w=(col+j*8+group)*R+8*lane+32*k;
+            multiply32(f,a[k],c[k],*reinterpret_cast<const uint4*>(forget+w));
+            multiply32(g,a[k],c[k],*reinterpret_cast<const uint4*>(gain+w));
+        }
+        #pragma unroll
+        for(int i=0;i<2;i++) {
+            const auto& t=work[row+8*i];
+            int off=col+8*j+2*lane;
+            auto x=*reinterpret_cast<const float2*>(t.branch[b].x+off);
+            auto y=*reinterpret_cast<const float2*>(t.message[message].x+off);
+            #pragma unroll
+            for(int h=0;h<2;h++) {
+                int idx=i*2+h;
+                float u=__fmul_rn(tanhf(g[idx]),h ? y.y : y.x);
+                float v=__fmaf_rn(1.f-tanhf(f[idx]),h ? x.y : x.x,u);
+                vals[j][idx]=v;
+                ss[i]=fmaf(v,v,ss[i]);
+            }
+        }
+    }
+    #pragma unroll
+    for(int i=0;i<2;i++) {
+        ss[i]+=__shfl_xor_sync(0xffffffff,ss[i],2);
+        ss[i]+=__shfl_xor_sync(0xffffffff,ss[i],1);
+        if(!lane) partial[group+i*8][warp]=ss[i];
+    }
+    __syncthreads();
+    #pragma unroll
+    for(int i=0;i<2;i++) {
+        float sum=0;
+        #pragma unroll
+        for(int j=0;j<N;j++) sum+=partial[group+i*8][j];
+        float inv=rsqrtf(sum/D+1.e-6f);
+        #pragma unroll
+        for(int j=0;j<16;j++) {
+            int off=col+j*8+lane*2;
+            auto s=*reinterpret_cast<const __nv_bfloat162*>(scale+off);
+            *reinterpret_cast<__nv_bfloat162*>(dst+(row+8*i)*D+off)=
+                __floats2bfloat162_rn(vals[j][2*i]*inv*float(s.x),vals[j][2*i+1]*inv*float(s.y));
+        }
+    }
+}
+
+void gate_gemm(const Gates& gates, int first, int count, Work* work, Output out,
+               cudaStream_t st, int rows, void* scratch, bool shared_input) {
+    auto down=static_cast<B*>(scratch);
+    for(int b=0;b<count;b++) {
+        auto g=gates.branch[b];
+        int branch=shared_input ? 0 : b;
+        compress_gate<<<rows/16,256,0,st>>>(work,g.down,branch,first+b,down);
+        expand_gate<<<rows/16,576,0,st>>>(work,branch,first+b,down,g.forget,g.gain,out.y[b],out.scale[b]);
+    }
+}
+
+void apply_gates(W weights, const std::string& p, int first, Work* w, Output out, cudaStream_t s, int rows,
+                 void* extra, bool shared_input=false) {
     const char* names[] = {"attn", "k", "v", "mlp"};
     int count = first == 0 ? 3 : 1;
     Gates gates{};
@@ -405,6 +536,10 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
         auto key = p + "controllers." + names[first + b] + ".";
         gates.branch[b] = {bf(weights,key+"down_weight"), bf(weights,key+"forget_weight"),
                            bf(weights,key+"gain_weight")};
+    }
+    if (extra && rows>=128 && rows%32==0) {
+        gate_gemm(gates,first,count,w,out,s,rows,extra,shared_input);
+        return;
     }
     if (rows % GateTokens == 0) {
         int tiles = rows / GateTokens;
@@ -449,7 +584,7 @@ void ink_embed(W w, const int* token, void* hidden, cudaStream_t s, int rows) {
 }
 
 void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
-             void* q, void* k, void* v, void* work, cudaStream_t s, int rows) {
+             void* q, void* k, void* v, void* work, cudaStream_t s, int rows, void* extra) {
     auto p = prefix(layer);
     bool full = layer % 6 == 5;
     auto query = layer ? fp(w, "attn_res.attn_queries." + std::to_string(layer-1)) : nullptr;
@@ -462,13 +597,17 @@ void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
         qm = fp(w, "middle_cycle_cross_pass_queries") + offset;
         kv = fp(w, "middle_cycle_cross_pass_kv_queries") + offset;
     }
+    // Sliding layers use one residual query and normalization for Q/K/V.
+    // On later passes all three controllers can read the same branch.
+    bool share=!full && extra && rows>=128 && rows%32==0;
     pre<<<dim3(previous ? 7 : 3,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
-                                    (B*)previous, qm, kv, (Work*)work, out);
-    if (previous) apply_gates(w, p, 0, (Work*)work, out, s, rows);
+                                    (B*)previous, qm, kv, (Work*)work, out, share);
+    if (previous) apply_gates(w, p, 0, (Work*)work, out, s, rows, extra, share);
 }
 
 void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
-             void* postcache, void* mlp_in, void* work, cudaStream_t s, int rows, void* before_last) {
+             void* postcache, void* mlp_in, void* work, cudaStream_t s, int rows, void* before_last,
+             void* extra, bool active) {
     auto p = prefix(layer);
     Output out{{(B*)mlp_in}, {bf(w,p+"mlp_norm.weight")}};
     auto conv = bf(w,p+"attn_sconv.weight");
@@ -482,7 +621,7 @@ void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,
     launch<<<dim3(1,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, layer%6 == 0,
                                     (B*)attention, conv, (Cache*)postcache,
                                     fp(w,"attn_res.mlp_queries."+std::to_string(layer)), (Work*)work, out);
-    if (layer >= 6 && layer < 18) apply_gates(w, p, 3, (Work*)work, out, s, rows);
+    if (active && layer >= 6 && layer < 18) apply_gates(w, p, 3, (Work*)work, out, s, rows, extra);
 }
 
 void ink_post(W w, int layer, void* mlp_out, void* postcache, void* out, void* work, cudaStream_t s,

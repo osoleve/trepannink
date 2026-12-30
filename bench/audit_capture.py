@@ -56,7 +56,10 @@ def decision(path):
     require(np.isfinite(logits).all(), 'nonfinite logits')
     winner = int(np.argmax(logits))
     require(type(meta) is dict and meta.keys() in (
-        FIELDS, FIELDS | {'head_dtype'}, FIELDS | {'head_dtype', 'tensor_prefill'}), 'metadata fields')
+        FIELDS, FIELDS | {'head_dtype'}, FIELDS | {'head_dtype', 'tensor_prefill'},
+        FIELDS | {'head_dtype', 'tensor_prefill', 'nvfp4_prefill'}), 'metadata fields')
+    if 'nvfp4_prefill' in meta:
+        require(meta['nvfp4_prefill'] is True, 'invalid NVFP4 prefill marker')
     if 'tensor_prefill' in meta:
         require(meta['tensor_prefill'] is True, 'invalid tensor prefill marker')
     if 'head_dtype' in meta:
@@ -90,12 +93,17 @@ def audit(folder, ids, steps=None):
     source = None
     head_dtype = None  # Legacy receipts do not assert precision.
     tensor_prefill = None
+    nvfp4_prefill = None
     if 'source' in summary:
         source = summary.pop('source')
         fields = {'backend', 'checkpoint', 'requested_steps', 'records_sha256'}
         require(type(source) is dict and source.keys() in (
-                    fields, fields | {'head_dtype'}, fields | {'head_dtype', 'tensor_prefill'}),
+                    fields, fields | {'head_dtype'}, fields | {'head_dtype', 'tensor_prefill'},
+                    fields | {'head_dtype', 'tensor_prefill', 'nvfp4_prefill'}),
                 'invalid provenance')
+        if 'nvfp4_prefill' in source:
+            nvfp4_prefill = source['nvfp4_prefill']
+            require(nvfp4_prefill is True, 'invalid NVFP4 prefill provenance')
         if 'tensor_prefill' in source:
             tensor_prefill = source['tensor_prefill']
             require(tensor_prefill is True, 'invalid tensor prefill provenance')
@@ -127,6 +135,7 @@ def audit(folder, ids, steps=None):
             m, tied = decision(path)
             require(m.get('head_dtype') == head_dtype, 'head dtype differs from receipt')
             require(m.get('tensor_prefill') is tensor_prefill, 'tensor prefill differs from receipt')
+            require(m.get('nvfp4_prefill') is nvfp4_prefill, 'NVFP4 prefill differs from receipt')
             if source and source['backend'] == 'native':
                 require(m['readout'] == 'cuda', 'native run with non-native readout')
             key = identity(m)
@@ -157,6 +166,8 @@ def audit(folder, ids, steps=None):
         result['head_dtype'] = head_dtype
     if tensor_prefill:
         result['tensor_prefill'] = True
+    if nvfp4_prefill:
+        result['nvfp4_prefill'] = True
     return result
 
 

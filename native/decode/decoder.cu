@@ -104,7 +104,7 @@ struct ink_decoder {
     cublasHandle_t blas{};
     Memory blas_workspace;
     int max_window=InkPromptRows;
-    bool mma_experts=false, mma_attention=false;
+    bool mma_experts=false, mma_attention=false, nvfp4=false;
     static constexpr size_t WideHeader=2*InkWideRows*sizeof(int);
     static constexpr size_t WideStates=16*InkWideRows*Row;
     static constexpr size_t WideResidual=InkWideRows*(128u<<10);
@@ -118,7 +118,9 @@ struct ink_decoder {
     // Lazily capture at most one prompt graph per exact length and lane.
     static constexpr int PromptGraph = 11;
     static constexpr int WideGraph=PromptGraph+2*InkPromptRows;
-    cudaGraphExec_t graphs[WideGraph+InkWideRows/InkPromptRows-1]{};
+    static constexpr int FreshGraph=WideGraph+InkWideRows/InkPromptRows-1;
+    static constexpr int AlignedGraph=FreshGraph+InkWideRows/InkPromptRows-1;
+    cudaGraphExec_t graphs[AlignedGraph+InkWideRows/64-1]{};
     ink_ring *ring{};
     cudaEvent_t ready[Depth]{};
     // Counters track the transport's lifetime sequence, including serial
@@ -201,6 +203,8 @@ struct ink_decoder {
         fp32_head=options & 128;
         mma_experts=options & 256;
         mma_attention=options & 512;
+        nvfp4=options & 8192;
+        require(!nvfp4 || (mma_experts && ink_has_nvfp4()),"NVFP4 prefill unavailable");
         if(mma_experts) max_window=InkWideRows >> ((options>>10)&7);
         require(max_window>=InkPromptRows, "invalid prefill window");
         gpu(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
@@ -239,6 +243,11 @@ struct ink_decoder {
         if(options & 2) timer=reinterpret_cast<uint64_t*>(arena.p+65536);
         if(options & 4) {
             ink_prepare_hf_scales(weights,st);
+            gpu(cudaStreamSynchronize(st));
+        }
+        if(nvfp4) {
+            ink_pack_nvfp4(weights,st);
+            gpu(cudaGetLastError());
             gpu(cudaStreamSynchronize(st));
         }
         if(options & 8) {
@@ -537,7 +546,7 @@ struct ink_decoder {
 
     // Prompt execution uses the same visit-local caches, in increasing
     // position order within every convolution and sliding-window update.
-    void prompt_forward(Byte *sequence, int N) {
+    void prompt_forward(Byte *sequence, int N, bool aligned=false) {
         const size_t slab = N*Row;
         static_assert(InkPromptRows == 32 && InkPromptRows <= InkAttentionMaxRows);
         static_assert(16*InkPromptRows*Row + InkAttentionExtra <= 4*MiB);
@@ -564,13 +573,16 @@ struct ink_decoder {
             int layer=logical(visit);
             bool repeat=visit>=18 && visit<42;
             auto postcache=sequence+layout.offset[visit];
+            auto snapshot=aligned ? prefix.p+layout.offset[visit] : nullptr;
+            const int cut=N-64;
             if(visit==6) copy(entrance,hidden,slab);
             if(layer==6 && repeat) {
                 gpu(cudaMemcpy2DAsync(previous,2*Row,endpoint,Row,Row,N,cudaMemcpyDeviceToDevice,st));
                 gpu(cudaMemcpy2DAsync(previous+Row,2*Row,hidden,Row,Row,N,cudaMemcpyDeviceToDevice,st));
                 copy(hidden,entrance,slab);
             }
-            ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,q,k,v,residual,st,N);
+            auto extra=large && blas ? residual+WideResidual : nullptr;
+            ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,q,k,v,residual,st,N,extra);
             tick();
             auto save=undo+visit*Saved;
             // Commit each causal tile before any later tile reads its KV.
@@ -581,8 +593,11 @@ struct ink_decoder {
                 for (int t=0; t<N; t+=InkAttentionWideRows) {
                     int rows=std::min(N-t,InkAttentionWideRows);
                     size_t off=t*Row;
-                    ink_attention_wide(weights,layer,q+off,k+off,v+off,attn+off,postcache+Post,cap,positions+t,
-                                       scratch,st,rows,save+2*History,residual+WideResidual,blas);
+                    bool shared_input=!repeat && layer%6!=5 && N>=128;
+                    ink_attention_wide(weights,layer,q+off,(shared_input?q:k)+off,(shared_input?q:v)+off,
+                                       attn+off,postcache+Post,cap,positions+t,
+                                       scratch,st,rows,save+2*History,residual+WideResidual,blas,
+                                       snapshot ? snapshot+Post : nullptr,cut,!pos && !t);
                 }
             } else for(int t=0;t<N;t+=InkPromptRows) {
                 int rows=std::min(N-t,InkPromptRows);
@@ -592,12 +607,17 @@ struct ink_decoder {
                                     prompt.p+256+4*MiB-InkAttentionExtra,mma_attention);
             }
             tick();
-            ink_mid(weights,layer,blocks,hidden,attn,postcache,input,residual,st,N,save);
+            ink_mid(weights,layer,blocks,hidden,attn,postcache,input,residual,st,N,save,extra,repeat);
             tick();
-            if(large) ink_moe_wide(weights,layer,input,output,residual+WideResidual,st,N);
+            if(large) ink_moe_wide(weights,layer,input,output,residual+WideResidual,st,N,nvfp4);
             else ink_moe_block(weights,layer,input,output,scratch,st,N,mma_experts && N>=9);
             tick();
             ink_post(weights,layer,output,postcache,next,residual,st,N,save+History);
+            if(snapshot) {
+                // Raw inputs to the two depthwise convolutions, oldest first.
+                copy(snapshot,attn+(cut-3)*Row,History);
+                copy(snapshot+History,output+(cut-3)*Row,History);
+            }
             if(layer%6==0)
                 gpu(cudaMemcpy2DAsync(blocks+(layer/6)*Row,4*Row,hidden,Row,Row,N,cudaMemcpyDeviceToDevice,st));
             std::swap(hidden,next);
@@ -613,7 +633,7 @@ struct ink_decoder {
 
     // Always compute the last row's final norm. Both ordinary prefill and
     // a first prediction can then reuse one captured graph for this shape.
-    void block(const int32_t *ids,int n,int slot) {
+    void block(const int32_t *ids,int n,int slot,bool aligned=false) {
         int& position=slot<0 ? pos : lane_pos[slot];
         auto sequence=slot==1 ? second_cache.p : cache.p;
         int g=PromptGraph+(slot==1 ? InkPromptRows : 0)+n-1;
@@ -624,7 +644,7 @@ struct ink_decoder {
             destination=wide.p;
             if(n>InkPromptRows) {
                 require(n<=max_window && n%InkPromptRows==0,"invalid wide graph");
-                g=WideGraph+n/InkPromptRows-2;
+                g=aligned ? AlignedGraph+n/64-2 : (!position ? FreshGraph : WideGraph)+n/InkPromptRows-2;
             }
         }
         int host[2*InkWideRows];
@@ -634,24 +654,26 @@ struct ink_decoder {
         else {
             // Launch real work first. Record the same schedule for future
             // calls while the GPU is busy. Capture only records commands.
-            prompt_forward(sequence,n);
-            if(graphs[0]) capture(g,[&] { prompt_forward(sequence,n); });
+            prompt_forward(sequence,n,aligned);
+            if(graphs[0]) capture(g,[&] { prompt_forward(sequence,n,aligned); });
         }
         position+=n;
     }
 
-    void queue_prompt(const int32_t *ids,int count,uint64_t request,bool snapshot) {
+    void queue_prompt(const int32_t *ids,int count,uint64_t request,bool snapshot,bool aligned=false) {
         require(!lanes && !chain && !edit && !has_embedding && !failed && submitted==consumed,
                 "prompt prediction unavailable");
         require(ids && count>=2 && count<=max_window && count<=cap-pos &&
                 (count<=InkPromptRows || count%InkPromptRows==0),"invalid prediction block");
         for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(V),"invalid prompt token");
         tap_count=0;
-        if(snapshot) {
+        if(aligned) require(blas && !pos && count>=128 && count%64==0,"invalid aligned prompt");
+        if(snapshot || aligned) {
             if(!prefix.p) prefix.reserve(cache_bytes);
             saved=-1;
         }
-        block(ids,count,-1);
+        block(ids,count,-1,aligned);
+        if(aligned) saved=pos-64;
         auto weight=weights.at("model.llm.unembed.weight");
         auto row=states+337*Row;
         int status=packed_head.p
@@ -788,6 +810,9 @@ extern "C" int ink_fp32_head(const ink_decoder *d) {
 extern "C" int ink_tensor_prefill(const ink_decoder *d) {
     return d ? (d->mma_experts ? d->max_window : 0) + int(d->mma_attention) : -1;
 }
+extern "C" int ink_nvfp4_prefill(const ink_decoder *d) {
+    return d ? int(d->nvfp4) : -1;
+}
 extern "C" int ink_prepare_device() {
     try { gpu(cudaSetDevice(0)); return 0; }
     catch(const std::exception& e) { failure=e.what(); return -1; }
@@ -844,6 +869,10 @@ extern "C" int ink_prefill(ink_decoder *d,const int32_t *ids,int count) {
 }
 extern "C" int ink_queue_prompt(ink_decoder *d,const int32_t *ids,int count,uint64_t request,int snapshot) {
     try { require(d,"null decoder"); d->queue_prompt(ids,count,request,snapshot); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_queue_aligned(ink_decoder *d,const int32_t *ids,int count,uint64_t request) {
+    try { require(d,"null decoder"); d->queue_prompt(ids,count,request,false,true); return 0; }
     catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
 extern "C" int ink_save_prefix(ink_decoder *d) {

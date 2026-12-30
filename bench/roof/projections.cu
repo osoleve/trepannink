@@ -167,7 +167,13 @@ void replay(const Weights& weights,int layer,const void *input,void *y,void *scr
         if(nv) launch<true,true>(a,x,scratch,st,n);
         else launch<false,true>(a,x,scratch,st,n);
     });
-    activate<true><<<dim3(M/128,K,n),128,0,st>>>(work);
+    // Current wide up also computes the activation in the tile epilogue.
+#ifdef ROOF_LEGACY_GRID
+    constexpr int separate=InkWideRows;
+#else
+    constexpr int separate=InkPromptRows;
+#endif
+    if(n<=separate) activate<true><<<dim3(M/128,K,n),128,0,st>>>(work);
     measure("down",layer,n,experts,groups,padded,1,st,[&](int) {
         if(nv) launch<true,false>(b,x,scratch,st,n);
         else launch<false,false>(b,x,scratch,st,n);
@@ -247,7 +253,12 @@ void ink_moe_block(const Weights& w,int layer,const void* x,void* y,void* s,cuda
     original_block(w,layer,x,y,s,st,n,adaptive);
     if(adaptive) replay(w,layer,x,y,s,st,n);
 }
+#ifdef ROOF_LEGACY_GRID
 void ink_moe_wide(const Weights& w,int layer,const void* x,void* y,void* s,cudaStream_t st,unsigned n) {
+#else
+void ink_moe_wide(const Weights& w,int layer,const void* x,void* y,void* s,cudaStream_t st,unsigned n,bool nvfp4) {
+    if(nvfp4) throw std::invalid_argument("roof replay measures BF16 activations");
+#endif
     original_wide(w,layer,x,y,s,st,n);
     replay(w,layer,x,y,s,st,n);
 }

@@ -168,8 +168,8 @@ def exercise(cuda, lib, rng, full):
     lib.release()
     # Compare all rows and both sides of the undo point. The dense old
     # slots distinguish a valid wrapped read from a newly overwritten one.
-    x, y, pos = allocate(3 * 512 * 4608), allocate(2 * 512 * 4608), allocate(512 * 4)
-    extra = allocate(12 << 20)
+    x, y, pos = allocate(3 * 2048 * 4608), allocate(2 * 2048 * 4608), allocate(2048 * 4)
+    extra = allocate(96 << 20)
     packed = c.c_void_p(lib.pack(layer, names, addrs, len(w), allocate(lib.packed_bytes())))
     for packing in (None, packed):
         for capacity, lengths in [(2048, (1, 2, 3, 7, 8, 9, 14, 15, 16, 17, 18, 19, 31, 32)),
@@ -205,13 +205,14 @@ def exercise(cuda, lib, rng, full):
 
     for capacity, rows, packing in [(2048, 9, None), (2048, 14, packed), (2048, 16, None),
                                     (2048, 17, None), (2048, 32, packed), (8193, 31, packed),
-                                    (2048, 512, packed), (8193, 65, None)]:
+                                    (2048, 512, packed), (8193, 65, None),
+                                    (2049, 288, packed), (2049, 1024, packed), (2049, 2048, packed)]:
         slots = capacity if full else 1024
         size = 12288 + slots*4096
         upload(caches, bits(pair_rng.standard_normal(size // 2, dtype=np.float32)))
         lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
-                          rows, history, extra, packing, 2 if rows > 32 else 1)
-        for step in (0, 510, 1021, capacity - rows):
+                          rows, history, extra, packing, 3 if capacity == 2049 else 2 if rows > 32 else 1)
+        for step in ((0,) if capacity == 2049 else (0, 510, 1021, capacity - rows)):
             check(cuda.cudaMemcpy(c.c_void_p(caches.value+size), caches, size, 3))
             upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
             upload(pos, np.arange(step, step + rows, dtype=np.int32))

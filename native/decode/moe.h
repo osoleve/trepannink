@@ -32,10 +32,13 @@ void ink_moe_block(const std::unordered_map<std::string, void*>& weights, int la
                    const void *x, void *y, void *scratch, cudaStream_t stream,
                    unsigned rows = InkPromptRows, bool adaptive = false);
 
-// Optional tensor-core prefill. The router is unchanged. BF16 matrix
-// products accumulate in a different order from the scalar reference.
+// Optional tensor-core prefill. Matrix products accumulate in a different
+// order from the scalar reference. NVFP4 mode uses a tensor router and
+// requires the weight map prepared by ink_pack_nvfp4.
 inline constexpr int InkWideRows = 2048;
 inline constexpr size_t InkWideScratch = (128u << 10) * InkWideRows;
 void ink_moe_wide(const std::unordered_map<std::string, void*>& weights, int layer,
                   const void *x, void *y, void *scratch, cudaStream_t stream,
-                  unsigned rows);
+                  unsigned rows, bool nvfp4=false);
+bool ink_has_nvfp4();
+void ink_pack_nvfp4(std::unordered_map<std::string,void*>& weights,cudaStream_t stream);

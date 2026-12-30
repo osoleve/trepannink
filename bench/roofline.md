@@ -1,5 +1,9 @@
 # How close do the experts get to the roof?
 
+See the [next experiment](compute.md) for the block-scaled kernels, the
+long-prompt crossover and the new numerical checks. The measurements on
+this page describe the earlier BF16 activation path at `5299e43`.
+
 One DGX Spark · Inkling 2 Mini release · Three passes · One request
 
 **Single-token expert projections reached 234.0 GB/s at the median.**

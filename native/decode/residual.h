@@ -10,18 +10,23 @@ using InkResidualWeights = std::unordered_map<std::string, void*>;
 // layer. previous is null or the previous pass's contiguous layer 11,17 pair.
 // Optional consecutive rows have contiguous token-major layout for each
 // argument, including blocks[rows][4][2304] and previous[rows][2][2304].
+// Tensor mode supplies 64 BF16 scratch elements per row in extra. On
+// sliding layers without previous, Q is also the K and V input for
+// tensor batches of at least 128 rows divisible by 32.
 // Preserve 128-byte aligned work (128 KiB/row) between pre/mid/post.
 // Multi-row post requires disjoint mlp_out and out buffers so earlier
 // input rows remain readable by parallel history taps. Zero postcache (256 KiB)
 // once per sequence per physical layer, including each pass of the loop.
 void ink_embed(const InkResidualWeights&, const int* token, void* hidden, cudaStream_t, int rows = 1);
 void ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* previous,
-             void* q, void* k, void* v, void* work, cudaStream_t, int rows = 1);
+             void* q, void* k, void* v, void* work, cudaStream_t, int rows = 1,
+             void* extra = nullptr);
 // For multi-row calls, before_last optionally receives the three BF16
 // history rows of this convolution just before the final position.
 void ink_mid(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* attention,
              void* postcache, void* mlp_in, void* work, cudaStream_t, int rows = 1,
-             void* before_last = nullptr);
+             void* before_last = nullptr, void* extra = nullptr,
+             bool active = true);
 void ink_post(const InkResidualWeights&, int layer, void* mlp_out, void* postcache, void* out,
               void* work, cudaStream_t, int rows = 1, void* before_last = nullptr);
 void ink_final(const InkResidualWeights&, void* blocks, void* hidden, void* final, cudaStream_t);

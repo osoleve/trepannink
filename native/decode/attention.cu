@@ -64,6 +64,9 @@ struct Prompt {
     int rows;
     Projected* extra;
     bool fast;
+    B* snapshot=nullptr;
+    int cut=0;
+    bool fresh=false;
     __host__ __device__ int size() const { return rows; }
     __device__ int first() const { return (threadIdx.x / 32) * Width; }
     __device__ int row() const { return blockIdx.x; }
@@ -459,6 +462,49 @@ __global__ void tile_scores(const B* keys, const int* position, Scratch* s, Proj
     }
 }
 
+// A warp scores 16 adjacent queries against 32 keys. Put the keys
+// on the column side so adjacent lanes store adjacent score pairs.
+template<bool Full>
+__global__ void prompt_scores(const B* keys, const int* position, Scratch* s, Projected* p,
+                              int stride, int length) {
+    int head=blockIdx.y, lane=threadIdx.x%32, group=lane/4, col=8*(lane%4);
+    int t0=blockIdx.z*16, start=position[0], last=start+min(length,t0+16)-1;
+    int first=start+t0+1-count_at<Full>(start+t0);
+    int base=first+32*(blockIdx.x*4+threadIdx.x/32);
+    if(base>last) return;
+    const B *q[2], *key[4];
+    #pragma unroll
+    for(int j=0;j<2;j++) q[j]=p[min(length-1,t0+group+8*j)].projections+head*D+col;
+    #pragma unroll
+    for(int j=0;j<4;j++) {
+        int at=min(last,base+group+8*j);
+        key[j]=(at>=start ? s->staged[0]+(at-start)*KVWidth
+                         : keys+(Full ? at : at%Window)*KVWidth)+(head/3)*D+col;
+    }
+    float d[4][4]={};
+    #pragma unroll
+    for(int k=0;k<D;k+=32) {
+        uint4 a=*reinterpret_cast<const uint4*>(q[0]+k);
+        uint4 b=*reinterpret_cast<const uint4*>(q[1]+k);
+        #pragma unroll
+        for(int j=0;j<4;j++) mma32(d[j],a,b,*reinterpret_cast<const uint4*>(key[j]+k));
+    }
+    #pragma unroll
+    for(int j=0;j<2;j++) {
+        int t=t0+group+8*j;
+        int pos=start+t, oldest=pos+1-count_at<Full>(pos);
+        #pragma unroll
+        for(int i=0;i<4;i++) {
+            #pragma unroll
+            for(int h=0;h<2;h++) {
+                int at=base+8*i+2*(lane%4)+h;
+                if(t<length && at>=oldest && at<=pos)
+                    s->logits[head][t*stride+at-oldest]=bf(bf(d[i][2*j+h])*0.08838834764831845f);
+            }
+        }
+    }
+}
+
 // One lane per lag gives contiguous loads of each relative bias row.
 // Match the exact reduction tree of warp_sum over 16 nonzero lanes.
 template<bool Full>
@@ -519,6 +565,52 @@ __global__ void probabilities(Scratch* s, const int* position, Projected* p, int
     }
     float inv = 1.0f / reduce_block<false>(mass, shared);
     for (int i = threadIdx.x; i < n; i += Threads) a[i] = bf(a[i] * inv);
+}
+
+// Keep the sliding attention scores live across the relative bias,
+// peak and mass reductions. Preserve the original per-lane sum order.
+__global__ void sliding_probabilities(const B* bias, const int* position, Scratch* s,
+                                      const Projected* p, int stride) {
+    int head=blockIdx.x, t=blockIdx.z;
+    int n=count_at<false>(position[t]);
+    float* a=s->logits[head]+t*stride;
+    float sink=float(p[t].projections[Sink+head]);
+    __shared__ float shared[Warps];
+    float rel[R];
+    #pragma unroll
+    for(int j=0;j<R;j++) rel[j]=float(p[t].projections[Rel+head*R+j]);
+    float vals[Window/Threads];
+    float peak=sink;
+    #pragma unroll
+    for(int z=0;z<Window/Threads;z++) {
+        int i=threadIdx.x+z*Threads;
+        vals[z]=-CUDART_INF_F;
+        if(i<n) {
+            float sum[R];
+            #pragma unroll
+            for(int j=0;j<R;j++) sum[j]=__fmul_rn(rel[j],float(bias[j*Window+n-1-i]));
+            #pragma unroll
+            for(int step=R/2;step;step/=2) {
+                #pragma unroll
+                for(int j=0;j<step;j++) sum[j]+=sum[j+step];
+            }
+            vals[z]=bf(a[i]+bf(sum[0]));
+            peak=fmaxf(peak,vals[z]);
+        }
+    }
+    peak=reduce_block<true>(peak,shared);
+    float mass=threadIdx.x ? 0.f : expf(sink-peak);
+    #pragma unroll
+    for(int z=0;z<Window/Threads;z++) {
+        vals[z]=expf(vals[z]-peak);
+        mass+=vals[z];
+    }
+    float inv=1.f/reduce_block<false>(mass,shared);
+    #pragma unroll
+    for(int z=0;z<Window/Threads;z++) {
+        int i=threadIdx.x+z*Threads;
+        if(i<n) a[i]=bf(vals[z]*inv);
+    }
 }
 
 // Each partition processes 512 rows. Short sequences exit unused blocks
@@ -678,12 +770,101 @@ __global__ void apply_gate(Scratch* s, const int* position, Projected* p, int st
     p->gated[idx] = __float2bfloat16_rn(bf(sum) * gate);
 }
 
+// A fresh prompt has no old ring to merge. Stage one linear KV slab
+// for the visit and work on stripes of queries, clipping the rectangular
+// products to the union of their causal windows.
+constexpr int Stripe=256;
+struct Linear {
+    B staged[2][InkAttentionWideRows*KVWidth];
+    B score[H*Stripe*InkAttentionWideRows];
+};
+static_assert(sizeof(Projected)*InkAttentionWideRows+sizeof(Linear)<=InkAttentionWideExtra);
+
+template<int Columns>
+__global__ void normalize_stripe(const B* bias, const Projected* p, B* scores,
+                                 int n, int width, int lead) {
+    int h=blockIdx.x,t=blockIdx.y,tid=threadIdx.x;
+    const B* x=p[t].projections;
+    B* a=scores+(h*n+t)*width;
+    __shared__ float shared[Warps];
+    float sink=x[Sink+h], peak=sink;
+    float rel[R];
+    #pragma unroll
+    for(int j=0;j<R;j++) rel[j]=float(x[Rel+h*R+j]);
+    float z[Columns/Threads];
+    #pragma unroll
+    for(int j=0;j<Columns/Threads;j++) {
+        int i=tid+j*Threads;
+        int lag=lead+t-i;
+        float v=-CUDART_INF_F;
+        if(lag>=0 && (Columns==InkAttentionWideRows || lag<Window)) {
+            v=bf(float(a[i])*0.08838834764831845f);
+            if(lag<Window) {
+                float dot=0;
+                #pragma unroll
+                for(int r=0;r<R;r++) dot=fmaf(rel[r],float(bias[r*Window+lag]),dot);
+                v=bf(v+bf(dot));
+            }
+        }
+        z[j]=v;
+        peak=fmaxf(peak,v);
+    }
+    peak=reduce_block<true>(peak,shared);
+    float mass=tid ? 0.f : expf(sink-peak);
+    #pragma unroll
+    for(int j=0;j<Columns/Threads;j++) {
+        z[j]=expf(z[j]-peak);
+        mass+=z[j];
+    }
+    float inv=1.f/reduce_block<false>(mass,shared);
+    #pragma unroll
+    for(int j=0;j<Columns/Threads;j++) {
+        int i=tid+j*Threads;
+        if(i<width) a[i]=B(z[j]*inv);
+    }
+}
+
+__global__ void scale_output(Projected* p) {
+    auto& row=p[blockIdx.y];
+    int i=blockIdx.x*Threads+threadIdx.x;
+    row.gated[i]=float(row.gated[i])*(1.f/(1.f+expf(-float(row.projections[Gate+i]))));
+}
+
+template<bool Full>
+void attend_linear(const B* bias,Projected* p,Linear* linear,int N,cublasHandle_t handle,cudaStream_t stream) {
+    constexpr int pitch=sizeof(Projected)/sizeof(B);
+    const float one=1,zero=0;
+    for(int t=0;t<N;t+=Stripe) {
+        int n=std::min(N-t,Stripe);
+        int start=Full ? 0 : std::max(0,t-Window);
+        int width=t+n-start;
+        auto batched=[&](bool score) {
+            for(int g=0;g<H/KV;g++) {
+                auto key=linear->staged[!score]+start*KVWidth;
+                auto prob=linear->score+g*n*width;
+                auto status=cublasGemmStridedBatchedEx(handle,score ? CUBLAS_OP_T : CUBLAS_OP_N,CUBLAS_OP_N,
+                    score ? width : D,n,score ? D : width,&one,key,CUDA_R_16BF,KVWidth,D,
+                    score ? p[t].projections+g*D : prob,CUDA_R_16BF,score ? pitch : width,
+                    score ? 3*D : 3*n*width,&zero,score ? prob : p[t].gated+g*D,CUDA_R_16BF,
+                    score ? width : pitch,score ? 3*n*width : 3*D,KV,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
+                if(status!=CUBLAS_STATUS_SUCCESS) throw std::runtime_error(cublasGetStatusString(status));
+            }
+        };
+        batched(true);
+        normalize_stripe<Full ? InkAttentionWideRows : Window+Stripe><<<dim3(H,n),Threads,0,stream>>>(
+            bias,p+t,linear->score,n,width,t-start);
+        batched(false);
+    }
+    scale_output<<<dim3(QWidth/Threads,N),Threads,0,stream>>>(p);
+}
+
 // The new KV rows stay in scratch during attention. Older queries can
 // still see the old contents of every sliding slot. After the last read,
 // publish the rows and reconstruct both convolution histories from raw
 // projections. Copy oldest first for a tile shorter than three positions.
-template<bool Full>
-__global__ void commit_tile(B* keys, B* values, const int* pos, const Scratch* s, const Projected* p, B* history, B* undo) {
+template<bool Full, bool Snapshot=false, class Stage=Scratch>
+__global__ void commit_tile(B* keys, B* values, const int* pos, const Stage* s, const Projected* p,
+                            B* history, B* undo, B* snapshot=nullptr, int cut=0, int rows=0) {
     int t = blockIdx.x;
     if (t == 0) {
         int length = gridDim.x;
@@ -702,7 +883,22 @@ __global__ void commit_tile(B* keys, B* values, const int* pos, const Scratch* s
     int slot = Full ? pos[t] : pos[t] % Window;
     const B* from = s->staged[blockIdx.y] + t*KVWidth;
     B* to = (blockIdx.y ? values : keys) + slot*KVWidth;
-    reinterpret_cast<Pack*>(to)[threadIdx.x] = reinterpret_cast<const Pack*>(from)[threadIdx.x];
+    if (int(gridDim.x)-t<=Window || Full)
+        reinterpret_cast<Pack*>(to)[threadIdx.x] = reinterpret_cast<const Pack*>(from)[threadIdx.x];
+    if constexpr (Snapshot) {
+        // Only the last writer to each slot before the cut can publish.
+        // The live ring can wrap again during the rest of this same tile.
+        unsigned lag=cut-1-pos[t];
+        if (lag<unsigned(rows)) {
+            B* dst=snapshot+History+(blockIdx.y*rows+slot)*KVWidth;
+            reinterpret_cast<Pack*>(dst)[threadIdx.x]=reinterpret_cast<const Pack*>(from)[threadIdx.x];
+        }
+        if (lag<3) {
+            B* dst=snapshot+(3*blockIdx.y+lag)*KVWidth;
+            const B* raw=p[t].projections+(blockIdx.y ? V : K);
+            reinterpret_cast<Pack*>(dst)[threadIdx.x]=reinterpret_cast<const Pack*>(raw)[threadIdx.x];
+        }
+    }
 }
 
 template<bool Full, class Group>
@@ -784,7 +980,20 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
         // Each position owns rows logits and ceil(rows/Chunk) partial sums
         // per head. Split only the attention work for large context limits.
         const int limit = std::min(mma ? InkAttentionMaxRows : InkAttentionTile, int(MaxParts / mix_grid.x));
-        for (int start = 0; start < batch.rows; start += limit) {
+        if(handle && batch.fresh && batch.rows>=256) {
+            int n=batch.rows;
+            const int* pos=batch.base.position;
+            auto* linear=reinterpret_cast<Linear*>(projected+InkAttentionWideRows);
+            auto* undo=static_cast<B*>(history_before_last);
+            prepare<Full,true><<<dim3(2*(H+KV),n),32,0,stream>>>(nullptr,qs,rs,kc,vc,
+                    cache,linear->staged[0],linear->staged[1],pos,projected);
+            attend_linear<Full>(bias,projected,linear,n,handle,stream);
+            if(batch.snapshot)
+                commit_tile<Full,true><<<dim3(n,2),KVWidth/8,0,stream>>>(
+                    keys,values,pos,linear,projected,cache,undo,batch.snapshot,batch.cut,rows);
+            else commit_tile<Full><<<dim3(n,2),KVWidth/8,0,stream>>>(
+                    keys,values,pos,linear,projected,cache,undo);
+        } else for (int start = 0; start < batch.rows; start += limit) {
             int length = std::min(limit, batch.rows-start);
             auto* p = projected + start;
             auto* pos = batch.base.position + start;
@@ -792,12 +1001,20 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
             prepare<Full,true><<<dim3(2*(H+KV),length),32,0,stream>>>(nullptr, qs, rs, kc, vc,
                     cache, s->staged[0], s->staged[1], pos, p);
             score_grid.z = mix_grid.z = length;
-            if (mma) {
+            if (handle && length>=16) {
+                dim3 grid((rows+15+127)/128,H,(length+15)/16);
+                prompt_scores<Full><<<grid,128,0,stream>>>(keys,pos,s,p,rows,length);
+                if constexpr (Full)
+                    add_relative<Full><<<dim3(Window/Threads,H,length), Threads, 0, stream>>>(bias,pos,s,p,rows);
+                else
+                    sliding_probabilities<<<dim3(H,1,length),Threads,0,stream>>>(bias,pos,s,p,rows);
+            } else if (mma) {
                 dim3 grid((rows + length - 2 + 16*Warps)/(16*Warps), H, (length+7)/8);
                 tile_scores<Full><<<grid, Threads, 0, stream>>>(keys, pos, s, p, rows, length);
                 add_relative<Full><<<dim3(Window/Threads,H,length), Threads, 0, stream>>>(bias, pos, s, p, rows);
             } else scores<Full,true><<<score_grid, Threads, 0, stream>>>(keys, bias, pos, s, p, rows);
-            probabilities<Full,true><<<dim3(H,1,length), Threads, 0, stream>>>(s, pos, p, rows);
+            if (Full || !handle || length<16)
+                probabilities<Full,true><<<dim3(H,1,length), Threads, 0, stream>>>(s, pos, p, rows);
             if (mma && length >= 16)
                 tile_mix<Full><<<dim3(mix_grid.x,H,(length+15)/16), 128, 0, stream>>>(values, pos, s, rows, length);
             else if (mma && Full && length >= 4)
@@ -805,7 +1022,11 @@ void run_attention(const std::unordered_map<std::string, void*>& weights, int la
             else mix_values<Full,true><<<mix_grid, Threads, 0, stream>>>(values, pos, s, rows);
             apply_gate<Full,true><<<dim3(QWidth/Threads,1,length), Threads, 0, stream>>>(
                     s, pos, p, mix_grid.x);
-            commit_tile<Full><<<dim3(length,2), KVWidth/8, 0, stream>>>(keys, values, pos, s, p, cache, undo);
+            if (batch.snapshot)
+                commit_tile<Full,true><<<dim3(length,2), KVWidth/8, 0, stream>>>(
+                    keys,values,pos,s,p,cache,undo,batch.snapshot,batch.cut,rows);
+            else
+                commit_tile<Full><<<dim3(length,2), KVWidth/8, 0, stream>>>(keys, values, pos, s, p, cache, undo);
         }
     } else {
         constexpr int Count = Group::Width;
@@ -943,10 +1164,12 @@ void ink_attention_block(const std::unordered_map<std::string, void*>& weights, 
 void ink_attention_wide(const std::unordered_map<std::string, void*>& weights, int layer,
                         const void* q, const void* k, const void* v, void* out, void* cache,
                         int capacity, const int* positions, void* scratch, cudaStream_t stream,
-                        int rows, void* history_before_last, void* extra, cublasHandle_t handle) {
+                        int rows, void* history_before_last, void* extra, cublasHandle_t handle,
+                        void* snapshot, int cut, bool fresh) {
     if (rows < 1 || rows > InkAttentionWideRows || !handle || !extra || (uintptr_t(extra) & 15) ||
         (uintptr_t(history_before_last) & 1))
         throw std::invalid_argument("invalid wide attention arguments");
-    Prompt<4> batch{token(q, k, v, out, positions), rows, static_cast<Projected*>(extra), true};
+    Prompt<4> batch{token(q, k, v, out, positions), rows, static_cast<Projected*>(extra), true,
+                    static_cast<B*>(snapshot), cut, fresh};
     dispatch(weights, layer, batch, cache, capacity, scratch, stream, history_before_last, nullptr, handle);
 }

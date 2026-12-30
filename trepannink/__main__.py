@@ -24,6 +24,9 @@ def archive(folder, ids, rows, *, provenance=None):
     if provenance and "tensor_prefill" in provenance:
         if provenance.get("backend") != "native" or provenance["tensor_prefill"] is not True:
             raise ValueError("invalid tensor prefill provenance")
+    if provenance and "nvfp4_prefill" in provenance:
+        if not provenance.get("tensor_prefill") or provenance["nvfp4_prefill"] is not True:
+            raise ValueError("invalid NVFP4 prefill provenance")
     folder.mkdir(mode=0o700)
     prefix = hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids))
     output = hashlib.sha256()
@@ -40,6 +43,8 @@ def archive(folder, ids, rows, *, provenance=None):
             meta["head_dtype"] = provenance["head_dtype"]
             if provenance.get("tensor_prefill"):
                 meta["tensor_prefill"] = True
+                if provenance.get("nvfp4_prefill"):
+                    meta["nvfp4_prefill"] = True
         path = folder / f"{count:05d}.npz"
         temp = path.with_suffix(".partial")
         with temp.open("xb") as f:
@@ -82,6 +87,8 @@ def main():
     p.add_argument("--block-prefill", action="store_true", help="process up to 32 prompt IDs together, including the first prediction")
     p.add_argument("--tensor-prefill", action="store_true",
                    help="experimental BF16 tensor-core prefill, changes numerical results")
+    p.add_argument("--nvfp4-prefill", action="store_true",
+                   help="use NVFP4 activations for wide NVFP4 experts with --tensor-prefill")
     p.add_argument("--serial-prefill", action="store_true", help="native baseline, process one prompt ID at a time")
     p.add_argument("--packing", choices=("none", "head", "attention", "both"),
                    help="cache losslessly packed BF16 weights on the native backend")
@@ -90,6 +97,8 @@ def main():
     args = p.parse_args()
     if args.head_dtype and args.backend != "native":
         p.error("--head-dtype requires --backend native")
+    if args.nvfp4_prefill and not args.tensor_prefill:
+        p.error("--nvfp4-prefill requires --tensor-prefill")
     if args.tensor_prefill:
         if args.backend != "native":
             p.error("--tensor-prefill requires --backend native")
@@ -112,6 +121,8 @@ def main():
         source["head_dtype"] = args.head_dtype or "bfloat16"
         if args.tensor_prefill:
             source["tensor_prefill"] = True
+            if args.nvfp4_prefill:
+                source["nvfp4_prefill"] = True
         if args.readout == "eager" or ((args.pipeline or args.lookahead or args.mtp) and args.temperature):
             p.error("native uses CUDA readout and only greedy generation supports pipeline or lookahead")
         from .native import Decoder
@@ -130,6 +141,7 @@ def main():
                 args.model, len(args.ids)+args.steps-1, paired_prefill=not args.serial_prefill,
                 block_prefill=args.block_prefill, packing=args.packing or "both",
                 prefill_window=2048 if args.tensor_prefill else None, mma_attention=args.tensor_prefill,
+                nvfp4_prefill=args.nvfp4_prefill,
                 head_dtype=source["head_dtype"]))
             if proposer is not None:
                 rows = speculative_generate(decoder, proposer, args.ids, steps=args.steps, seed=args.seed)
