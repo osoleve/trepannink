@@ -189,7 +189,9 @@ class Continuous:
                         self.lanes.prefill(i, chunk, j.request)
                         j.consumed += len(chunk)
                     else:
-                        if self.snapshots and not j.step and j.consumed:
+                        # Restoring this exact prompt leaves its snapshot intact.
+                        if (self.snapshots and not j.step and j.consumed
+                                and self.lanes.prefix(i) != self.lanes.saved(i)):
                             self.lanes.checkpoint(i)
                         inputs[i] = (j.token, j.request, j.step, True)
                 if inputs:
