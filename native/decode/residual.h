@@ -20,7 +20,8 @@ using InkResidualWeights = std::unordered_map<std::string, void*>;
 // input rows remain readable by parallel history taps. Zero postcache (256 KiB)
 // once per sequence per physical layer, including each pass of the loop.
 void ink_embed(const InkResidualWeights&, const int* token, void* hidden, cudaStream_t, int rows = 1);
-void ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* previous,
+// Returns true when only Q was written. Pass it to all three projections.
+bool ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* previous,
              void* q, void* k, void* v, void* work, cudaStream_t, int rows = 1,
              void* extra = nullptr, bool lanes = false);
 // For multi-row calls, before_last optionally receives the three BF16

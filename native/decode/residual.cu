@@ -153,7 +153,6 @@ __device__ void stage(Reduction& r, const float (&x)[L], Vector& v) {
     }
 }
 
-template<bool FanOut>
 __global__ void pre(const B* blocks, int n, const B* hidden, const float* query, bool full,
                     const B* previous, const float* qm, const float* kv, Work* w,
                     const __grid_constant__ Output out, bool shared_input) {
@@ -179,19 +178,8 @@ __global__ void pre(const B* blocks, int n, const B* hidden, const float* query,
     #pragma unroll
     for (int j = 0; j < L; ++j) x[j] = hidden[j*T + threadIdx.x];
     if (query) retrieve(r, blocks, nullptr, n+1, full ? query + b*D : query, x);
-    if (previous) {
-        stage(r, x, w->branch[b]);
-        if constexpr (FanOut) {
-            // The three controllers update their inputs in place. Give
-            // each its own copy of the one sliding residual retrieval.
-            #pragma unroll
-            for (int j = 0; j < L; ++j) {
-                int i = j*T + threadIdx.x;
-                w->branch[1].x[i] = w->branch[2].x[i] = x[j];
-                w->branch[1].normalized[i] = w->branch[2].normalized[i] = w->branch[0].normalized[i];
-            }
-        }
-    } else write_norm(r, x, out.y[b]+offset, out.scale[b]);
+    if (previous) stage(r, x, w->branch[b]);
+    else write_norm(r, x, out.y[b]+offset, out.scale[b]);
 }
 
 // Once t >= 3 every tap is in the input tensor. Only the CTA for
@@ -288,27 +276,41 @@ __global__ void gate_down(Work* w, const __grid_constant__ Gates gates, int firs
     if (!threadIdx.x) w->down[b][row] = float(B(sum));
 }
 
+// One warp owns the same channel in each row. Keep four independent
+// accumulators per gate so a full decode batch loads each weight once.
+template<int Rows>
 __global__ void gate_up(Work* w, const __grid_constant__ Gates gates, int first) {
-    w += blockIdx.z;
+    w += blockIdx.z*Rows;
     if (!w->active) return;
     int b = blockIdx.y, lane = threadIdx.x & 31;
     int row = (blockIdx.x * T + threadIdx.x) / 32;
     Controller g = gates.branch[b];
-    float forget = 0.f, gain = 0.f;
+    float forget[Rows]{}, gain[Rows]{};
     #pragma unroll
     for (int i = lane; i < R; i += 32) {
-        float x = w->down[b][i];
-        forget = fmaf(x, float(g.forget[row*R + i]), forget);
-        gain = fmaf(x, float(g.gain[row*R + i]), gain);
+        float f = g.forget[row*R + i], a = g.gain[row*R + i];
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            float x = w[t].down[b][i];
+            forget[t] = fmaf(x, f, forget[t]);
+            gain[t] = fmaf(x, a, gain[t]);
+        }
     }
     #pragma unroll
     for (int d = 16; d; d >>= 1) {
-        forget += __shfl_down_sync(0xffffffff, forget, d);
-        gain += __shfl_down_sync(0xffffffff, gain, d);
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            forget[t] += __shfl_down_sync(0xffffffff, forget[t], d);
+            gain[t] += __shfl_down_sync(0xffffffff, gain[t], d);
+        }
     }
     if (!lane) {
-        float& x = w->branch[b].x[row];
-        x = (1.f - tanhf(forget))*x + tanhf(gain)*w->message[first+b].x[row];
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            float& x = w[t].branch[b].x[row];
+            float y = __fmul_rn(tanhf(gain[t]), w[t].message[first+b].x[row]);
+            x = __fmaf_rn(1.f - tanhf(forget[t]), x, y);
+        }
     }
 }
 
@@ -389,10 +391,11 @@ __device__ __forceinline__ float2 gate_dot(const float* x, const float2* w) {
     }
 }
 
-// Each CTA computes 32 output channels for N tokens. Padding the
+// Each CTA computes 32 output channels for eight tokens. Padding the
 // shared rows distributes simultaneous channel reads across banks.
-template<bool Tail, int N=GateTokens>
+template<bool Tail>
 __global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int first, int rows) {
+    constexpr int N = GateTokens;
     static_assert(R == 64);
     w += blockIdx.z*N;
     int live = Tail ? min(N, rows-int(blockIdx.z)*N) : N;
@@ -402,11 +405,11 @@ __global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int f
     Controller g = gates.branch[b];
     __shared__ float2 weights[32][R+1];
     __shared__ float down[N][R];
-    for (int i = threadIdx.x; i < 32*R; i += N*32) {
+    for (int i = threadIdx.x; i < 32*R; i += T) {
         int offset = blockIdx.x * 32*R + i;
         weights[i/R][i%R] = make_float2(float(g.forget[offset]), float(g.gain[offset]));
     }
-    for (int i = threadIdx.x; i < live*R; i += N*32)
+    for (int i = threadIdx.x; i < live*R; i += T)
         down[i/R][i%R] = w[i/R].down[b][i%R];
     __syncthreads();
     int t = threadIdx.x/32;
@@ -569,9 +572,8 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
     }
     if (rows == 4) {
         // One block per rank keeps the single MLP branch parallel.
-        // The up projection uses exactly four warps, one per token.
         gate_down_rows<false,4,1><<<dim3(R,count),T,0,s>>>(w,gates,first,rows);
-        gate_up_rows<false,4><<<dim3(D/32,count),4*32,0,s>>>(w,gates,first,rows);
+        gate_up<4><<<dim3(D*32/T,count),T,0,s>>>(w,gates,first);
     } else if (rows % GateTokens == 0) {
         int tiles = rows / GateTokens;
         gate_down_rows<false><<<dim3(R/GateRanks, count, tiles), T, 0, s>>>(w, gates, first, rows);
@@ -584,7 +586,7 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
         gate_up_rows<true><<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first, rows);
     } else {
         gate_down<<<dim3(R, count, rows), T, 0, s>>>(w, gates, first);
-        gate_up<<<dim3(D*32/T, count, rows), T, 0, s>>>(w, gates, first);
+        gate_up<1><<<dim3(D*32/T, count, rows), T, 0, s>>>(w, gates, first);
     }
     gate_norm<<<dim3(count, 1, rows), T, 0, s>>>(w, out);
 }
@@ -614,7 +616,7 @@ void ink_embed(W w, const int* token, void* hidden, cudaStream_t s, int rows) {
     embed<<<rows,T,0,s>>>(bf(w,"embed.weight"), token, bf(w,"embed_norm.weight"), (B*)hidden);
 }
 
-void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
+bool ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
              void* q, void* k, void* v, void* work, cudaStream_t s, int rows, void* extra, bool lanes) {
     auto p = prefix(layer);
     bool full = layer % 6 == 5;
@@ -629,13 +631,13 @@ void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
         kv = fp(w, "middle_cycle_cross_pass_kv_queries") + offset;
     }
     // Sliding layers use one residual query and normalization for Q/K/V.
-    // On later passes all three controllers can read the same branch.
-    bool share=!full && (lanes || (extra && rows>=128));
-    auto launch=lanes && share && previous ? pre<true> : pre<false>;
+    // Lane decode can alias Q/K/V until cross-pass controllers are active.
+    bool share=!full && ((lanes && !previous) || (extra && rows>=128));
     int branches=(share ? 1 : 3) + (previous ? 4 : 0);
-    launch<<<dim3(branches,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
+    pre<<<dim3(branches,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
                                     (B*)previous, qm, kv, (Work*)work, out, share);
     if (previous) apply_gates(w, p, 0, (Work*)work, out, s, rows, extra, share);
+    return share && !previous;
 }
 
 void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,

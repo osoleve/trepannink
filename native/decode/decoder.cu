@@ -761,7 +761,8 @@ struct ink_decoder {
                 copy(hidden,entrance,slab);
             }
             auto extra=large && blas ? residual+WideResidual : nullptr;
-            ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,q,k,v,residual,st,N,extra,mask!=0);
+            bool shared_input=ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,
+                                      q,k,v,residual,st,N,extra,mask!=0);
             tick();
             auto save=undo+visit*Saved;
             // Commit each causal tile before any later tile reads its KV.
@@ -774,7 +775,6 @@ struct ink_decoder {
                     histories.cache[j]=row;
                     kv[j++]=row+Post;
                 }
-                bool shared_input=!repeat && layer%6!=5;
                 ink_attention_lanes(weights,layer,q,shared_input?q:k,shared_input?q:v,attn,
                                     kv,cap,positions,scratch,st,N,compact);
             } else if(blas && N>InkPromptRows) {
@@ -783,7 +783,6 @@ struct ink_decoder {
                 for (int t=0; t<N; t+=InkAttentionWideRows) {
                     int rows=std::min(N-t,InkAttentionWideRows);
                     size_t off=t*Row;
-                    bool shared_input=!repeat && layer%6!=5 && N>=128;
                     ink_attention_wide(weights,layer,q+off,(shared_input?q:k)+off,(shared_input?q:v)+off,
                                        attn+off,postcache+Post,cap,positions+t,
                                        scratch,st,rows,save+2*History,residual+WideResidual,blas,

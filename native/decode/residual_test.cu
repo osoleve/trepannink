@@ -208,8 +208,9 @@ int main() {
                     int i=t*D;
                     auto h=rows+i;
                     ink_embed(w,tokens+t,h,s,n);
-                    ink_pre(w,layer,blocks+4*i,h,repeat?previous+2*i:nullptr,h+stride,
-                            h+2*stride,h+3*stride,work,s,n,nullptr,batch);
+                    bool shared=ink_pre(w,layer,blocks+4*i,h,repeat?previous+2*i:nullptr,h+stride,
+                                        h+2*stride,h+3*stride,work,s,n,nullptr,batch);
+                    if (shared != (batch && layer==6 && !repeat)) return 1;
                     ink_mid(w,layer,blocks+4*i,h,att+i,lanes.cache[t],h+4*stride,work,s,n,
                             nullptr,nullptr,repeat,batch?&lanes:nullptr);
                 }
