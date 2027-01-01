@@ -178,6 +178,30 @@ class PrecisionTest(unittest.TestCase):
             self.assertEqual(decoder.call_args.kwargs["prefill_window"], 2048 if tensor else None)
             self.assertIs(decoder.call_args.kwargs["mma_attention"], tensor)
 
+    def test_speed_options_are_observed(self):
+        wide = ["--tensor-prefill", "--nvfp4-prefill"]
+        for i, (options, expected) in enumerate((
+                (wide, {}),
+                ([*wide, "--partial-tiles"], {"partial_tiles": True}),
+                ([*wide, "--lanes", "4", "--partial-tiles", "--compact-decode"],
+                 {"partial_tiles": True, "compact_decode": True}))):
+            with self.subTest(options=options):
+                path = self.root / f"speed{i}.jsonl"
+                argv = ["serve", str(self.root), "--cpu-sampling", "--observe", str(path), *options]
+                with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as stdout,
+                      patch.dict(sys.modules, {"tokenizers": Mock()}),
+                      patch.object(serve, "_digest", return_value=serve.RELEASE),
+                      patch.object(serve, "Decoder"), patch("trepannink.batch.Continuous"),
+                      patch.object(serve, "Server") as server):
+                    server.return_value.__enter__.return_value.serve_forever.side_effect = (
+                        lambda: server.call_args.args[0].observer(decision()))
+                    serve.main()
+                frame = json.loads(path.read_bytes())
+                names = ("partial_tiles", "compact_decode")
+                self.assertEqual({k: frame[k] for k in names if k in frame}, expected)
+                for name in names:
+                    self.assertIn(f"{name}={name in expected}", stdout.getvalue())
+
     def test_tensor_lane_startup(self):
         for width, shut_off in ((2, False), (4, False), (4, True)):
             argv = ["serve", str(self.root), "--cpu-sampling", "--tensor-prefill",
