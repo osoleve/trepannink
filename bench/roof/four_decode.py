@@ -1,7 +1,8 @@
 """Measure whole four-token steps on the same streams as four_capture.
 
 Run from bench/roof/build with the production package on PYTHONPATH.
-For --stages put the four-diagnostic build first on PYTHONPATH.
+For --stages start in bench/roof/build/four with that directory first
+on PYTHONPATH, as in bench/four.md.
 The reader writes all records to a private output directory.
 """
 from argparse import ArgumentParser

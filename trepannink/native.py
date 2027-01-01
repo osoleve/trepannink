@@ -85,6 +85,8 @@ def _library(ink_8859_1=False):
         lib.ink_compact_decode.argtypes = [ptr]
     if hasattr(lib, "ink_partial_tiles"):
         lib.ink_partial_tiles.argtypes = [ptr]
+    if hasattr(lib, "ink_linear_continuations"):
+        lib.ink_linear_continuations.argtypes = [ptr]
     if hasattr(lib, "ink_queue_aligned"):
         lib.ink_queue_aligned.argtypes = [ptr, ptr, integer, u64]
     lib.ink_close.argtypes = [ptr]
@@ -159,7 +161,7 @@ class Decoder:
                  paired_prefill=True, packing="both", block_prefill=False, mapped_weights=False,
                  release_file_cache=False, head_dtype='bfloat16', prefill_window=None,
                  mma_attention=False, nvfp4_prefill=False, row_major_experts=False,
-                 compact_decode=False, partial_tiles=False, ink_8859_1=False):
+                 compact_decode=False, partial_tiles=False, linear_continuations=False, ink_8859_1=False):
         if type(capacity) is not int or not 0 < capacity <= 65536:
             raise ValueError("invalid context size")
         self.capacity = capacity
@@ -195,6 +197,10 @@ class Decoder:
                 nvfp4_prefill and mma_attention and prefill_window > 32)):
             raise ValueError("partial tiles require wide NVFP4 prefill and tensor attention")
         self.partial_tiles = partial_tiles
+        if type(linear_continuations) is not bool or (linear_continuations and not (
+                partial_tiles and prefill_window >= 256)):
+            raise ValueError("linear continuations require partial tiles and a window of at least 256")
+        self.linear_continuations = linear_continuations
         self.row_major_experts = row_major_experts
         self.nvfp4_prefill = nvfp4_prefill
         root = Path(path).resolve(strict=True)
@@ -203,6 +209,8 @@ class Decoder:
         self.lib = _library(True) if ink_8859_1 else _library()
         if partial_tiles and not hasattr(self.lib, "ink_partial_tiles"):
             raise RuntimeError("Rebuild native/decode for partial tiles")
+        if linear_continuations and not hasattr(self.lib, "ink_linear_continuations"):
+            raise RuntimeError("Rebuild native/decode for linear continuations")
         if compact_decode and not hasattr(self.lib, "ink_compact_decode"):
             raise RuntimeError("Rebuild native/decode for compact decode")
         if nvfp4_prefill and not hasattr(self.lib, "ink_nvfp4_prefill"):
@@ -232,6 +240,8 @@ class Decoder:
                 flags |= 32768
             if partial_tiles:
                 flags |= 65536
+            if linear_continuations:
+                flags |= 131072
             if release_file_cache:
                 flags |= 64
             args = (f.fileno(), table, len(table), capacity, flags)
@@ -241,6 +251,9 @@ class Decoder:
             else:
                 self.handle = self.lib.ink_open(*args)
         self._check(not self.handle)
+        if linear_continuations and self.lib.ink_linear_continuations(self.handle) != 1:
+            self.close()
+            raise RuntimeError("native library did not enable linear continuations")
         if partial_tiles and self.lib.ink_partial_tiles(self.handle) != 1:
             self.close()
             raise RuntimeError("native library did not enable partial tiles")

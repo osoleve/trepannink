@@ -39,6 +39,9 @@ int ink_compact_decode(const ink_decoder *);
 /* Option 65536 allows a partial last tile in wide NVFP4 prefill.
  * Changes prefill arithmetic. No padding is committed to the cache. */
 int ink_partial_tiles(const ink_decoder *);
+/* Option 131072 uses contiguous attention for continuations with at
+ * least 256 new rows. Requires partial tiles and a window >= 256. */
+int ink_linear_continuations(const ink_decoder *);
 /* Exclusive mode for two or four independent causal streams. Enable on an idle,
  * reset decoder without a saved prefix. Once enabled use only these lane
  * calls and ink_close. Each array index denotes a fixed physical slot.

@@ -108,7 +108,7 @@ With both tensor switches active, fresh blocks of at least 256 tokens
 stage contiguous KV for a whole visit. Groups of up to 256 queries share
 rectangular score and value products. Future keys are masked before the
 softmax. The window also masks keys more than 1,023 positions back on
-sliding layers. Continuations read the existing ring in causal tiles.
+sliding layers. By default continuations read the existing ring in causal tiles.
 
 Add `nvfp4_prefill=True` or `--nvfp4-prefill` for SM121 block-scaled
 expert prefill. The CLI requires `--tensor-prefill`. The Python API needs
@@ -130,6 +130,21 @@ The request length checks for queued predictions and aligned snapshots
 are unchanged. The chat server and the four-client
 [replay and simulator](../../bench/four-partial.md) expose this option as
 `--partial-tiles`. Keep the setting fixed across forks.
+
+With partial tiles enabled and a window of at least 256 rows, set
+`linear_continuations=True` (chat and replay flag `--linear-continuations`)
+to extend the contiguous path to a block of at least 256 new rows after
+a nonempty prefix. Smaller blocks retain the tiled implementation.
+The host supplies the exact exclusive end of the block. A continuation
+with this position-dependent shape never replays a graph captured at a
+different starting position.
+
+Sliding layers copy up to 1,023 old rows from the ring in chronological
+order before publishing new rows. Full layers append in place and read
+the entire live cache. Both paths mask future keys. The query stripe
+shrinks as a full history grows to keep the rectangular score matrix
+inside the existing 96 MiB attention workspace. The maximum context is
+unchanged. See [numerical checks and timing](../../bench/four-linear.md).
 
 ### Prediction and rewind
 

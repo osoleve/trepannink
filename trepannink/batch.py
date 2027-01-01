@@ -29,6 +29,7 @@ class _Job:
     step: int = 0
     finished: bool = False
     out: deque = field(default_factory=deque)
+    error: Exception | None = None
 
     def __post_init__(self):
         self.rng = random.Random(self.seed)
@@ -56,7 +57,8 @@ class Continuous:
     """One GPU thread. HTTP consumers drain at most two waiting rows each."""
     continuous = True
 
-    def __init__(self, decoder, *, lanes=None, width=2, snapshots=False, fork_cache=True):
+    def __init__(self, decoder, *, lanes=None, width=2, snapshots=False, fork_cache=True,
+                 on_round=None):
         self.capacity = decoder.capacity
         self.output_map = getattr(decoder, 'output_map', None)
         if lanes is None:
@@ -68,6 +70,7 @@ class Continuous:
         self.fork_cache = snapshots and fork_cache
         self.salts = [None] * width
         self.chunk = getattr(decoder, "prefill_window", None) or 32
+        self.on_round = on_round
         self._local = local()
         self.cv = Condition()
         self.waiting = deque()
@@ -112,6 +115,8 @@ class Continuous:
                     if self.error or self.closing:
                         raise RuntimeError("worker unavailable") from self.error
                     if not job.out:
+                        if job.error is not None:
+                            raise job.error
                         if job.finished:
                             return
                         self.cv.wait(.1)
@@ -179,6 +184,10 @@ class Continuous:
                     if not ready:
                         self.cv.wait()
                         continue
+                    if self.on_round is not None:
+                        # Snapshot backpressure under the lock. A reader
+                        # can drain its queue while another lane prefills.
+                        held = tuple(i for i in self.slots if i not in ready)
                 # Interleave a single prompt block per lane and round. Never
                 # wait for an occupied lane's client to consume its next row.
                 inputs = {}
@@ -194,11 +203,24 @@ class Continuous:
                                 and self.lanes.prefix(i) != self.lanes.saved(i)):
                             self.lanes.checkpoint(i)
                         inputs[i] = (j.token, j.request, j.step, True)
+                if self.on_round is not None:
+                    self.on_round(held, tuple(i for i in ready if i not in inputs),
+                                  tuple((i, ready[i].request) for i in inputs))
                 if inputs:
                     results = self.lanes.step(inputs)
-                    for i, value in inputs.items():
+                    for i in inputs:
                         j = ready[i]
-                        row = j.accept(results[i])
+                        # Native work and verification are batch-wide. Once
+                        # verified, sampling only advances this job's state.
+                        result = results[i]
+                        try:
+                            row = j.accept(result)
+                        except Exception as exc:
+                            with self.cv:
+                                j.error = exc.with_traceback(None)
+                                j.finished = True
+                                self.cv.notify_all()
+                            continue
                         with self.cv:
                             if not j.finished:
                                 j.out.append(row)

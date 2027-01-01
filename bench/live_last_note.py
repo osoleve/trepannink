@@ -61,7 +61,7 @@ def advance(case, state, messages, step):
 
 
 def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=False, local=None,
-         partial_tiles=False, small_sampler=None, ink_8859_1=False):
+         partial_tiles=False, linear_continuations=False, small_sampler=None, ink_8859_1=False):
     check(local is None or arm == "candidate", "local formatting requires a candidate")
     salt = secrets.token_hex(16)
     gate = Barrier(5, timeout=90)
@@ -148,6 +148,8 @@ def live(plan, port, folder, arm, *, fork_cache=False, direct=False, compact=Fal
             result["standalone"] = True
         if partial_tiles:
             result["partial_tiles"] = True
+        if linear_continuations:
+            result["linear_continuations"] = True
         if ink_8859_1:
             from trepannink.output import metadata
             result.update(metadata())
@@ -174,10 +176,13 @@ def main():
     parser.add_argument("--extract", action="store_true")
     parser.add_argument("--compact-decode", action="store_true", help="pack keys and expert scales for four lanes")
     parser.add_argument("--partial-tiles", action="store_true", help="keep prompt tails in the wide NVFP4 pass")
+    parser.add_argument("--linear-continuations", action="store_true", help="contiguous attention with --partial-tiles")
     parser.add_argument("--small-nucleus", action="store_true", help="try a short list before sorting all scores")
     parser.add_argument("--direct-trace", action="store_true", help="use Linux O_DIRECT for binary captures")
     parser.add_argument("--ink-8859-1", action="store_true", help="experimental 104,530-row output head")
     args = parser.parse_args()
+    if args.linear_continuations and not args.partial_tiles:
+        parser.error("--linear-continuations requires --partial-tiles")
     if args.ink_8859_1 and (not args.candidate or args.extract):
         parser.error("--ink-8859-1 requires a candidate run")
     if (args.no_fork_cache or args.direct_trace or args.compact_decode or args.standalone
@@ -197,12 +202,14 @@ def main():
             sampler = sampler_digest()
         ctx = candidate(args.candidate, args.out/"captures", CAP, fork_cache=not args.no_fork_cache,
                         direct=args.direct_trace, compact=args.compact_decode, partial_tiles=args.partial_tiles,
+                        linear_continuations=args.linear_continuations,
                         small_nucleus=args.small_nucleus, ink_8859_1=args.ink_8859_1)
     with ctx as port:
         live(plan, port, args.out, "candidate" if args.candidate else "vllm",
              fork_cache=bool(args.candidate and not args.no_fork_cache), direct=args.direct_trace,
              compact=args.compact_decode, local=local_tokenizer(args.candidate) if args.standalone else None,
-             partial_tiles=args.partial_tiles, small_sampler=sampler, ink_8859_1=args.ink_8859_1)
+             partial_tiles=args.partial_tiles, linear_continuations=args.linear_continuations,
+             small_sampler=sampler, ink_8859_1=args.ink_8859_1)
 
 
 if __name__ == "__main__":

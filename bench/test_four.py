@@ -54,10 +54,12 @@ class FourClients(unittest.TestCase):
             folder = Path(tmp)
             with self.assertRaisesRegex(ValueError, "requires a candidate"):
                 sim.live(plan, 0, folder, "vllm", local=local)
-            sim.live(plan, 0, folder, "candidate", local=local, partial_tiles=True, small_sampler="abc")
+            sim.live(plan, 0, folder, "candidate", local=local, partial_tiles=True,
+                     linear_continuations=True, small_sampler="abc")
             with (folder/"summary.jsonl").open() as f:
                 meta = json.loads(next(f))
             self.assertTrue(meta["standalone"] and meta["partial_tiles"])
+            self.assertTrue(meta["linear_continuations"])
             self.assertTrue(meta["small_nucleus"])
             self.assertEqual(meta["sampler"], "abc")
             self.assertEqual((local.call_count, meta["generated"], meta["calls"]), (4, 4, 4))
@@ -86,6 +88,7 @@ class FourClients(unittest.TestCase):
             fixture = Path(tmp)/"fixture.json"
             fixture.write_text("[]")
             for flags in ([], ["--tiled-experts"], ["--no-fork-cache"], ["--direct-trace"],
+                          ["--partial-tiles", "--linear-continuations"],
                           ["--compact-decode"], ["--partial-tiles"], ["--small-nucleus"],
                           ["--ink-8859-1"], ["--partial-tiles", "--compact-decode", "--direct-trace"]):
                 argv = ["replay", str(fixture), "out", "--candidate", "model", *flags]
@@ -98,6 +101,7 @@ class FourClients(unittest.TestCase):
                                                 direct="--direct-trace" in flags,
                                                 compact="--compact-decode" in flags,
                                                 partial_tiles="--partial-tiles" in flags,
+                                                linear_continuations="--linear-continuations" in flags,
                                                 small_nucleus="--small-nucleus" in flags,
                                                 ink_8859_1="--ink-8859-1" in flags)
 
@@ -199,6 +203,37 @@ class FourClients(unittest.TestCase):
             for field in ("calls", "prompt", "cached"):
                 self.assertEqual(sum(b[field] for b in t["branches"].values()), meta[field])
 
+    def test_linear_replay_totals(self):
+        report = json.loads((RESULTS/"four-linear.json").read_bytes())
+        for mode in ("control", "linear"):
+            run = report[mode]
+            meta, timing, audit = run["summary"], run["timing"], run["audit"]
+            self.assertEqual(meta.get("linear_continuations", False), mode == "linear")
+            self.assertEqual(audit["fixture"], meta["fixture"])
+            self.assertEqual(audit["resampled"], meta["generated"])
+            self.assertEqual(audit["verified_bytes"], meta["generated"]*814060)
+            self.assertEqual(timing["prefilled"]+meta["cached"]+meta["calls"], meta["prompt"])
+            self.assertAlmostEqual(sum(timing["seconds_by_width"])+timing["prefill_seconds"]
+                                   +timing["other_seconds"], meta["seconds"])
+            groups = run["prefill_groups"].values()
+            self.assertEqual(sum(g["calls"] for g in groups), meta["calls"])
+            self.assertEqual(sum(g["rows"] for g in groups), timing["prefilled"])
+            self.assertAlmostEqual(sum(g["seconds"] for g in groups), timing["prefill_seconds"])
+            widths = timing["scheduler"]["prefill_rounds_by_width"]
+            self.assertEqual(sum(i*n for i, n in enumerate(widths, 1)), meta["calls"])
+        same = report["comparison"]["same_prefix_length"]
+        drift = report["drift"]
+        self.assertEqual(same["requests"], drift["calls"])
+        self.assertEqual(same["requests"]-same["same_output"], drift["divergence"]["requests"])
+        for key in ("requests", "same_trace", "same_output"):
+            self.assertEqual(sum(g[key] for g in drift["by_prefix_history"].values()), same[key])
+        routes = json.loads((RESULTS/"four-fork-routes.json").read_bytes())
+        profile = report["stage_profile"]
+        self.assertEqual(profile["payload_sha256"], routes["results"]["recorded"]["payload_sha256"])
+        self.assertEqual(sum(w["steps"] for w in profile["windows"]), 300)
+        for window in profile["windows"]:
+            self.assertTrue(0 < sum(window["stage_ns"].values()) <= window["lane_ns"])
+
     def test_worker_intervals(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)
@@ -215,6 +250,22 @@ class FourClients(unittest.TestCase):
             self.assertEqual(result["steps_by_width"], [1, 0, 0, 1])
             self.assertEqual(result["prefilled"], 26)
             self.assertAlmostEqual(result["other_seconds"], 1-18e-9, places=12)
+            self.assertNotIn("scheduler", result)
+            log = path/"captures/rounds.json"
+            full = [[], [], list(enumerate(range(1, 5)))]
+            rounds = [[[], [0], []], full, full, full, [[0], [1], []], full,
+                      [[1, 2], [], [[0, 1]]]]
+            log.write_text(json.dumps(rounds))
+            self.assertEqual(timing(path)["scheduler"], dict(
+                rounds=3, reader_blocked_rounds=2, reader_blocked_steps=1,
+                reader_blocked_lane_steps=2, prefill_rounds_by_width=[1, 0, 0, 0],
+                max_decode_gap_ms=5e-6))
+            for bad in (rounds[:-1], rounds[:-1]+[[[0], [], [[0, 1]]]],
+                        rounds[:-1]+[full], rounds[1:]):
+                log.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    timing(path)
+            log.unlink()
             for broken in (events[:-1], events + [events[-1]], events[:4]+events[5:]):
                 ticks.write_text(json.dumps(broken))
                 with self.assertRaises(ValueError):

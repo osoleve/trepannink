@@ -150,6 +150,45 @@ def live_digest(folder):
                 sha256=digest(ordered))
 
 
+def scheduler_stats(rounds, ticks):
+    """Join scheduler decisions to worker intervals, excluding warm-up work."""
+    cursor = warm = 0
+    previous = {}
+    longest = total = held_rounds = held_steps = missed = 0
+    prefill_width = [0]*4
+    for held, prefill, decode in rounds:
+        slots = [*held, *prefill, *(slot for slot, request in decode)]
+        check((prefill or decode) and len(slots) == len(set(slots))
+              and all(0 <= slot < 4 for slot in slots), "invalid round slots")
+        for slot in prefill:
+            check(cursor < len(ticks) and ticks[cursor][0] == "prefill", "missing prefill interval")
+            cursor += 1
+        if decode:
+            check(cursor < len(ticks) and ticks[cursor][:2] == ["step", len(decode)],
+                  "mismatched decode interval")
+            end = ticks[cursor][3]
+            cursor += 1
+        if warm < 12:
+            warm += len(decode)
+            check(warm <= 12, "mixed warm-up")
+            continue
+        total += 1
+        held_rounds += bool(held)
+        if prefill:
+            prefill_width[len(prefill)-1] += 1
+        if decode:
+            held_steps += bool(held)
+            missed += len(held)
+            for slot, request in decode:
+                if request in previous:
+                    longest = max(longest, end-previous[request])
+                previous[request] = end
+    check(warm == 12 and cursor == len(ticks), "incomplete scheduler log")
+    return dict(rounds=total, reader_blocked_rounds=held_rounds,
+                reader_blocked_steps=held_steps, reader_blocked_lane_steps=missed,
+                prefill_rounds_by_width=prefill_width, max_decode_gap_ms=longest/1e6)
+
+
 def timing(path):
     """Summarize worker wall times after the four separately salted warm-ups."""
     if path.is_dir():
@@ -182,8 +221,12 @@ def timing(path):
     check(prefilled == meta["prompt"]-meta["cached"]-meta["calls"], "wrong prefill count")
     other = meta["seconds"]-(sum(times)+prefill_ns)/1e9
     check(other >= 0, "worker time exceeds client span")
-    return dict(fixture=meta["fixture"], prefilled=prefilled, prefill_seconds=prefill_ns/1e9,
-                steps_by_width=steps, seconds_by_width=[x/1e9 for x in times], other_seconds=other)
+    result = dict(fixture=meta["fixture"], prefilled=prefilled, prefill_seconds=prefill_ns/1e9,
+                  steps_by_width=steps, seconds_by_width=[x/1e9 for x in times], other_seconds=other)
+    rounds = folder/"rounds.json"
+    if rounds.is_file():
+        result["scheduler"] = scheduler_stats(json.loads(rounds.read_bytes()), ticks)
+    return result
 
 
 def cache_by_branch(path):

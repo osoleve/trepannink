@@ -152,7 +152,7 @@ struct ink_decoder {
     static constexpr size_t WideResidual=InkWideRows*(128u<<10);
     int lane_pos[4]{}, lane_saved[2][4]{};
     int lanes=0;
-    bool compact=false, encoded[4]{}, partial_tiles=false;
+    bool compact=false, encoded[4]{}, partial_tiles=false, linear_continuations=false;
     Memory scale_cache;
     Byte* exceptions=nullptr;
     size_t head_bytes=0;
@@ -301,6 +301,9 @@ struct ink_decoder {
         partial_tiles=options & 65536;
         require(!partial_tiles || (nvfp4 && mma_attention && max_window>InkPromptRows),
                 "partial tiles need wide NVFP4 prefill and tensor attention");
+        linear_continuations=options & 131072;
+        require(!linear_continuations || (partial_tiles && max_window>=256),
+                "linear continuations need partial tiles and a window of at least 256");
         require(max_window>=InkPromptRows, "invalid prefill window");
         gpu(cudaStreamCreateWithFlags(&st,cudaStreamNonBlocking));
         if(mma_attention && mma_experts && max_window>InkPromptRows) {
@@ -782,7 +785,8 @@ struct ink_decoder {
                     ink_attention_wide(weights,layer,q+off,(shared_input?q:k)+off,(shared_input?q:v)+off,
                                        attn+off,postcache+Post,cap,positions+t,
                                        scratch,st,rows,save+2*History,residual+WideResidual,blas,
-                                       snapshot ? snapshot+Post : nullptr,cut,fresh && !t,live_end);
+                                       snapshot ? snapshot+Post : nullptr,cut,fresh && !t,live_end,
+                                       linear_continuations && live_end && rows>=256);
                 }
             } else for(int t=0;t<N;t+=InkPromptRows) {
                 int rows=std::min(N-t,InkPromptRows);
@@ -1101,6 +1105,7 @@ extern "C" ink_decoder *ink_open(int fd,const ink_tensor *table,size_t n,int cap
 extern "C" void ink_close(ink_decoder *d) { delete d; }
 extern "C" int ink_compact_decode(const ink_decoder *d) { return d && d->compact; }
 extern "C" int ink_partial_tiles(const ink_decoder *d) { return d && d->partial_tiles; }
+extern "C" int ink_linear_continuations(const ink_decoder *d) { return d && d->linear_continuations; }
 extern "C" int ink_lanes_enable(ink_decoder *d) {
     try { require(d,"null decoder"); d->enable_lanes(); return 0; }
     catch(const std::exception& e) { failure=e.what(); return -1; }

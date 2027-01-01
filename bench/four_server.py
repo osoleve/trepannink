@@ -26,6 +26,10 @@ class TimedLanes:
     def __init__(self, lanes):
         self.lanes = lanes
         self.ticks = []
+        self.rounds = []
+
+    def on_round(self, held, prefill, decode):
+        self.rounds.append((held, prefill, decode))
 
     def __getattr__(self, name):
         return getattr(self.lanes, name)
@@ -99,7 +103,7 @@ def handler(engine, sampler, tok, folder, *, direct=False):
 
 @contextmanager
 def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, direct=False, compact=False,
-              partial_tiles=False, small_nucleus=False, ink_8859_1=False):
+              partial_tiles=False, linear_continuations=False, small_nucleus=False, ink_8859_1=False):
     from tokenizers import Tokenizer
     check(_digest(model/"config.json") == RELEASE, "release checkpoint only")
     tok = Tokenizer.from_file(str(model/"tokenizer.json"))
@@ -107,12 +111,14 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
     folder.mkdir(mode=0o700)
     with (Decoder(model, capacity, block_prefill=True, release_file_cache=True, ink_8859_1=ink_8859_1,
                   head_dtype="float32", prefill_window=2048, mma_attention=True, partial_tiles=partial_tiles,
+                  linear_continuations=linear_continuations,
                   nvfp4_prefill=True, row_major_experts=row_major, compact_decode=compact) as decoder,
           GpuSampler(small_nucleus=small_nucleus) as sampler):
         if decoder.output_map:
             decoder.output_map.write(folder)
         lanes = TimedLanes(verify(decoder))
-        with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache) as engine,
+        with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache,
+                         on_round=lanes.on_round) as engine,
               ThreadingHTTPServer(("127.0.0.1", 0), handler(engine, sampler, tok, folder, direct=direct)) as server):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -123,6 +129,8 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
                 thread.join()
                 with (folder/"ticks.json").open("x") as f:
                     json.dump(lanes.ticks, f)
+                with (folder/"rounds.json").open("x") as f:
+                    json.dump(lanes.rounds, f)
 
 
 def sampler_digest():
@@ -130,11 +138,13 @@ def sampler_digest():
 
 
 def run(queue, model, out, *, row_major=True, fork_cache=True, direct=False, compact=False,
-        partial_tiles=False, small_nucleus=False, ink_8859_1=False):
+        partial_tiles=False, linear_continuations=False, small_nucleus=False, ink_8859_1=False):
     folder = out.with_suffix(".captures")
     build = _digest(library_path(ink_8859_1))
     sampler = sampler_digest() if small_nucleus else None
     with candidate(model, folder, row_major=row_major, fork_cache=fork_cache, direct=direct, compact=compact,
-                   partial_tiles=partial_tiles, small_nucleus=small_nucleus, ink_8859_1=ink_8859_1) as port:
+                   partial_tiles=partial_tiles, linear_continuations=linear_continuations,
+                   small_nucleus=small_nucleus, ink_8859_1=ink_8859_1) as port:
         replay(queue, port, out, "candidate", build, fork_cache=fork_cache, row_major=row_major,
-               direct=direct, compact=compact, partial_tiles=partial_tiles, small_sampler=sampler, ink_8859_1=ink_8859_1)
+               direct=direct, compact=compact, partial_tiles=partial_tiles, linear_continuations=linear_continuations,
+               small_sampler=sampler, ink_8859_1=ink_8859_1)
