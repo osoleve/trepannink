@@ -761,8 +761,10 @@ struct ink_decoder {
                 copy(hidden,entrance,slab);
             }
             auto extra=large && blas ? residual+WideResidual : nullptr;
-            bool shared_input=ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,
-                                      q,k,v,residual,st,N,extra,mask!=0);
+            const bool shared_input=ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,
+                                            q,k,v,residual,st,N,extra,mask!=0);
+            const auto* key_input=shared_input?q:k;
+            const auto* value_input=shared_input?q:v;
             tick();
             auto save=undo+visit*Saved;
             // Commit each causal tile before any later tile reads its KV.
@@ -775,7 +777,7 @@ struct ink_decoder {
                     histories.cache[j]=row;
                     kv[j++]=row+Post;
                 }
-                ink_attention_lanes(weights,layer,q,shared_input?q:k,shared_input?q:v,attn,
+                ink_attention_lanes(weights,layer,q,key_input,value_input,attn,
                                     kv,cap,positions,scratch,st,N,compact);
             } else if(blas && N>InkPromptRows) {
                 // The expert workspace is idle throughout attention.
@@ -783,7 +785,7 @@ struct ink_decoder {
                 for (int t=0; t<N; t+=InkAttentionWideRows) {
                     int rows=std::min(N-t,InkAttentionWideRows);
                     size_t off=t*Row;
-                    ink_attention_wide(weights,layer,q+off,(shared_input?q:k)+off,(shared_input?q:v)+off,
+                    ink_attention_wide(weights,layer,q+off,key_input+off,value_input+off,
                                        attn+off,postcache+Post,cap,positions+t,
                                        scratch,st,rows,save+2*History,residual+WideResidual,blas,
                                        snapshot ? snapshot+Post : nullptr,cut,fresh && !t,live_end,
@@ -792,8 +794,8 @@ struct ink_decoder {
             } else for(int t=0;t<N;t+=InkPromptRows) {
                 int rows=std::min(N-t,InkPromptRows);
                 size_t off=t*Row;
-                ink_attention_block(weights,layer,q+off,k+off,v+off,attn+off,postcache+Post,
-                                    cap,positions+t,scratch,st,rows,save+2*History,
+                ink_attention_block(weights,layer,q+off,key_input+off,value_input+off,
+                                    attn+off,postcache+Post,cap,positions+t,scratch,st,rows,save+2*History,
                                     prompt.p+256+4*MiB-InkAttentionExtra,mma_attention);
             }
             tick();
