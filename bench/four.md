@@ -36,6 +36,10 @@ timestamps after each four-lane step. Each timed window in
 interval includes the output head. Use uninstrumented runs to measure
 throughput. Ordinary builds and replay runs keep the stage markers off.
 
+See the [controller and router comparison](four-shared.md) for paired
+stage times with one to four active slots and a fixed replay with all
+three pass endpoints captured.
+
 ## Original comparison
 
 See the [follow-up on grouped attention and conversation forks](four-forks.md)

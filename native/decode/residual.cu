@@ -164,7 +164,7 @@ __global__ void pre(const B* blocks, int n, const B* hidden, const float* query,
     __shared__ Reduction r;
     int b = blockIdx.x;
     if (!b && !threadIdx.x) w->active = previous != nullptr;
-    if (shared_input && (b==1 || b==2)) return;
+    if (shared_input && b) b += 2;
     float x[L];
     if (b >= 3) {
         int m = b - 3;
@@ -276,27 +276,41 @@ __global__ void gate_down(Work* w, const __grid_constant__ Gates gates, int firs
     if (!threadIdx.x) w->down[b][row] = float(B(sum));
 }
 
+// One warp owns the same channel in each row. Keep four independent
+// accumulators per gate so a full decode batch loads each weight once.
+template<int Rows>
 __global__ void gate_up(Work* w, const __grid_constant__ Gates gates, int first) {
-    w += blockIdx.z;
+    w += blockIdx.z*Rows;
     if (!w->active) return;
     int b = blockIdx.y, lane = threadIdx.x & 31;
     int row = (blockIdx.x * T + threadIdx.x) / 32;
     Controller g = gates.branch[b];
-    float forget = 0.f, gain = 0.f;
+    float forget[Rows]{}, gain[Rows]{};
     #pragma unroll
     for (int i = lane; i < R; i += 32) {
-        float x = w->down[b][i];
-        forget = fmaf(x, float(g.forget[row*R + i]), forget);
-        gain = fmaf(x, float(g.gain[row*R + i]), gain);
+        float f = g.forget[row*R + i], a = g.gain[row*R + i];
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            float x = w[t].down[b][i];
+            forget[t] = fmaf(x, f, forget[t]);
+            gain[t] = fmaf(x, a, gain[t]);
+        }
     }
     #pragma unroll
     for (int d = 16; d; d >>= 1) {
-        forget += __shfl_down_sync(0xffffffff, forget, d);
-        gain += __shfl_down_sync(0xffffffff, gain, d);
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            forget[t] += __shfl_down_sync(0xffffffff, forget[t], d);
+            gain[t] += __shfl_down_sync(0xffffffff, gain[t], d);
+        }
     }
     if (!lane) {
-        float& x = w->branch[b].x[row];
-        x = (1.f - tanhf(forget))*x + tanhf(gain)*w->message[first+b].x[row];
+        #pragma unroll
+        for (int t = 0; t < Rows; ++t) {
+            float& x = w[t].branch[b].x[row];
+            float y = __fmul_rn(tanhf(gain[t]), w[t].message[first+b].x[row]);
+            x = __fmaf_rn(1.f - tanhf(forget[t]), x, y);
+        }
     }
 }
 
@@ -317,9 +331,8 @@ constexpr int GateTokens = T/32, GateRanks = 4;
 
 // Each thread reuses normalized inputs across M ranks and rank weights
 // across N tokens, preserving all 18 FMAs per output in scalar order.
-template<bool Tail>
+template<bool Tail, int N=GateTokens, int M=GateRanks>
 __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int first, int rows) {
-    constexpr int N = GateTokens, M = GateRanks;
     w += blockIdx.z*N;
     int live = Tail ? min(N, rows-int(blockIdx.z)*N) : N;
     if (!w->active) return;
@@ -342,7 +355,7 @@ __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int
     }
     // Match Reduction::sum, one final 8-lane group per token/rank pair.
     constexpr int warps = T / 32;
-    static_assert(N*M*warps == T);
+    static_assert(N*M*warps <= T && N*M*warps % 32 == 0 && R % M == 0);
     __shared__ float partial[N*M*warps];
     #pragma unroll
     for (int t = 0; t < N; ++t) {
@@ -355,6 +368,7 @@ __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int
         }
     }
     __syncthreads();
+    if (threadIdx.x >= N*M*warps) return;
     float v = partial[threadIdx.x];
     #pragma unroll
     for (int d = warps/2; d; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
@@ -556,7 +570,11 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
         gate_gemm(gates,first,count,w,out,s,rows,extra,shared_input);
         return;
     }
-    if (rows % GateTokens == 0) {
+    if (rows == 4) {
+        // One block per rank keeps the single MLP branch parallel.
+        gate_down_rows<false,4,1><<<dim3(R,count),T,0,s>>>(w,gates,first,rows);
+        gate_up<4><<<dim3(D*32/T,count),T,0,s>>>(w,gates,first);
+    } else if (rows % GateTokens == 0) {
         int tiles = rows / GateTokens;
         gate_down_rows<false><<<dim3(R/GateRanks, count, tiles), T, 0, s>>>(w, gates, first, rows);
         gate_up_rows<false><<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first, rows);
@@ -568,7 +586,7 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
         gate_up_rows<true><<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first, rows);
     } else {
         gate_down<<<dim3(R, count, rows), T, 0, s>>>(w, gates, first);
-        gate_up<<<dim3(D*32/T, count, rows), T, 0, s>>>(w, gates, first);
+        gate_up<1><<<dim3(D*32/T, count, rows), T, 0, s>>>(w, gates, first);
     }
     gate_norm<<<dim3(count, 1, rows), T, 0, s>>>(w, out);
 }
@@ -598,8 +616,8 @@ void ink_embed(W w, const int* token, void* hidden, cudaStream_t s, int rows) {
     embed<<<rows,T,0,s>>>(bf(w,"embed.weight"), token, bf(w,"embed_norm.weight"), (B*)hidden);
 }
 
-void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
-             void* q, void* k, void* v, void* work, cudaStream_t s, int rows, void* extra) {
+bool ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
+             void* q, void* k, void* v, void* work, cudaStream_t s, int rows, void* extra, bool lanes) {
     auto p = prefix(layer);
     bool full = layer % 6 == 5;
     auto query = layer ? fp(w, "attn_res.attn_queries." + std::to_string(layer-1)) : nullptr;
@@ -613,11 +631,13 @@ void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
         kv = fp(w, "middle_cycle_cross_pass_kv_queries") + offset;
     }
     // Sliding layers use one residual query and normalization for Q/K/V.
-    // On later passes all three controllers can read the same branch.
-    bool share=!full && extra && rows>=128;
-    pre<<<dim3(previous ? 7 : 3,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
+    // Lane decode can alias Q/K/V until cross-pass controllers are active.
+    bool share=!full && ((lanes && !previous) || (extra && rows>=128));
+    int branches=(share ? 1 : 3) + (previous ? 4 : 0);
+    pre<<<dim3(branches,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
                                     (B*)previous, qm, kv, (Work*)work, out, share);
     if (previous) apply_gates(w, p, 0, (Work*)work, out, s, rows, extra, share);
+    return share && !previous;
 }
 
 void ink_mid(W w, int layer, void* blocks, void* hidden, void* attention,

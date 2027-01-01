@@ -1,0 +1,201 @@
+{
+  "control": {
+    "summary": {
+      "arm": "candidate",
+      "build": "8e9a171d9f7fb9e75c6876ac558cab1778db079218a77bfa00fcc7d8434ce3ad",
+      "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+      "cases": 12,
+      "calls": 156,
+      "generated": 31322,
+      "prompt": 366223,
+      "cached": 315855,
+      "seconds": 437.215342312,
+      "tokens_s": 71.63975498748256,
+      "median_ms": 6345.160651,
+      "fork_cache": true,
+      "row_major": true,
+      "direct_trace": true,
+      "compact_decode": true,
+      "partial_tiles": true,
+      "small_nucleus": true,
+      "sampler": "532d356afb5aa8bc52e42658fa9143c4f73773cafccd823e13a66091eed2198b"
+    },
+    "timing": {
+      "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+      "prefilled": 50212,
+      "prefill_seconds": 47.352149761,
+      "steps_by_width": [
+        642,
+        556,
+        664,
+        6894
+      ],
+      "seconds_by_width": [
+        15.542115269,
+        18.282692254,
+        26.615456503,
+        323.599469571
+      ],
+      "other_seconds": 5.823458954000046,
+      "scheduler": {
+        "rounds": 8759,
+        "reader_blocked_rounds": 0,
+        "reader_blocked_steps": 0,
+        "reader_blocked_lane_steps": 0,
+        "prefill_rounds_by_width": [
+          148,
+          4,
+          0,
+          0
+        ],
+        "max_decode_gap_ms": 824.132801
+      }
+    },
+    "audit": {
+      "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+      "requests": 156,
+      "resampled": 31322,
+      "verified_bytes": 25497987320
+    },
+    "revision": "7213ab6"
+  },
+  "control_vs_archived": {
+    "speedup": 0.99333240594764,
+    "saved_seconds": -2.9151744160000135,
+    "extra_hits": 0,
+    "same_prefix_length": {
+      "requests": 156,
+      "generated": 31322,
+      "same_trace": 156,
+      "same_output": 156
+    },
+    "changed_prefix_length": {
+      "requests": 0,
+      "generated": 0,
+      "same_trace": 0,
+      "same_output": 0
+    }
+  },
+  "candidate": {
+    "summary": {
+      "arm": "candidate",
+      "build": "340c4059f813bf19e99f9cfbe983e10a8d00445341122556c5809bccb6d447d4",
+      "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+      "cases": 12,
+      "calls": 156,
+      "generated": 31322,
+      "prompt": 366223,
+      "cached": 315855,
+      "seconds": 436.197897858,
+      "tokens_s": 71.80685682762409,
+      "median_ms": 6335.9036,
+      "fork_cache": true,
+      "row_major": true,
+      "direct_trace": true,
+      "compact_decode": true,
+      "partial_tiles": true,
+      "small_nucleus": true,
+      "sampler": "532d356afb5aa8bc52e42658fa9143c4f73773cafccd823e13a66091eed2198b"
+    },
+    "timing": {
+      "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+      "prefilled": 50212,
+      "prefill_seconds": 47.071053695,
+      "steps_by_width": [
+        643,
+        555,
+        659,
+        6898
+      ],
+      "seconds_by_width": [
+        15.545916272,
+        18.288592953,
+        26.477007974,
+        323.10130247
+      ],
+      "other_seconds": 5.714024494,
+      "scheduler": {
+        "rounds": 8758,
+        "reader_blocked_rounds": 0,
+        "reader_blocked_steps": 0,
+        "reader_blocked_lane_steps": 0,
+        "prefill_rounds_by_width": [
+          149,
+          2,
+          1,
+          0
+        ],
+        "max_decode_gap_ms": 815.186366
+      }
+    },
+    "audit": {
+      "fixture": "2f6775dbf3d9794e24a5006c705e4d54911881a7b9bd2c16f2c0714ceb972e7c",
+      "requests": 156,
+      "resampled": 31322,
+      "verified_bytes": 25497987320
+    },
+    "revision": "74ef658"
+  },
+  "comparison": {
+    "speedup": 1.0023325294757182,
+    "saved_seconds": 1.0174444540000422,
+    "extra_hits": 0,
+    "same_prefix_length": {
+      "requests": 156,
+      "generated": 31322,
+      "same_trace": 156,
+      "same_output": 156
+    },
+    "changed_prefix_length": {
+      "requests": 0,
+      "generated": 0,
+      "same_trace": 0,
+      "same_output": 0
+    }
+  },
+  "identical_bytes": 25497987320,
+  "decisions_by_width": [
+    643,
+    1110,
+    1977,
+    27592
+  ],
+  "router_only": {
+    "description": "Median microseconds for 48 router launches, 20 timings of 32 graph replays per variant",
+    "experts_per_block": [
+      "original",
+      1,
+      2,
+      4,
+      8
+    ],
+    "by_active_rows": {
+      "2": [
+        123.15,
+        114.746,
+        116.795,
+        120.887,
+        178.249
+      ],
+      "3": [
+        172.358,
+        124.418,
+        131.271,
+        149.922,
+        207.5
+      ],
+      "4": [
+        192.651,
+        135.24,
+        141.659,
+        180.538,
+        221.96
+      ]
+    }
+  },
+  "transfer_test": {
+    "comparisons_per_mode": 1296,
+    "default_stream_mismatches": 1,
+    "ordered_stream_mismatches": 0
+  }
+}

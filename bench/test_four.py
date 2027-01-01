@@ -3,6 +3,7 @@ from contextlib import redirect_stdout
 from importlib.util import module_from_spec, spec_from_file_location
 from io import StringIO
 from pathlib import Path
+from statistics import median
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -233,6 +234,44 @@ class FourClients(unittest.TestCase):
         self.assertEqual(sum(w["steps"] for w in profile["windows"]), 300)
         for window in profile["windows"]:
             self.assertTrue(0 < sum(window["stage_ns"].values()) <= window["lane_ns"])
+
+    def test_shared_decode_replay(self):
+        data = json.loads((RESULTS/"four-shared.json").read_bytes())
+        reference = read_run(RESULTS/"four-nucleus.jsonl")[0]
+        for arm in ("control", "candidate"):
+            run = data[arm]
+            meta, clocks = run["summary"], run["timing"]
+            self.assertEqual(meta["fixture"], reference["fixture"])
+            self.assertFalse(meta.get("linear_continuations"))
+            self.assertEqual(run["audit"]["resampled"], reference["generated"])
+            self.assertEqual(run["audit"]["verified_bytes"], data["identical_bytes"])
+            self.assertAlmostEqual(sum(clocks["seconds_by_width"])+clocks["prefill_seconds"]
+                                   +clocks["other_seconds"], meta["seconds"])
+        self.assertEqual(data["identical_bytes"], reference["generated"]*814060)
+        self.assertEqual(sum(data["decisions_by_width"]), reference["generated"])
+        self.assertEqual(data["control"]["summary"]["sampler"], data["candidate"]["summary"]["sampler"])
+        for comparison in ("comparison", "control_vs_archived"):
+            same = data[comparison]["same_prefix_length"]
+            for key in ("same_trace", "same_output", "requests"):
+                self.assertEqual(same[key], reference["calls"])
+
+    def test_shared_decode_stages(self):
+        fixture = read_run(RESULTS/"four-nucleus.jsonl")[0]["fixture"]
+        studies = {}
+        for line in (RESULTS/"four-shared-stages.jsonl").read_text().splitlines():
+            row = json.loads(line)
+            key = row["study"]
+            if "comparison" not in row:
+                self.assertNotIn(key, studies)
+                self.assertEqual(row["fixture"], fixture)
+                self.assertGreater(row["steps_per_block"], row["warmup_steps"])
+                studies[key] = row
+                continue
+            pairs = row["paired_delta_us"]
+            self.assertEqual(len(pairs), studies[key]["blocks"])
+            self.assertEqual(sum(x < 0 for x in pairs), row["faster_blocks"])
+            self.assertAlmostEqual(median(pairs), row["median_delta_us"], delta=.006)
+        self.assertEqual(len(studies), 8)
 
     def test_worker_intervals(self):
         with TemporaryDirectory() as tmp:

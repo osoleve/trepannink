@@ -185,6 +185,8 @@ int main() {
         return upload(data);
     };
     auto extra=upload(std::vector<B>(N*64));
+    InkHistories lanes;
+    for (auto& slot : lanes.cache) check(cudaMalloc(&slot,saved.size()));
     for(int layer : {6,11}) {
         for(auto name : {"attn","k","v","mlp"}) {
             auto key=root+"layers."+std::to_string(layer)+".controllers."+name+".";
@@ -193,6 +195,43 @@ int main() {
             w[key+"gain_weight"]=random_weights(D*64,.0015f);
         }
         int stride=N*D;
+        // Compare independent lane histories with one token at a time.
+        // Exercise every controller rank and poison the prior work area.
+        // Sliding Q/K/V coincide only before cross-pass gating.
+        for (bool repeat : {false,true}) for (int width=1;width<=4;++width) {
+            for (bool batch : {false,true}) {
+                check(cudaMemsetAsync(rows,0xff,count*sizeof(B),s));
+                check(cudaMemsetAsync(work,0xff,width*128*1024,s));
+                for (auto slot : lanes.cache) check(cudaMemsetAsync(slot,0,saved.size(),s));
+                int n=batch ? width : 1;
+                for (int t=0;t<width;t+=n) {
+                    int i=t*D;
+                    auto h=rows+i;
+                    ink_embed(w,tokens+t,h,s,n);
+                    bool shared=ink_pre(w,layer,blocks+4*i,h,repeat?previous+2*i:nullptr,h+stride,
+                                        h+2*stride,h+3*stride,work,s,n,nullptr,batch);
+                    if (shared != (batch && layer==6 && !repeat)) return 1;
+                    ink_mid(w,layer,blocks+4*i,h,att+i,lanes.cache[t],h+4*stride,work,s,n,
+                            nullptr,nullptr,repeat,batch?&lanes:nullptr);
+                }
+                check(cudaStreamSynchronize(s));
+                check(cudaMemcpy((batch?got:expected).data(),rows,count*sizeof(B),cudaMemcpyDeviceToHost));
+            }
+            if (layer==6 && !repeat) {
+                for (int field : {2,3}) {
+                    auto p=expected.data()+field*stride;
+                    if (std::memcmp(p,expected.data()+stride,width*D*sizeof(B))) return 1;
+                    // The caller passes Q to all three projections here.
+                    std::memset(p,0xff,width*D*sizeof(B));
+                }
+            }
+            if (std::memcmp(expected.data(),got.data(),count*sizeof(B))) {
+                fprintf(stderr,"lane residual mismatch at layer %d repeat %d width %d\n",
+                        layer,int(repeat),width);
+                return 1;
+            }
+        }
+        puts("Lane inputs match scalar at widths 1-4 with and without gates");
         for(bool fast : {false,true}) {
             check(cudaMemsetAsync(cache,0,saved.size(),s));
             check(cudaMemsetAsync(rows,0xff,count*sizeof(B),s));

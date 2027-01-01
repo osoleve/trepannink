@@ -228,12 +228,16 @@ __global__ void route_rows(const BF *x, const BF *w, Work *s) {
         }
     }
     __syncthreads();
-    if(tid<Tokens*Experts*Warps) {
+    // Small diagnostic tiles can end in a partial warp. Each group
+    // still contains all eight lanes of its reduction.
+    constexpr int threads=Tokens*Experts*Warps;
+    unsigned participating=threads%32 ? __ballot_sync(mask,tid<threads) : mask;
+    if(tid<threads) {
         int g=tid/Warps;
         float v=partial[g][tid%Warps];
         #pragma unroll
         for(int d=Warps/2;d;d/=2)
-            v+=__shfl_down_sync(0xffffffffu,v,d,Warps);
+            v+=__shfl_down_sync(participating,v,d,Warps);
         if(!(tid%Warps)) s[token+g/Experts].score[row+g%Experts]=sigmoid(v);
     }
 }

@@ -151,6 +151,9 @@ void test(bool nv4) {
     cudaStream_t stream;
     cudaGraph_t graph;
     cudaGraphExec_t exec;
+    // Finish setup copies on the default stream. A nonblocking stream
+    // has no implicit dependency on that stream.
+    gpu(cudaStreamSynchronize(nullptr));
     gpu(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     gpu(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     ink_moe(weights, layer, dx, dy, scratch, stream);
@@ -205,7 +208,7 @@ void test(bool nv4) {
         for (bool shared : {true, false, true}) {
             // Alternate full overlap and mixed ranks on the very same graph.
             for (int i = 0; i < n; ++i) batch[i*H] = bf(shared ? 1.f : (i-6)*.125f);
-            gpu(cudaMemcpy(bx, batch.data(), n*H*2, cudaMemcpyHostToDevice));
+            gpu(cudaMemcpyAsync(bx, batch.data(), n*H*2, cudaMemcpyHostToDevice, stream));
             for (int i = 0; i < n; ++i)
                 ink_moe(weights, layer, bx+i*H, by+i*H, work, stream);
             gpu(cudaStreamSynchronize(stream));
@@ -214,8 +217,13 @@ void test(bool nv4) {
             gpu(cudaGraphLaunch(exec, stream));
             gpu(cudaStreamSynchronize(stream));
             gpu(cudaMemcpy(grouped.data(), by, batch.size()*2, cudaMemcpyDeviceToHost));
-            if (!std::equal(serial.begin(), serial.begin()+n*H, grouped.begin()))
+            auto mismatch=std::mismatch(serial.begin(),serial.begin()+n*H,grouped.begin());
+            if (mismatch.first != serial.begin()+n*H) {
+                int j=int(mismatch.first-serial.begin());
+                std::fprintf(stderr,"layer %d width %d shared %d token %d channel %d: %g vs %g\n",
+                             layer,n,int(shared),j/H,j%H,fp(serial[j]),fp(grouped[j]));
                 throw std::runtime_error("grouped MoE mismatch");
+            }
             if (!std::all_of(grouped.begin()+n*H, grouped.end(), [](BF x) {return x == 0xffff;}))
                 throw std::runtime_error("grouped MoE wrote inactive rows");
         }
@@ -245,7 +253,7 @@ void test(bool nv4) {
         for (int mode : {0, 1, 2}) {
             for (int i = 0; i < n; ++i)
                 batch[i*H] = bf(mode == 0 ? 1.f : mode == 1 ? ((i*13)%31-13)*.125f : i%67 ? 1.f : -1.f);
-            gpu(cudaMemcpy(bx, batch.data(), n*H*2, cudaMemcpyHostToDevice));
+            gpu(cudaMemcpyAsync(bx, batch.data(), n*H*2, cudaMemcpyHostToDevice, stream));
             for (int i = 0; i < n; i += N)
                 ink_moe_block(weights, layer, bx+i*H, by+i*H, work, stream, std::min(int(N),n-i));
             gpu(cudaStreamSynchronize(stream));
@@ -277,7 +285,7 @@ void test(bool nv4) {
         // the complete tile. The first unused output is a canary.
         for (int n : {33, 39, 40, 41, 47, 48, 49, 63, 127, 129, 255, 1023, 2047}) {
             int full=(n+31)/32*32;
-            gpu(cudaMemcpy(bx,batch.data(),full*H*2,cudaMemcpyHostToDevice));
+            gpu(cudaMemcpyAsync(bx,batch.data(),full*H*2,cudaMemcpyHostToDevice,stream));
             ink_moe_wide(weights,layer,bx,by,wide,stream,full,true);
             gpu(cudaStreamSynchronize(stream));
             gpu(cudaMemcpy(serial.data(),by,n*H*2,cudaMemcpyDeviceToHost));
