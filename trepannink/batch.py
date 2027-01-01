@@ -37,17 +37,20 @@ class _Job:
         self.prefix = hashlib.sha256(struct.pack(f"<{len(self.ids)}I", *self.ids))
         self.token = self.ids[-1]
 
-    def accept(self, result):
+    def accept(self, result, draw=None):
         token, payload = result
-        u, retained = self.rng.random(), 1
-        if self.settings.temperature:
+        if draw is None:
+            u, retained = self.rng.random(), 1
+        else:
+            u, token, retained = draw
+        if draw is None and self.settings.temperature:
             scores = np.frombuffer(payload, "<f4", offset=3*WIDTH*2)
             sample = self.sampler or select
             if type(sample) is GpuSampler:
                 sample = sample._sample_verified
             token, retained = sample(scores, u, self.settings)
-            if self.output_map:
-                token = self.output_map.token(token)
+        if self.output_map and (draw is not None or self.settings.temperature):
+            token = self.output_map.token(token)
         record = Record(self.request, self.step, len(self.ids)+self.step-1,
                         self.prefix.hexdigest(), self.settings, self.seed, u,
                         token, payload, retained, "none", "cuda", self.output_map)
@@ -177,6 +180,20 @@ class Continuous:
             self.salts[i] = j.salt
             self.slots[i] = j
 
+    def _decode(self, inputs, ready):
+        # Compact in native slot order even when the scheduler reused a gap.
+        sampler = ready[next(iter(inputs))].sampler
+        if (type(sampler) is GpuSampler and sampler._lanes and sampler._handle
+                and getattr(self.lanes, "device_sampling", False) is True
+                and all(ready[i].sampler is sampler for i in inputs)):
+            slots = sorted(inputs)
+            draws = [(ready[i].settings, ready[i].rng.random()) for i in slots]
+            with sampler._batch(draws) as batch:
+                results = self.lanes.step(inputs, sampling=batch)
+            return results, {i: (draws[k][1], batch.choices[k].token, batch.choices[k].retained)
+                             for k, i in enumerate(slots)}
+        return self.lanes.step(inputs), {}
+
     def _run(self):
         try:
             while True:
@@ -211,14 +228,14 @@ class Continuous:
                     self.on_round(held, tuple(i for i in ready if i not in inputs),
                                   tuple((i, ready[i].request) for i in inputs))
                 if inputs:
-                    results = self.lanes.step(inputs)
+                    results, draws = self._decode(inputs, ready)
                     for i in inputs:
                         j = ready[i]
-                        # Native work and verification are batch-wide. Once
-                        # verified, sampling only advances this job's state.
+                        # Publish only after the entire batch was verified.
+                        # A custom sampler can still fail for just one job.
                         result = results[i]
                         try:
-                            row = j.accept(result)
+                            row = j.accept(result, draws.get(i))
                         except Exception as exc:
                             with self.cv:
                                 j.error = exc.with_traceback(None)

@@ -34,9 +34,9 @@ class TimedLanes:
     def __getattr__(self, name):
         return getattr(self.lanes, name)
 
-    def step(self, inputs):
+    def step(self, inputs, **kwargs):
         start = clock()
-        result = self.lanes.step(inputs)
+        result = self.lanes.step(inputs, **kwargs)
         self.ticks.append(("step", len(inputs), start, clock()))
         return result
 

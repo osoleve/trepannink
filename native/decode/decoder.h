@@ -64,6 +64,8 @@ int ink_four_step(ink_decoder *, ink_lane slots[4]);
  * order, peek each requested record, copy its read-only payload into
  * owned storage and release it before the next peek or any other call. */
 int ink_four_begin(ink_decoder *, ink_lane slots[4]);
+struct ink_sampling_batch;
+int ink_four_sample(ink_decoder *, ink_lane slots[4], struct ink_sampling_batch *);
 int ink_four_peek(ink_decoder *, ink_lane *slot);
 int ink_four_release(ink_decoder *);
 int ink_lane_snapshot(ink_decoder *, int slot, int save);

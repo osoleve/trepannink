@@ -5,6 +5,7 @@
 #include "residual.h"
 #include "../head/inkhead.h"
 #include "../inktrace.h"
+#include "../sampler/lanes.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <array>
@@ -839,15 +840,21 @@ struct ink_decoder {
         gpu(cudaGetLastError());
     }
 
+    // The extra 256 bytes after the endpoints, final rows and logits.
+    ink_choice *choices() {
+        return reinterpret_cast<ink_choice*>(batch_output.p+4*Payload+4*Row);
+    }
+
     // Compact only active lanes. The mask is part of the graph key, while
     // tokens and absolute positions are supplied on every replay.
-    void four_step(ink_lane *slots, bool borrow=false) {
+    void four_step(ink_lane *slots, bool borrow=false, ink_sampling_batch *batch=nullptr) {
         require(lanes==4 && slots && !failed && submitted==consumed,"four lanes unavailable");
         int mask=0, n=0;
         for(int i=0;i<4;++i) {
             auto& item=slots[i];
             if(item.token==-1 && !item.record) continue;
             require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap,"invalid lane input");
+            require(!batch || item.record,"sampling requires a prediction for every active lane");
             if(!borrow)
                 for(int j=0;j<i;++j) require(!item.record || item.record!=slots[j].record,"aliased outputs");
             mask |= 1<<i;
@@ -874,7 +881,17 @@ struct ink_decoder {
             }
             ++j;
         }
-        gpu(cudaStreamSynchronize(st));
+        if(batch) {
+            // The sampler reads the head output in stream order and returns
+            // after the compact decisions (and earlier traces) are ready.
+            if(auto error=batch->sample(batch,st,n,V,logits,id,choices()))
+                throw std::runtime_error(error);
+            for(int j=0;j<n;++j) {
+                auto choice=batch->choices[j];
+                require(unsigned(choice.token)<V && choice.retained>0 && choice.retained<=int(V),
+                        "invalid sampled choice");
+            }
+        } else gpu(cudaStreamSynchronize(st));
         for(int i=0;i<4;++i) if(mask & (1<<i)) {
             auto& item=slots[i];
             if(!borrow && item.record) receive(item.request,item.step,item.record,&item.selected);
@@ -1131,6 +1148,13 @@ extern "C" int ink_four_step(ink_decoder *d,ink_lane slots[4]) {
 extern "C" int ink_four_begin(ink_decoder *d,ink_lane slots[4]) {
     try { require(d,"null decoder"); d->four_step(slots,true); return 0; }
     catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_sample(ink_decoder *d,ink_lane slots[4],ink_sampling_batch *batch) {
+    try {
+        require(d && batch && batch->sample,"missing lane sampler");
+        d->four_step(slots,true,batch);
+        return 0;
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
 extern "C" int ink_four_peek(ink_decoder *d,ink_lane *slot) {
     try {

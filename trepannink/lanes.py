@@ -25,6 +25,7 @@ import ctypes as C
 from threading import Lock
 
 from .engine import VOCAB
+from .gpu_sampling import _Batch
 
 
 class _Slot(C.Structure):
@@ -63,6 +64,9 @@ class Lanes:
         enable = lib.ink_four_enable if width == 4 else lib.ink_lanes_enable
         self._step = lib.ink_four_step if width == 4 else lib.ink_lanes_step
         self._borrow = width == 4 and hasattr(lib, "ink_four_begin")
+        self.device_sampling = self._borrow and hasattr(lib, "ink_four_sample")
+        if self.device_sampling:
+            lib.ink_four_sample.argtypes = [ptr, C.POINTER(_Slot), C.POINTER(_Batch)]
         if self._borrow:
             self._step = lib.ink_four_begin
             lib.ink_four_peek.argtypes = [ptr, C.POINTER(_Slot)]
@@ -187,7 +191,7 @@ class Lanes:
             self._ids[slot].extend(ids)
             self._failed = False
 
-    def step(self, inputs):
+    def step(self, inputs, *, sampling=None):
         """Map slot -> (token, request, step, predict) to (greedy, bytes) or None."""
         with self._lock:
             self._healthy()
@@ -208,11 +212,17 @@ class Lanes:
                 slots[slot] = _Slot(token, 0, request, step, output)
             if len({slots[i].request for i in inputs}) != len(inputs):
                 raise ValueError("duplicate lane request")
+            if sampling is not None and (not self.device_sampling or not isinstance(sampling, _Batch)
+                                         or not all(slots[i].record for i in inputs)):
+                raise ValueError("device sampling requires all active slots to predict")
             # Once the kernel may have advanced a cache, any failure,
             # including a corrupt trace, invalidates all host histories.
             self._failed = True
             d = self._decoder
-            d._check(self._step(d.handle, slots))
+            if sampling is not None:
+                d._check(d.lib.ink_four_sample(d.handle, slots, C.byref(sampling)))
+            else:
+                d._check(self._step(d.handle, slots))
             results = {}
             for slot, item in enumerate(slots):
                 if item.token == -1:
