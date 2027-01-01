@@ -138,6 +138,9 @@ struct ink_decoder {
     std::unordered_map<std::string,void*> weights;
     Memory model, arena, cache, prefix, packed_head, packed_attn, prompt;
     Memory second_cache, wide;
+    // An async copy may still read its pageable source after returning.
+    // Outlive block(), and wait for the stream before the next block.
+    int prompt_input[2*InkWideRows];
     cublasHandle_t blas{};
     Memory blas_workspace;
     int max_window=InkPromptRows;
@@ -889,9 +892,8 @@ struct ink_decoder {
         int live_end=partial_tiles && n>InkPromptRows && position ? position+n : 0;
         bool reusable=(slot<0 || (lanes==2 && n<=InkPromptRows)) &&
                       (n<=InkPromptRows || n%InkPromptRows==0) && !live_end;
-        int host[2*InkWideRows];
-        for(int i=0;i<n;++i) { host[i]=ids[i]; host[n+i]=position+i; }
-        gpu(cudaMemcpyAsync(destination,host,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
+        for(int i=0;i<n;++i) { prompt_input[i]=ids[i]; prompt_input[n+i]=position+i; }
+        gpu(cudaMemcpyAsync(destination,prompt_input,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
         if(reusable && graphs[g]) gpu(cudaGraphLaunch(graphs[g],st));
         else {
             // Launch real work first. Record the same schedule for future
