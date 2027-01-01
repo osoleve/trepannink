@@ -1,5 +1,43 @@
 # The Last Note at four clients
 
+## Diagnosing a narrow decode batch
+
+New candidate runs write ordinary worker timings to `ticks.json` and a
+matching `rounds.json` in the private capture folder. Run
+`python -B -m bench.report_four RUN.jsonl --timing` or point it at the live
+run directory. Older captures still report timing without scheduler data.
+After the four warm-ups, each productive round records the slots held
+back by two unread records, the slots prefilling and the slot/request
+pairs decoding. There is no round when the whole worker is asleep.
+
+* `reader_blocked_rounds` includes prefill-only rounds with a blocked reader.
+  `reader_blocked_steps` counts decode launches with any such reader.
+  `reader_blocked_lane_steps` counts every missing lane on those launches.
+  Finished requests and idle lanes contribute zero.
+* `prefill_rounds_by_width` counts rounds with one through four prefill
+  calls. `max_decode_gap_ms` measures the longest interval between two
+  successive verified decode returns for one request, before sampling or
+  HTTP delivery. It excludes time to first token.
+
+For stage timings, use the separate [four-lane profiler](roof/four_decode.py)
+with the release checkpoint and fixed fixture. Set `MODEL`, `FIXTURE` and
+`OUT` to absolute paths. Choose a new private output directory.
+
+```sh
+root=$PWD
+make -C bench/roof four-diagnostic
+cd bench/roof/build
+PYTHONPATH="$PWD/four:$root" python -B -m bench.roof.four_decode "$MODEL" "$FIXTURE" "$OUT" --stages
+```
+
+The diagnostic library exports `bench_four_times` to read 243 GPU
+timestamps after each four-lane step. Each timed window in
+`$OUT/summary.json` has `stage_ns` totals over 100 steps. The final
+interval includes the output head. Use uninstrumented runs to measure
+throughput. Ordinary builds and replay runs keep the stage markers off.
+
+## Original comparison
+
 See the [follow-up on grouped attention and conversation forks](four-forks.md)
 for the newer decoder. This page records the first benchmark at `0ffe3ee`.
 

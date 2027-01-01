@@ -57,7 +57,8 @@ class Continuous:
     """One GPU thread. HTTP consumers drain at most two waiting rows each."""
     continuous = True
 
-    def __init__(self, decoder, *, lanes=None, width=2, snapshots=False, fork_cache=True):
+    def __init__(self, decoder, *, lanes=None, width=2, snapshots=False, fork_cache=True,
+                 on_round=None):
         self.capacity = decoder.capacity
         self.output_map = getattr(decoder, 'output_map', None)
         if lanes is None:
@@ -69,6 +70,7 @@ class Continuous:
         self.fork_cache = snapshots and fork_cache
         self.salts = [None] * width
         self.chunk = getattr(decoder, "prefill_window", None) or 32
+        self.on_round = on_round
         self._local = local()
         self.cv = Condition()
         self.waiting = deque()
@@ -182,6 +184,10 @@ class Continuous:
                     if not ready:
                         self.cv.wait()
                         continue
+                    if self.on_round is not None:
+                        # Snapshot backpressure under the lock. A reader
+                        # can drain its queue while another lane prefills.
+                        held = tuple(i for i in self.slots if i not in ready)
                 # Interleave a single prompt block per lane and round. Never
                 # wait for an occupied lane's client to consume its next row.
                 inputs = {}
@@ -197,6 +203,9 @@ class Continuous:
                                 and self.lanes.prefix(i) != self.lanes.saved(i)):
                             self.lanes.checkpoint(i)
                         inputs[i] = (j.token, j.request, j.step, True)
+                if self.on_round is not None:
+                    self.on_round(held, tuple(i for i in ready if i not in inputs),
+                                  tuple((i, ready[i].request) for i in inputs))
                 if inputs:
                     results = self.lanes.step(inputs)
                     for i in inputs:

@@ -26,6 +26,10 @@ class TimedLanes:
     def __init__(self, lanes):
         self.lanes = lanes
         self.ticks = []
+        self.rounds = []
+
+    def on_round(self, held, prefill, decode):
+        self.rounds.append((held, prefill, decode))
 
     def __getattr__(self, name):
         return getattr(self.lanes, name)
@@ -112,7 +116,8 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
         if decoder.output_map:
             decoder.output_map.write(folder)
         lanes = TimedLanes(verify(decoder))
-        with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache) as engine,
+        with (Continuous(decoder, lanes=lanes, width=4, snapshots=True, fork_cache=fork_cache,
+                         on_round=lanes.on_round) as engine,
               ThreadingHTTPServer(("127.0.0.1", 0), handler(engine, sampler, tok, folder, direct=direct)) as server):
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -123,6 +128,8 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
                 thread.join()
                 with (folder/"ticks.json").open("x") as f:
                     json.dump(lanes.ticks, f)
+                with (folder/"rounds.json").open("x") as f:
+                    json.dump(lanes.rounds, f)
 
 
 def sampler_digest():

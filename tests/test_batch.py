@@ -174,6 +174,22 @@ class SchedulerTest(unittest.TestCase):
             gen.close()
             self.assertEqual(len(list(request(s, 5, [60]))), 4)
 
+    def test_reader_backpressure_is_distinct_from_an_empty_lane(self):
+        lanes = LaneModel()
+        lanes.resume.set()
+        rounds = []
+        with Continuous(SimpleNamespace(capacity=128), lanes=lanes,
+                        on_round=lambda *event: rounds.append(event)) as s:
+            slow = request(s, 1, [7], 5)
+            next(slow)
+            with s.cv:
+                self.assertTrue(s.cv.wait_for(lambda: len(s.slots[0].out) == 2, timeout=3))
+            self.assertEqual(len(list(request(s, 2, [8, 9], 2))), 2)
+            self.assertEqual(len(list(slow)), 4)
+        self.assertEqual([event for event in rounds if event[0]], [
+            ((0,), (1,), ()), ((0,), (), ((1, 2),)), ((0,), (), ((1, 2),))])
+        self.assertEqual(len(rounds), 8)
+
     def test_bad_sample_only_retires_its_job(self):
         class Four(LaneModel):
             def __init__(self):

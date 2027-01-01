@@ -215,6 +215,22 @@ class FourClients(unittest.TestCase):
             self.assertEqual(result["steps_by_width"], [1, 0, 0, 1])
             self.assertEqual(result["prefilled"], 26)
             self.assertAlmostEqual(result["other_seconds"], 1-18e-9, places=12)
+            self.assertNotIn("scheduler", result)
+            log = path/"captures/rounds.json"
+            full = [[], [], list(enumerate(range(1, 5)))]
+            rounds = [[[], [0], []], full, full, full, [[0], [1], []], full,
+                      [[1, 2], [], [[0, 1]]]]
+            log.write_text(json.dumps(rounds))
+            self.assertEqual(timing(path)["scheduler"], dict(
+                rounds=3, reader_blocked_rounds=2, reader_blocked_steps=1,
+                reader_blocked_lane_steps=2, prefill_rounds_by_width=[1, 0, 0, 0],
+                max_decode_gap_ms=5e-6))
+            for bad in (rounds[:-1], rounds[:-1]+[[[0], [], [[0, 1]]]],
+                        rounds[:-1]+[full], rounds[1:]):
+                log.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    timing(path)
+            log.unlink()
             for broken in (events[:-1], events + [events[-1]], events[:4]+events[5:]):
                 ticks.write_text(json.dumps(broken))
                 with self.assertRaises(ValueError):
