@@ -109,13 +109,19 @@ all three pass endpoints and the full logits captured. The local eager
 vLLM server took 308 and 645 ms. See [scope, drift and raw pairs](bench/compute.md)
 before choosing a mode. Both options are off by default.
 
-The chat server takes two more options on top of those. `--partial-tiles`
+The chat server adds several options on top of those. `--partial-tiles`
 finishes a longer prompt in the wide pass and sizes full attention to the
 live history. [It can change answers](bench/four-partial.md), so keep the
 setting fixed across forks. `--compact-decode` packs the keys and expert
 scales [without changing any bits](bench/four-compact.md). It needs
 `--lanes 4` and a `--capacity` of at most 16,384. We measured both with
 four clients.
+
+With `--partial-tiles`, try [`--linear-continuations`](bench/four-linear.md)
+to process a cached prompt's next 256 or more prefill rows together.
+It changes rounding and can change sampled replies. Leave it off to
+repeat earlier runs. The [four-client diagnostics](bench/four.md)
+separate delays from slow readers and prompt processing.
 
 ```sh
 python -m trepannink.serve /model --lanes 4 --tensor-prefill --nvfp4-prefill \

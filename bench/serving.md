@@ -72,12 +72,20 @@ Ctrl+C. This has no effect on a client still connected to a different port.
   scheduler saves the matched parent prefix separately. Sibling questions
   can reuse that prefix after one branch has added tool results. Restoring
   a shorter prefix invalidates any longer checkpoint on that lane. Every
-  hit requires an exact token prefix match. Four HTTP requests
-  can be admitted, including waiting requests. Excess traffic receives 429.
+  hit requires an exact token prefix match. The server admits up to eight
+  requests with four lanes and four otherwise, including waiting requests.
+  Excess traffic receives 429. A sampling exception after a verified batch
+  ends only the affected request. Native state or trace verification
+  failures retire the worker and require a restart.
 * [The Last Note](four.md) used four text slots with `--tensor-prefill`
   and `--nvfp4-prefill`. Together with `--lanes 4` these select row-major
   expert weights. Tensor prefill changes rounding. See the
   [numerical checks](compute.md) before comparing states across modes.
+  With `--partial-tiles`, the optional
+  [`--linear-continuations`](four-linear.md) changes the attention
+  calculation for blocks with at least 256 new prefill rows and a cached
+  prefix. Enabled options appear in the observation rows. Keep them
+  fixed across runs when checking a retry.
 * For controlled replays, keep the cache policy fixed. The server and
   both Last Note candidate drivers accept `--no-fork-cache`. This disables
   the extra parent checkpoint while retaining prompt checkpoints. Changing

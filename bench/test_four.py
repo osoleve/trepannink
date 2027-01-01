@@ -203,6 +203,37 @@ class FourClients(unittest.TestCase):
             for field in ("calls", "prompt", "cached"):
                 self.assertEqual(sum(b[field] for b in t["branches"].values()), meta[field])
 
+    def test_linear_replay_totals(self):
+        report = json.loads((RESULTS/"four-linear.json").read_bytes())
+        for mode in ("control", "linear"):
+            run = report[mode]
+            meta, timing, audit = run["summary"], run["timing"], run["audit"]
+            self.assertEqual(meta.get("linear_continuations", False), mode == "linear")
+            self.assertEqual(audit["fixture"], meta["fixture"])
+            self.assertEqual(audit["resampled"], meta["generated"])
+            self.assertEqual(audit["verified_bytes"], meta["generated"]*814060)
+            self.assertEqual(timing["prefilled"]+meta["cached"]+meta["calls"], meta["prompt"])
+            self.assertAlmostEqual(sum(timing["seconds_by_width"])+timing["prefill_seconds"]
+                                   +timing["other_seconds"], meta["seconds"])
+            groups = run["prefill_groups"].values()
+            self.assertEqual(sum(g["calls"] for g in groups), meta["calls"])
+            self.assertEqual(sum(g["rows"] for g in groups), timing["prefilled"])
+            self.assertAlmostEqual(sum(g["seconds"] for g in groups), timing["prefill_seconds"])
+            widths = timing["scheduler"]["prefill_rounds_by_width"]
+            self.assertEqual(sum(i*n for i, n in enumerate(widths, 1)), meta["calls"])
+        same = report["comparison"]["same_prefix_length"]
+        drift = report["drift"]
+        self.assertEqual(same["requests"], drift["calls"])
+        self.assertEqual(same["requests"]-same["same_output"], drift["divergence"]["requests"])
+        for key in ("requests", "same_trace", "same_output"):
+            self.assertEqual(sum(g[key] for g in drift["by_prefix_history"].values()), same[key])
+        routes = json.loads((RESULTS/"four-fork-routes.json").read_bytes())
+        profile = report["stage_profile"]
+        self.assertEqual(profile["payload_sha256"], routes["results"]["recorded"]["payload_sha256"])
+        self.assertEqual(sum(w["steps"] for w in profile["windows"]), 300)
+        for window in profile["windows"]:
+            self.assertTrue(0 < sum(window["stage_ns"].values()) <= window["lane_ns"])
+
     def test_worker_intervals(self):
         with TemporaryDirectory() as tmp:
             path = Path(tmp)

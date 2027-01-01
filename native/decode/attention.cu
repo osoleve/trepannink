@@ -988,10 +988,9 @@ void attend_linear(const B* bias,Projected* p,const B* keys,const B* values,B* s
     scale_output<<<dim3(QWidth/Threads,N),Threads,0,stream>>>(p);
 }
 
-// The new KV rows stay in scratch during attention. Older queries can
-// still see the old contents of every sliding slot. After the last read,
-// publish the rows and reconstruct both convolution histories from raw
-// projections. Copy oldest first for a tile shorter than three positions.
+// Publish KV once the old sliding slots have been read by tiled
+// attention or copied to linear scratch. Reconstruct both convolution
+// histories from raw projections, oldest first for tiles under three rows.
 template<bool Full, bool Snapshot=false, class Stage=Scratch>
 __global__ void commit_tile(B* keys, B* values, const int* pos, const Stage* s, const Projected* p,
                             B* history, B* undo, B* snapshot=nullptr, int cut=0, int rows=0,
