@@ -78,7 +78,14 @@ extern "C" void capture_block(int layer, int capacity, char** names, void** addr
                       cublasSetStream(handle, stream) != CUBLAS_STATUS_SUCCESS))
         std::abort();
     check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-    for (int i=0; i<rows; ++i) {
+    // Mode 4 isolates continuation attention from projection rounding.
+    // Run the ordinary tiled wide path and the contiguous one on the
+    // same absolute positions, independent caches and identical weights.
+    if (fast == 4) {
+        ink_attention_wide(weights, layer, inputs, inputs+slab, inputs+2*slab, output,
+                           cache, capacity, position, scratch, stream, rows, histories, extra,
+                           handle, nullptr, 0, false, live_end);
+    } else for (int i=0; i<rows; ++i) {
         if (i == rows-1)
             check(cudaMemcpyAsync(histories, cache, history, cudaMemcpyDeviceToDevice, stream));
         auto q = inputs + i*row;
@@ -90,7 +97,7 @@ extern "C" void capture_block(int layer, int capacity, char** names, void** addr
     if (fast >= 2)
         ink_attention_wide(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
                            target, capacity, position, scratch, stream, rows, histories+history, extra,
-                           handle, nullptr, 0, fast == 3, live_end);
+                           handle, nullptr, 0, fast == 3, live_end, fast == 4);
     else
         ink_attention_block(weights, layer, inputs, inputs+slab, inputs+2*slab, output+slab,
                             target, capacity, position, scratch, stream, rows, histories+history, extra, fast != 0);

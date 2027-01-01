@@ -300,15 +300,18 @@ class ServiceGuardTest(unittest.TestCase):
         wide = ("--tensor-prefill", "--nvfp4-prefill")
         for flags, partial, compact in (((), False, False), (wide, False, False),
                                         ((*wide, "--partial-tiles"), True, False),
+                                        ((*wide, "--partial-tiles", "--linear-continuations"), True, False),
                                         ((*wide, "--lanes", "4"), False, False),
                                         ((*wide, "--lanes", "4", "--partial-tiles", "--compact-decode"), True, True)):
             with self.subTest(flags=flags):
                 options, _ = self._main(*flags)
                 self.assertEqual((options["partial_tiles"], options["compact_decode"]), (partial, compact))
+                self.assertIs(options["linear_continuations"], "--linear-continuations" in flags)
 
     def test_speed_option_requirements(self):
         wide = ("--tensor-prefill", "--nvfp4-prefill")
         for flags in (("--partial-tiles",), ("--tensor-prefill", "--partial-tiles"),
+                      (*wide, "--linear-continuations"),
                       ("--lanes", "4", "--compact-decode"), (*wide, "--compact-decode"),
                       (*wide, "--lanes", "2", "--compact-decode"),
                       (*wide, "--lanes", "4", "--capacity", "16385", "--compact-decode")):

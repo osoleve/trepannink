@@ -304,6 +304,9 @@ def main():
                         "changes numerical results")
     p.add_argument("--compact-decode", action="store_true",
                    help="lossless packed keys and expert scales with --nvfp4-prefill and --lanes 4")
+    p.add_argument("--linear-continuations", action="store_true",
+                   help="use contiguous attention for continuations of 256+ prefill rows with "
+                        "--partial-tiles, changes numerical results")
     p.add_argument("--observe", type=Path, help="new private JSONL file for decision measurements")
     p.add_argument("--ink-8859-1", action="store_true",
                    help="experimental reduced output head, changes sampling and removes omitted logits")
@@ -320,6 +323,8 @@ def main():
         p.error("--tensor-prefill requires block prefill")
     if args.partial_tiles and not args.nvfp4_prefill:
         p.error("--partial-tiles requires --nvfp4-prefill")
+    if args.linear_continuations and not args.partial_tiles:
+        p.error("--linear-continuations requires --partial-tiles")
     if args.compact_decode and not (args.nvfp4_prefill and args.lanes == 4 and args.capacity <= 16384):
         p.error("--compact-decode requires --nvfp4-prefill, --lanes 4 and --capacity of at most 16384")
     if args.lanes > 1 and args.vision:
@@ -336,6 +341,7 @@ def main():
                                         nvfp4_prefill=args.nvfp4_prefill,
                                         row_major_experts=args.nvfp4_prefill and args.lanes == 4,
                                         compact_decode=args.compact_decode, partial_tiles=args.partial_tiles,
+                                        linear_continuations=args.linear_continuations,
                                         block_prefill=args.block_prefill, release_file_cache=args.release_file_cache))
         codec = Tokenizer.from_file(str(args.model/"tokenizer.json"))
         codec.encode_special_tokens = True
@@ -358,7 +364,7 @@ def main():
                              nvfp4_prefill=args.nvfp4_prefill, lanes=args.lanes, fork_cache=fork_cache,
                              top5_offsets=[s - top[0] for s in top],
                              sampled=bool(row.settings.temperature), retained=row.retained)
-                for name in ("small_nucleus", "partial_tiles", "compact_decode"):
+                for name in ("small_nucleus", "partial_tiles", "compact_decode", "linear_continuations"):
                     if getattr(args, name):
                         frame[name] = True
                 data = _json(frame) + b"\n"
@@ -373,6 +379,7 @@ def main():
               f"(head_dtype={args.head_dtype}, tensor_prefill={args.tensor_prefill}, "
               f"nvfp4_prefill={args.nvfp4_prefill}, lanes={args.lanes}, fork_cache={fork_cache}, "
               f"partial_tiles={args.partial_tiles}, compact_decode={args.compact_decode}, "
+              f"linear_continuations={args.linear_continuations}, "
               f"small_nucleus={args.small_nucleus}, ink_8859_1={args.ink_8859_1})",
               flush=True)
         try:

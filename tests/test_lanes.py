@@ -35,6 +35,45 @@ class LaneTests(unittest.TestCase):
                     Decoder("unused", 2048, block_prefill=True, prefill_window=wide,
                             nvfp4_prefill=nvfp4, mma_attention=mma, partial_tiles=partial)
 
+    def test_linear_continuation_options_before_open(self):
+        for window, partial, linear in ((None, False, True), (2048, False, True),
+                                        (128, True, True), (256, True, 1)):
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, "linear continuations"):
+                Decoder("unused", 2048, block_prefill=True, prefill_window=window,
+                        nvfp4_prefill=bool(window), mma_attention=True, partial_tiles=partial,
+                        linear_continuations=linear)
+
+    @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in wide continuation check")
+    def test_linear_continuations_after_restore(self):
+        with Decoder(os.environ["TREPANNINK_FOUR_MODEL"], 4096, head_dtype="float32",
+                     block_prefill=True, release_file_cache=True, prefill_window=2048,
+                     mma_attention=True, nvfp4_prefill=True, row_major_experts=True,
+                     compact_decode=True, partial_tiles=True, linear_continuations=True) as d:
+            ids = [(i*457+13) % 31001 for i in range(4096)]
+            cases = [(33, 255), (1023, 256), (1023, 257), (2047, 2048)]
+            expected = []
+            for start, count in cases:
+                d.reset()
+                d._prefill(ids[:start])
+                d._prefill(ids[start:start+count])
+                token, payload = d.step(99)[:2]
+                expected.append((token, sha256(payload).digest()))
+            d.reset()
+            lanes = Lanes(d, 4)
+            for i, (start, count) in enumerate(cases):
+                lanes.prefill(i, ids[:start], i)
+                lanes.checkpoint(i, fork=True)
+                for req in (i, i+10):
+                    if req != i:
+                        lanes.restore(i, req, fork=True)
+                    lanes.prefill(i, ids[start:start+count], req)
+                    lanes.checkpoint(i)
+                    token, payload = lanes.step({i: (99, req, 0, True)})[i]
+                    self.assertEqual((token, sha256(payload).digest()), expected[i])
+                lanes.restore(i, i+20)
+                token, payload = lanes.step({i: (99, i+20, 0, True)})[i]
+                self.assertEqual((token, sha256(payload).digest()), expected[i])
+
     @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in wide tail check")
     def test_partial_tile_device(self):
         # Alternate aligned and partial shapes which used to share a graph

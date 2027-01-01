@@ -183,6 +183,8 @@ class PrecisionTest(unittest.TestCase):
         for i, (options, expected) in enumerate((
                 (wide, {}),
                 ([*wide, "--partial-tiles"], {"partial_tiles": True}),
+                ([*wide, "--partial-tiles", "--linear-continuations"],
+                 {"partial_tiles": True, "linear_continuations": True}),
                 ([*wide, "--lanes", "4", "--partial-tiles", "--compact-decode"],
                  {"partial_tiles": True, "compact_decode": True}))):
             with self.subTest(options=options):
@@ -197,7 +199,7 @@ class PrecisionTest(unittest.TestCase):
                         lambda: server.call_args.args[0].observer(decision()))
                     serve.main()
                 frame = json.loads(path.read_bytes())
-                names = ("partial_tiles", "compact_decode")
+                names = ("partial_tiles", "compact_decode", "linear_continuations")
                 self.assertEqual({k: frame[k] for k in names if k in frame}, expected)
                 for name in names:
                     self.assertIn(f"{name}={name in expected}", stdout.getvalue())

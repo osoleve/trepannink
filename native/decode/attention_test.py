@@ -202,6 +202,7 @@ def exercise(cuda, lib, rng, full):
         error = np.linalg.norm(got - ref) / np.linalg.norm(ref)
         if not error < .01:
             raise AssertionError(f"layer {layer} cap {capacity} fast {rows} at {step}: {name} {error}")
+        return float(error)
 
     for capacity, rows, packing in [(2048, 9, None), (2048, 14, packed), (2048, 16, None),
                                     (2048, 17, None), (2048, 32, packed), (8193, 31, packed),
@@ -243,6 +244,34 @@ def exercise(cuda, lib, rng, full):
             if limited or step == steps[-1]:
                 lib.release()
         print("fast layer", layer, "capacity", capacity, "rows", rows, "within tolerance")
+
+    # Compare the two wide paths directly. Include a short history, the
+    # dispatch boundary, partial stripes, a ring overwritten twice, and
+    # a full layer at the largest supported position.
+    for capacity, step, rows in [(2048, 1, 256), (2048, 1023, 257), (4096, 1031, 511),
+                                 (4096, 1793, 256), (8448, 4077, 2048), (8448, 7903, 545),
+                                 (CAPACITY, CAPACITY-256, 256)]:
+        slots = capacity if full else 1024
+        size = 12288 + slots*4096
+        upload(caches, bits(pair_rng.standard_normal(size // 2, dtype=np.float32)))
+        check(cuda.cudaMemcpy(c.c_void_p(caches.value+size), caches, size, 3))
+        upload(x, bits(pair_rng.standard_normal((3, rows, 2304), dtype=np.float32)))
+        upload(pos, np.arange(step, step + rows, dtype=np.int32))
+        lib.capture_block(layer, capacity, names, addrs, len(w), x, y, caches, pos, scratch,
+                          rows, history, extra, packed, 4, step+rows)
+        lib.replay()
+        lib.release()
+        output = np.empty((2, rows, 2304), np.uint16)
+        check(cuda.cudaMemcpy(c.c_void_p(output.ctypes.data), y, output.nbytes, 2))
+        error = compare_fast("linear output", output)
+        # Projection inputs and order are identical, including the final
+        # raw taps. Require byte equality even for untouched cache slots.
+        for name, ptr, n in [("undo", history, 12288), ("KV and history", caches, size)]:
+            raw = np.empty((2, n), np.uint8)
+            check(cuda.cudaMemcpy(c.c_void_p(raw.ctypes.data), ptr, raw.nbytes, 2))
+            if not np.array_equal(raw[0], raw[1]):
+                raise AssertionError(f"layer {layer} at {step} + {rows}: changed {name}")
+        print("linear layer", layer, "at", step, "rows", rows, "relative L2", error)
     for ptr in buffers:
         check(cuda.cudaFree(ptr))
 
