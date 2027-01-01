@@ -290,6 +290,14 @@ class FourClients(unittest.TestCase):
             self.assertEqual(result["prefilled"], 26)
             self.assertAlmostEqual(result["other_seconds"], 1-18e-9, places=12)
             self.assertNotIn("scheduler", result)
+            feedback = path/"captures/feedback.json"
+            counts = dict(launched=2, committed=1, cancelled=1)
+            feedback.write_text(json.dumps(counts))
+            self.assertEqual(timing(path)["feedback_including_warmup"], counts)
+            feedback.write_text(json.dumps(dict(counts, committed=0)))
+            with self.assertRaisesRegex(ValueError, "unresolved"):
+                timing(path)
+            feedback.unlink()
             log = path/"captures/rounds.json"
             full = [[], [], list(enumerate(range(1, 5)))]
             rounds = [[[], [0], []], full, full, full, [[0], [1], []], full,

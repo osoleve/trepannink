@@ -66,6 +66,15 @@ int ink_four_step(ink_decoder *, ink_lane slots[4]);
 int ink_four_begin(ink_decoder *, ink_lane slots[4]);
 struct ink_sampling_batch;
 int ink_four_sample(ink_decoder *, ink_lane slots[4], struct ink_sampling_batch *);
+/* After ink_four_sample, before peeking, optionally queue one forward
+ * using the sampled tokens. There must be room for another step on all
+ * active lanes. It has no trace or position until a matching call
+ * commits it. Other lane work rolls it back first. Cancel explicitly
+ * when leaving lanes idle. */
+int ink_four_ahead(ink_decoder *);
+int ink_four_cancel(ink_decoder *);
+/* Cumulative speculative forwards launched, committed and rolled back. */
+int ink_four_feedback_counts(const ink_decoder *, uint64_t counts[3]);
 int ink_four_peek(ink_decoder *, ink_lane *slot);
 int ink_four_release(ink_decoder *);
 int ink_lane_snapshot(ink_decoder *, int slot, int save);

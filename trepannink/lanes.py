@@ -67,6 +67,11 @@ class Lanes:
         self.device_sampling = self._borrow and hasattr(lib, "ink_four_sample")
         if self.device_sampling:
             lib.ink_four_sample.argtypes = [ptr, C.POINTER(_Slot), C.POINTER(_Batch)]
+        self.feedback = self.device_sampling and hasattr(lib, "ink_four_ahead")
+        if self.feedback:
+            lib.ink_four_ahead.argtypes = [ptr]
+            lib.ink_four_cancel.argtypes = [ptr]
+            lib.ink_four_feedback_counts.argtypes = [ptr, C.POINTER(C.c_uint64)]
         if self._borrow:
             self._step = lib.ink_four_begin
             lib.ink_four_peek.argtypes = [ptr, C.POINTER(_Slot)]
@@ -191,8 +196,33 @@ class Lanes:
             self._ids[slot].extend(ids)
             self._failed = False
 
-    def step(self, inputs, *, sampling=None):
-        """Map slot -> (token, request, step, predict) to (greedy, bytes) or None."""
+    def feedback_counts(self):
+        """Cumulative forward counts, including any warm-up requests."""
+        with self._lock:
+            self._healthy()
+            counts = (C.c_uint64 * 3)()
+            if self.feedback:
+                d = self._decoder
+                d._check(d.lib.ink_four_feedback_counts(d.handle, counts))
+            return dict(zip(("launched", "committed", "cancelled"), counts))
+
+    def cancel_ahead(self):
+        """Drain and undo any uncommitted forward without changing the logical prefix."""
+        with self._lock:
+            self._healthy()
+            if self.feedback:
+                self._failed = True
+                d = self._decoder
+                d._check(d.lib.ink_four_cancel(d.handle))
+                self._failed = False
+
+    def step(self, inputs, *, sampling=None, advance=None):
+        """Map slot -> (token, request, step, predict) to (greedy, bytes) or None.
+
+        The scheduler may pass a locked sampler batch in physical slot
+        order and a callback deciding whether to queue the next forward
+        after sampling. No new prefix is exposed by that extra launch.
+        """
         with self._lock:
             self._healthy()
             if not isinstance(inputs, dict) or not 1 <= len(inputs) <= self.width:
@@ -215,12 +245,16 @@ class Lanes:
             if sampling is not None and (not self.device_sampling or not isinstance(sampling, _Batch)
                                          or not all(slots[i].record for i in inputs)):
                 raise ValueError("device sampling requires all active slots to predict")
+            if advance is not None and (not callable(advance) or sampling is None or not self.feedback):
+                raise ValueError("feedback requires four-lane device sampling")
             # Once the kernel may have advanced a cache, any failure,
             # including a corrupt trace, invalidates all host histories.
             self._failed = True
             d = self._decoder
             if sampling is not None:
                 d._check(d.lib.ink_four_sample(d.handle, slots, C.byref(sampling)))
+                if advance is not None and advance():
+                    d._check(d.lib.ink_four_ahead(d.handle))
             else:
                 d._check(self._step(d.handle, slots))
             results = {}

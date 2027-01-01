@@ -84,6 +84,7 @@ class Continuous:
         self.slots = {}
         self.closing = False
         self.error = None
+        self._ahead = False
         self.worker = Thread(target=self._run, name="trepannink-decode")
         self.worker.start()
 
@@ -188,27 +189,51 @@ class Continuous:
                 and all(ready[i].sampler is sampler for i in inputs)):
             slots = sorted(inputs)
             draws = [(ready[i].settings, ready[i].rng.random()) for i in slots]
+            self._ahead = False
+
+            def advance():
+                # Readers can drain a previous reply during the forward.
+                # Check their queues after sampling, before trace validation.
+                with self.cv:
+                    self._ahead = not self.closing and all(
+                        not ready[i].out and not ready[i].finished
+                        and ready[i].step+1 < ready[i].steps for i in slots)
+                    return self._ahead
+
+            # A vacant slot could admit a different batch on the next tick.
+            stable = len(slots) == 4 and getattr(self.lanes, "feedback", False) is True
             with sampler._batch(draws) as batch:
-                results = self.lanes.step(inputs, sampling=batch)
+                results = self.lanes.step(inputs, sampling=batch, advance=advance if stable else None)
             return results, {i: (draws[k][1], batch.choices[k].token, batch.choices[k].retained)
                              for k, i in enumerate(slots)}
+        self._ahead = False
         return self.lanes.step(inputs), {}
 
-    def _run(self):
-        try:
-            while True:
-                with self.cv:
-                    if self.closing:
-                        return
+    def _next_round(self):
+        while True:
+            with self.cv:
+                if self._ahead and (self.closing or any(j.finished for j in self.slots.values())):
+                    self._ahead = False
+                elif self.closing:
+                    return None, ()
+                else:
                     self._admit()
                     ready = {i: j for i, j in self.slots.items() if len(j.out) < 2}
                     if not ready:
                         self.cv.wait()
                         continue
-                    if self.on_round is not None:
-                        # Snapshot backpressure under the lock. A reader
-                        # can drain its queue while another lane prefills.
-                        held = tuple(i for i in self.slots if i not in ready)
+                    # A reader can drain its queue while another lane prefills.
+                    held = tuple(i for i in self.slots if i not in ready) if self.on_round else ()
+                    return ready, held
+            # Drain before admission, without blocking unrelated readers.
+            self.lanes.cancel_ahead()
+
+    def _run(self):
+        try:
+            while True:
+                ready, held = self._next_round()
+                if ready is None:
+                    return
                 # Interleave a single prompt block per lane and round. Never
                 # wait for an occupied lane's client to consume its next row.
                 inputs = {}

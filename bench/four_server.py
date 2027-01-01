@@ -131,6 +131,9 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
                     json.dump(lanes.ticks, f)
                 with (folder/"rounds.json").open("x") as f:
                     json.dump(lanes.rounds, f)
+                if lanes.feedback:
+                    with (folder/"feedback.json").open("x") as f:
+                        json.dump(lanes.feedback_counts(), f)
 
 
 def sampler_digest():
