@@ -16,8 +16,13 @@ pairs decoding. There is no round when the whole worker is asleep.
   Finished requests and idle lanes contribute zero.
 * `prefill_rounds_by_width` counts rounds with one through four prefill
   calls. `max_decode_gap_ms` measures the longest interval between two
-  successive verified decode returns for one request, before sampling or
-  HTTP delivery. It excludes time to first token.
+  successive verified decode returns for one request, before HTTP
+  delivery. It includes sampling when the decoder samples on device.
+  It excludes time to first token.
+
+With [device sampling and feedback](four-feedback.md), the capture
+folder also contains `feedback.json`. The counts include warm-ups.
+Each extra forward must either commit or roll back by the end of a run.
 
 For stage timings, use the separate [four-lane profiler](roof/four_decode.py)
 with the release checkpoint and fixed fixture. Set `MODEL`, `FIXTURE` and

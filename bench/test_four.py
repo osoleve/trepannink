@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from bench.four_boundaries import fresh, segments
-from bench.last_note import main
+from bench.last_note import digest, main
 from bench.report_four import (cache_by_branch, compare, compare_builds, compare_live, extra_hits,
                                live_digest, read_run, timing)
 
@@ -19,6 +19,42 @@ RESULTS = Path(__file__).with_name("results")
 
 
 class FourClients(unittest.TestCase):
+    def test_feedback_replays(self):
+        data = json.loads((RESULTS/"four-feedback.json").read_bytes())
+        meta, rows, _ = read_run(RESULTS/"four-nucleus.jsonl")
+        self.assertEqual(data["identical_bytes"], meta["generated"]*814060)
+        receipts = digest([(r["case"], r["call"], r["receipt"]["cached"], r["receipt"]["output"],
+                            r["receipt"]["sha256"]) for r in rows])
+        for name in ("control", "verified", "device", "feedback"):
+            run = data[name]
+            summary, t = run["summary"], run["timing"]
+            self.assertEqual(run["receipts_sha256"], receipts)
+            for key in ("fixture", "calls", "generated", "cached", "prompt"):
+                self.assertEqual(summary[key], meta[key])
+            self.assertEqual(run["audit"]["resampled"], meta["generated"])
+            self.assertEqual(run["audit"]["verified_bytes"], data["identical_bytes"])
+            self.assertAlmostEqual(summary["seconds"], t["prefill_seconds"]+t["other_seconds"]
+                                   +sum(t["seconds_by_width"]))
+            self.assertEqual(sum(n*w for w, n in enumerate(t["steps_by_width"], 1)), meta["generated"])
+            if name != "control":
+                same = run["vs_control"]["same_prefix_length"]
+                for key in ("same_trace", "same_output", "requests"):
+                    self.assertEqual(same[key], meta["calls"])
+        counts = data["feedback"]["timing"]["feedback_including_warmup"]
+        self.assertGreater(counts["committed"], 0)
+        self.assertEqual(counts["committed"]+counts["cancelled"], counts["launched"])
+        study = data["paired"]
+        for key, field in (("fixture", "fixture"), ("decoder", "build"), ("sampler", "sampler")):
+            self.assertEqual(study[key], data["feedback"]["summary"][field])
+        modes = {"original", "verified", "device", "feedback"}
+        for row in study["windows"]:
+            self.assertEqual(set(row["order"]), modes)
+            self.assertEqual(set(row["elapsed_ns"]), modes)
+            self.assertGreater(min(row["elapsed_ns"].values()), 0)
+        for k in range(4):
+            positions = [row["order"][k] for row in study["windows"]]
+            self.assertEqual([positions.count(mode) for mode in modes], [3]*4)
+
     def test_nucleus_replay(self):
         from bench.roof.nucleus_report import summary
         report = summary()

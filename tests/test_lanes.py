@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock
 
 from trepannink.engine import ROW_BYTES, VOCAB
-from trepannink.lanes import Lanes
+from trepannink.lanes import Lanes, _Slot
 from trepannink.native import Decoder
 
 
@@ -174,7 +174,7 @@ class LaneTests(unittest.TestCase):
         ring = C.c_uint32()
 
         def peek(handle, ref):
-            slot = ref._obj
+            slot = C.cast(ref, C.POINTER(_Slot)).contents
             ring.value = slot.token
             slot.record = C.addressof(ring)
             slot.selected = slot.token + 1
@@ -190,6 +190,12 @@ class LaneTests(unittest.TestCase):
         self.assertIs(type(result[1][1]), bytes)
         self.assertEqual(d.lib.ink_four_release.call_count, 3)
         self.assertEqual(ring.value, 99)
+        d._verified.side_effect = RuntimeError("corrupt trace")
+        with self.assertRaisesRegex(RuntimeError, "corrupt trace"):
+            lanes.step({2: (9, 9, 1, True)})
+        self.assertEqual(d.lib.ink_four_release.call_count, 4)
+        with self.assertRaisesRegex(RuntimeError, "failed"):
+            lanes.prefix(1)
 
     @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in four-lane CUDA test")
     def test_four_device(self):

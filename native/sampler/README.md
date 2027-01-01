@@ -30,6 +30,22 @@ build, device, scores, settings and uniform. Parallel sums and CUDA exp
 can differ from serial NumPy arithmetic near decision boundaries, including
 where tiny tail probabilities round away.
 
+### Four-lane decode
+
+Rebuild both `native/decode` and `native/sampler` for on-device sampling
+through `Continuous`. A shared `GpuSampler` reads the decoder's logits
+on its stream. Each row has its own temperature, top-p and uniform.
+The optional short list batches rows along the second grid dimension
+and reads back the decisions together. Misses share the sort workspace
+in stream order and need one final readback for the batch. Greedy
+rows use the head's winner. Returned score indices and retained counts
+use the same convention as a direct call.
+
+Older libraries and distinct per-job samplers can still use the host
+path. The public sampler always checks the supplied array and uniform.
+The scheduler skips the second finite check for traces already verified
+by the decoder. Custom samplers still receive the immutable scores.
+
 ## Optional short list
 
 Use `GpuSampler(small_nucleus=True)` to try the short list before paying
