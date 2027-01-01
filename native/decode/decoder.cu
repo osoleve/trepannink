@@ -585,10 +585,13 @@ struct ink_decoder {
                 ink_attention(weights,layer,used(first),used(first+1),used(first+2),x(first+3),
                               postcache+Post,cap,&in->position,scratch,st);
             tick();
-            ink_mid(weights,layer,blocks,used(before),used(first+3),postcache,x(first+4),residual,st);
+            // The first loop pass has no previous endpoints to gate in.
+            ink_mid(weights,layer,blocks,used(before),used(first+3),postcache,x(first+4),residual,st,
+                    1,nullptr,nullptr,repeat);
             if(pair) {
                 if(undo_pair) copy(save,postcache,History);
-                ink_mid(weights,layer,blocks2,y(before),y(first+3),other,y(first+4),residual2,st);
+                ink_mid(weights,layer,blocks2,y(before),y(first+3),other,y(first+4),residual2,st,
+                        1,nullptr,nullptr,repeat);
             }
             tick();
             if(pair)

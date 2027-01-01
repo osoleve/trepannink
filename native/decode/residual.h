@@ -24,6 +24,8 @@ void ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, v
              void* extra = nullptr);
 // For multi-row calls, before_last optionally receives the three BF16
 // history rows of this convolution just before the final position.
+// Pass active=false when pre had no previous endpoints, to skip the MLP
+// gate launches. They would exit without writing anything.
 // Optional independent, non-consecutive token rows. One history per row.
 struct InkHistories { void* cache[4]{}; };
 void ink_mid(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* attention,
