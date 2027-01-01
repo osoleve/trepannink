@@ -269,3 +269,43 @@ class ServiceGuardTest(unittest.TestCase):
         self.assertEqual(exit_info.exception.code, 2)
         self.assertIn("release checkpoint", stderr.getvalue())
         decoder.assert_not_called()
+
+    def _main(self, *flags):
+        """Parsed options reach a decoder stub. No checkpoint or socket is opened."""
+        class Opened(Exception):
+            pass
+        stderr = StringIO()
+        with (patch.object(sys, "argv", ["serve", "synthetic-model", *flags]),
+              patch.dict(sys.modules, tokenizers=Mock()),
+              patch.object(serve, "_digest", return_value=serve.RELEASE),
+              patch.object(serve, "Decoder", side_effect=Opened) as decoder, redirect_stderr(stderr)):
+            try:
+                serve.main()
+            except Opened:
+                return decoder.call_args.kwargs, ""
+            except SystemExit as exc:
+                self.assertEqual(exc.code, 2)
+                decoder.assert_not_called()
+                return None, stderr.getvalue()
+        self.fail("server started without a decoder")
+
+    def test_speed_options_reach_decoder(self):
+        wide = ("--tensor-prefill", "--nvfp4-prefill")
+        for flags, partial, compact in (((), False, False), (wide, False, False),
+                                        ((*wide, "--partial-tiles"), True, False),
+                                        ((*wide, "--lanes", "4"), False, False),
+                                        ((*wide, "--lanes", "4", "--partial-tiles", "--compact-decode"), True, True)):
+            with self.subTest(flags=flags):
+                options, _ = self._main(*flags)
+                self.assertEqual((options["partial_tiles"], options["compact_decode"]), (partial, compact))
+
+    def test_speed_option_requirements(self):
+        wide = ("--tensor-prefill", "--nvfp4-prefill")
+        for flags in (("--partial-tiles",), ("--tensor-prefill", "--partial-tiles"),
+                      ("--lanes", "4", "--compact-decode"), (*wide, "--compact-decode"),
+                      (*wide, "--lanes", "2", "--compact-decode"),
+                      (*wide, "--lanes", "4", "--capacity", "16385", "--compact-decode")):
+            with self.subTest(flags=flags):
+                options, error = self._main(*flags)
+                self.assertIsNone(options)
+                self.assertIn(f"{flags[-1]} requires", error)
