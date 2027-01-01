@@ -10,6 +10,7 @@ import numpy as np
 
 from .chat import STOP_IDS, _USER
 from .engine import Record, VOCAB, WIDTH
+from .gpu_sampling import GpuSampler
 from .native import select
 
 
@@ -36,14 +37,20 @@ class _Job:
         self.prefix = hashlib.sha256(struct.pack(f"<{len(self.ids)}I", *self.ids))
         self.token = self.ids[-1]
 
-    def accept(self, result):
+    def accept(self, result, draw=None):
         token, payload = result
-        u, retained = self.rng.random(), 1
-        if self.settings.temperature:
+        if draw is None:
+            u, retained = self.rng.random(), 1
+        else:
+            u, token, retained = draw
+        if draw is None and self.settings.temperature:
             scores = np.frombuffer(payload, "<f4", offset=3*WIDTH*2)
-            token, retained = (self.sampler or select)(scores, u, self.settings)
-            if self.output_map:
-                token = self.output_map.token(token)
+            sample = self.sampler or select
+            if type(sample) is GpuSampler:
+                sample = sample._sample_verified
+            token, retained = sample(scores, u, self.settings)
+        if self.output_map and (draw is not None or self.settings.temperature):
+            token = self.output_map.token(token)
         record = Record(self.request, self.step, len(self.ids)+self.step-1,
                         self.prefix.hexdigest(), self.settings, self.seed, u,
                         token, payload, retained, "none", "cuda", self.output_map)
@@ -77,6 +84,7 @@ class Continuous:
         self.slots = {}
         self.closing = False
         self.error = None
+        self._ahead = False
         self.worker = Thread(target=self._run, name="trepannink-decode")
         self.worker.start()
 
@@ -173,21 +181,69 @@ class Continuous:
             self.salts[i] = j.salt
             self.slots[i] = j
 
-    def _run(self):
-        try:
-            while True:
+    def _decode(self, inputs, ready):
+        # Compact in native slot order even when the scheduler reused a gap.
+        sampler = ready[next(iter(inputs))].sampler
+        if (type(sampler) is GpuSampler and sampler._lanes and sampler._handle
+                and getattr(self.lanes, "device_sampling", False) is True
+                and all(ready[i].sampler is sampler for i in inputs)):
+            slots = sorted(inputs)
+            draws = [(ready[i].settings, ready[i].rng.random()) for i in slots]
+            self._ahead = False
+
+            def advance():
+                # Sampling has completed. Any known stop changes the next
+                # batch, so skip the whole speculative forward.
+                for k, i in enumerate(slots):
+                    if ready[i].ignore_eos:
+                        continue
+                    token = batch.choices[k].token
+                    if self.output_map is not None:
+                        token = self.output_map.token(token)
+                    if token in STOP_IDS:
+                        return False
+                # Readers can drain a previous reply during the forward.
+                # Check their queues after sampling, before trace validation.
                 with self.cv:
-                    if self.closing:
-                        return
+                    self._ahead = not self.closing and all(
+                        not ready[i].out and not ready[i].finished
+                        and ready[i].step+1 < ready[i].steps for i in slots)
+                    return self._ahead
+
+            # A vacant slot could admit a different batch on the next tick.
+            stable = len(slots) == 4 and getattr(self.lanes, "feedback", False) is True
+            with sampler._batch(draws) as batch:
+                results = self.lanes.step(inputs, sampling=batch, advance=advance if stable else None)
+            return results, {i: (draws[k][1], batch.choices[k].token, batch.choices[k].retained)
+                             for k, i in enumerate(slots)}
+        self._ahead = False
+        return self.lanes.step(inputs), {}
+
+    def _next_round(self):
+        while True:
+            with self.cv:
+                if self._ahead and (self.closing or any(j.finished for j in self.slots.values())):
+                    self._ahead = False
+                elif self.closing:
+                    return None, ()
+                else:
                     self._admit()
                     ready = {i: j for i, j in self.slots.items() if len(j.out) < 2}
                     if not ready:
                         self.cv.wait()
                         continue
-                    if self.on_round is not None:
-                        # Snapshot backpressure under the lock. A reader
-                        # can drain its queue while another lane prefills.
-                        held = tuple(i for i in self.slots if i not in ready)
+                    # A reader can drain its queue while another lane prefills.
+                    held = tuple(i for i in self.slots if i not in ready) if self.on_round else ()
+                    return ready, held
+            # Drain before admission, without blocking unrelated readers.
+            self.lanes.cancel_ahead()
+
+    def _run(self):
+        try:
+            while True:
+                ready, held = self._next_round()
+                if ready is None:
+                    return
                 # Interleave a single prompt block per lane and round. Never
                 # wait for an occupied lane's client to consume its next row.
                 inputs = {}
@@ -207,14 +263,14 @@ class Continuous:
                     self.on_round(held, tuple(i for i in ready if i not in inputs),
                                   tuple((i, ready[i].request) for i in inputs))
                 if inputs:
-                    results = self.lanes.step(inputs)
+                    results, draws = self._decode(inputs, ready)
                     for i in inputs:
                         j = ready[i]
-                        # Native work and verification are batch-wide. Once
-                        # verified, sampling only advances this job's state.
+                        # Publish only after the entire batch was verified.
+                        # A custom sampler can still fail for just one job.
                         result = results[i]
                         try:
-                            row = j.accept(result)
+                            row = j.accept(result, draws.get(i))
                         except Exception as exc:
                             with self.cv:
                                 j.error = exc.with_traceback(None)

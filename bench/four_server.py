@@ -34,9 +34,9 @@ class TimedLanes:
     def __getattr__(self, name):
         return getattr(self.lanes, name)
 
-    def step(self, inputs):
+    def step(self, inputs, **kwargs):
         start = clock()
-        result = self.lanes.step(inputs)
+        result = self.lanes.step(inputs, **kwargs)
         self.ticks.append(("step", len(inputs), start, clock()))
         return result
 
@@ -131,6 +131,9 @@ def candidate(model, folder, capacity=8448, *, row_major=True, fork_cache=True, 
                     json.dump(lanes.ticks, f)
                 with (folder/"rounds.json").open("x") as f:
                     json.dump(lanes.rounds, f)
+                if lanes.feedback:
+                    with (folder/"feedback.json").open("x") as f:
+                        json.dump(lanes.feedback_counts(), f)
 
 
 def sampler_digest():

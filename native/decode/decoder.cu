@@ -5,6 +5,7 @@
 #include "residual.h"
 #include "../head/inkhead.h"
 #include "../inktrace.h"
+#include "../sampler/lanes.h"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <array>
@@ -68,6 +69,48 @@ struct CacheLayout {
     size_t offset[48];
     int rows[48];
 };
+
+// A speculative forward changes the histories of all visits and may
+// replace one live sliding KV row plus its compact key tags. Full KV is
+// append-only. Its uncommitted suffix lies beyond the logical position.
+constexpr size_t KVRowBytes=KVHistory/6, UndoStride=Saved+2*KVRowBytes+16;
+struct LaneState { Byte *cache[4]; int pos[4]; };
+
+template<bool Restore>
+__global__ void lane_undo(CacheLayout layout, LaneState lanes, Byte *storage, int mask, bool compact) {
+    int slot=blockIdx.z, visit=blockIdx.y;
+    if(!(mask & (1<<slot))) return;
+    auto base=lanes.cache[slot]+layout.offset[visit];
+    auto saved=storage+(slot*48+visit)*UndoStride;
+    int rows=layout.rows[visit], pos=lanes.pos[slot];
+    bool wrap=pos>=rows;
+    int row=pos%rows;
+    size_t i=(blockIdx.x*blockDim.x+threadIdx.x)*16;
+    if(i==0 && wrap && compact) {
+        static_assert(ink_keys::Heads==sizeof(uint64_t));
+        auto tags=ink_keys::tags(reinterpret_cast<ink_keys::B*>(base+Post),rows);
+        auto tag=reinterpret_cast<uint64_t*>(tags)+row;
+        auto backup=reinterpret_cast<uint64_t*>(saved+Saved+2*KVRowBytes);
+        if constexpr (Restore) *tag=*backup;
+        else *backup=*tag;
+    }
+    if(i>=Saved+(wrap ? 2*KVRowBytes : 0)) return;
+    size_t offset=i;
+    if(i>=2*History) offset+=Post-2*History;
+    if(i>=Saved) offset+=(row+(i>=Saved+KVRowBytes ? rows-1 : 0))*KVRowBytes;
+    auto data=reinterpret_cast<uint4*>(base+offset);
+    auto backup=reinterpret_cast<uint4*>(saved+i);
+    if constexpr (Restore) *data=*backup;
+    else *backup=*data;
+}
+
+__global__ void lane_feedback(int *tokens, int n, const ink_choice *choices, const uint32_t *ids) {
+    int i=threadIdx.x;
+    int index=choices[i].token;
+    if constexpr (V==INK_HEAD_INPUT_VOCAB) tokens[i]=index;
+    else tokens[i]=int(ids[index]);
+    ++tokens[n+i];
+}
 
 __global__ void transfer_cache(CacheLayout layout, Byte *dst, const Byte *src,
                                const Byte *before_last, int length, int compact=0) {
@@ -157,6 +200,10 @@ struct ink_decoder {
     Byte* exceptions=nullptr;
     size_t head_bytes=0;
     Memory more_cache[2], lane_prefix[2][4], batch_output;
+    Memory lane_backup;
+    int ahead=0, sampled=0;
+    uint64_t launches=0, reused=0, cancelled=0;
+    ink_lane expected[4]{};
     std::vector<uint32_t> output_ids;
     Memory device_ids;
     // Bind the output map before loading, packing or capturing any graphs.
@@ -438,6 +485,7 @@ struct ink_decoder {
 
     void reset_lane(int slot) {
         require(!failed && slot>=0 && slot<lanes, "invalid lane reset");
+        cancel_ahead();
         transfer(lane_cache(slot));
         gpu(cudaStreamSynchronize(st));
         encoded[slot]=false;
@@ -446,6 +494,7 @@ struct ink_decoder {
 
     void lane_snapshot(int slot,bool save,int bank=0) {
         require(!failed && slot>=0 && slot<lanes, "invalid snapshot slot");
+        cancel_ahead();
         auto& saved_cache=lane_prefix[bank][slot];
         auto& length=lane_saved[bank][slot];
         if(save) {
@@ -653,18 +702,24 @@ struct ink_decoder {
         ++submitted;
     }
 
-    void receive(uint64_t request, uint64_t step, void *record, uint32_t *chosen) {
+    const void *peek(uint64_t request, uint64_t step, uint32_t *chosen) {
         ink_view got{};
         ring_ok(ink_peek(ring,&got));
-        const bool valid=got.sequence==consumed && got.request_id==request && got.step==step
-                && got.mask==INK_ALL && got.bytes==Payload && got.vocab==V && got.sampled_id<V;
-        if(valid) {
-            std::memcpy(record,got.payload,Payload);
-            *chosen=output_ids.empty() ? got.sampled_id : output_ids[got.sampled_id];
-        }
-        ring_ok(ink_release(ring,got.sequence));
+        require(got.sequence==consumed && got.request_id==request && got.step==step
+                && got.mask==INK_ALL && got.bytes==Payload && got.vocab==V && got.sampled_id<V,
+                "misattributed trace");
+        *chosen=output_ids.empty() ? got.sampled_id : output_ids[got.sampled_id];
+        return got.payload;
+    }
+
+    void release() {
+        ring_ok(ink_release(ring,consumed));
         ++consumed;
-        require(valid,"misattributed trace");
+    }
+
+    void receive(uint64_t request, uint64_t step, void *record, uint32_t *chosen) {
+        std::memcpy(record,peek(request,step,chosen),Payload);
+        release();
     }
 
     void discard() {
@@ -833,29 +888,103 @@ struct ink_decoder {
         gpu(cudaGetLastError());
     }
 
-    // Compact only active lanes. The mask is part of the graph key, while
-    // tokens and absolute positions are supplied on every replay.
-    void four_step(ink_lane *slots) {
-        require(lanes==4 && slots && !failed && submitted==consumed,"four lanes unavailable");
-        int mask=0, n=0;
+    // The extra 256 bytes after the endpoints, final rows and logits.
+    ink_choice *choices() {
+        return reinterpret_cast<ink_choice*>(batch_output.p+4*Payload+4*Row);
+    }
+
+    template<bool Restore>
+    void preserve_lanes(int mask) {
+        LaneState state{};
         for(int i=0;i<4;++i) {
-            auto& item=slots[i];
-            if(item.token==-1 && !item.record) continue;
-            require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap,"invalid lane input");
-            for(int j=0;j<i;++j) require(!item.record || item.record!=slots[j].record,"aliased outputs");
-            mask |= 1<<i;
-            lane_input[n++]=item.token;
+            state.cache[i]=lane_cache(i);
+            state.pos[i]=lane_pos[i];
         }
-        require(n>0,"empty batch");
-        if (compact)
-            for (int i=0;i<4;i++) if (mask & (1<<i)) key_format(i,true);
-        for(int i=0,j=n;i<4;++i) if(mask & (1<<i)) lane_input[j++]=lane_pos[i];
-        gpu(cudaMemcpyAsync(prompt.p,lane_input,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
+        constexpr int blocks=(UndoStride+4095)/4096;
+        lane_undo<Restore><<<dim3(blocks,48,4),256,0,st>>>(layout,state,lane_backup.p,mask,compact);
+        gpu(cudaGetLastError());
+    }
+
+    void cancel_ahead() {
+        if(!ahead) return;
+        preserve_lanes<true>(ahead);
+        gpu(cudaStreamSynchronize(st));
+        ahead=0;
+        ++cancelled;
+    }
+
+    void launch_lanes(int mask,int n) {
         auto launch=[&] { prompt_forward(cache.p,n,false,mask); };
         int g=LaneGraph+mask;
         if(graphs[0] && !graphs[g]) capture(g,launch);
         if(graphs[g]) gpu(cudaGraphLaunch(graphs[g],st));
         else launch();
+    }
+
+    // Only the forward runs ahead. Its endpoints stay on device until
+    // the scheduler confirms this exact batch. The ring therefore never
+    // holds more than four records, including across a cancellation.
+    void expect_next(int mask,const ink_lane *slots,const ink_sampling_batch &batch) {
+        sampled=0;
+        for(int i=0,j=0;i<4;++i) if(mask & (1<<i)) {
+            if(lane_pos[i]>=cap || slots[i].step==UINT64_MAX) return;
+            int index=batch.choices[j++].token;
+            auto& next=expected[i];
+            next.token=output_ids.empty() ? index : int(output_ids[index]);
+            next.request=slots[i].request;
+            next.step=slots[i].step+1;
+        }
+        sampled=mask;
+    }
+
+    void start_ahead() {
+        require(sampled && !ahead && !failed && submitted!=consumed,"no fresh lane decisions");
+        int mask=sampled, n=__builtin_popcount(mask);
+        sampled=0;
+        if(!lane_backup.p) lane_backup.reserve(4*48*UndoStride);
+        preserve_lanes<false>(mask);
+        lane_feedback<<<1,n,0,st>>>(reinterpret_cast<int*>(prompt.p),n,choices(),
+                                   reinterpret_cast<uint32_t*>(device_ids.p));
+        gpu(cudaGetLastError());
+        launch_lanes(mask,n);
+        ahead=mask;
+        ++launches;
+    }
+
+    // Compact only active lanes. The mask is part of the graph key, while
+    // tokens and absolute positions are supplied on every replay.
+    void four_step(ink_lane *slots, bool borrow=false, ink_sampling_batch *batch=nullptr) {
+        require(lanes==4 && slots && !failed && submitted==consumed,"four lanes unavailable");
+        sampled=0;
+        int mask=0, n=0;
+        for(int i=0;i<4;++i) {
+            auto& item=slots[i];
+            if(item.token==-1 && !item.record) continue;
+            require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap,"invalid lane input");
+            require(!batch || item.record,"sampling requires a prediction for every active lane");
+            if(!borrow)
+                for(int j=0;j<i;++j) require(!item.record || item.record!=slots[j].record,"aliased outputs");
+            mask |= 1<<i;
+            lane_input[n++]=item.token;
+        }
+        require(n>0,"empty batch");
+        bool reuse=ahead==mask;
+        for(int i=0;reuse && i<4;++i) if(mask & (1<<i)) {
+            auto& item=slots[i];
+            reuse=item.record && item.token==expected[i].token && item.request==expected[i].request &&
+                  item.step==expected[i].step;
+        }
+        if(reuse) {
+            ahead=0;
+            ++reused;
+        } else {
+            cancel_ahead();
+            if (compact)
+                for (int i=0;i<4;i++) if (mask & (1<<i)) key_format(i,true);
+            for(int i=0,j=n;i<4;++i) if(mask & (1<<i)) lane_input[j++]=lane_pos[i];
+            gpu(cudaMemcpyAsync(prompt.p,lane_input,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
+            launch_lanes(mask,n);
+        }
         auto logits=reinterpret_cast<float*>(batch_output.p+16*Row);
         for(int i=0,j=0;i<4;++i) if(mask & (1<<i)) {
             auto& item=slots[i];
@@ -867,12 +996,23 @@ struct ink_decoder {
             }
             ++j;
         }
-        gpu(cudaStreamSynchronize(st));
+        if(batch) {
+            // The sampler reads the head output in stream order and returns
+            // after the compact decisions (and earlier traces) are ready.
+            if(auto error=batch->sample(batch,st,n,V,logits,id,choices()))
+                throw std::runtime_error(error);
+            for(int j=0;j<n;++j) {
+                auto choice=batch->choices[j];
+                require(unsigned(choice.token)<V && choice.retained>0 && choice.retained<=int(V),
+                        "invalid sampled choice");
+            }
+        } else gpu(cudaStreamSynchronize(st));
         for(int i=0;i<4;++i) if(mask & (1<<i)) {
             auto& item=slots[i];
-            if(item.record) receive(item.request,item.step,item.record,&item.selected);
+            if(!borrow && item.record) receive(item.request,item.step,item.record,&item.selected);
             ++lane_pos[i];
         }
+        if(batch) expect_next(mask,slots,*batch);
     }
 
     // Always compute the last row's final norm. Both ordinary prefill and
@@ -954,7 +1094,10 @@ struct ink_decoder {
         int& position=lanes ? lane_pos[slot] : pos;
         require(ids && count>0 && count<=cap-position,"invalid prompt length");
         for(int i=0;i<count;++i) require(ids[i]>=0 && ids[i]<int(INK_HEAD_INPUT_VOCAB),"invalid prompt token");
-        if (slot>=0) key_format(slot,false);
+        if (slot>=0) {
+            cancel_ahead();
+            key_format(slot,false);
+        }
         while(count>=3) {
             int n=std::min(count,InkPromptRows);
             if(mma_experts && count>=InkPromptRows)
@@ -1119,6 +1262,52 @@ extern "C" int ink_four_enable(ink_decoder *d) {
 }
 extern "C" int ink_four_step(ink_decoder *d,ink_lane slots[4]) {
     try { require(d,"null decoder"); d->four_step(slots); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_begin(ink_decoder *d,ink_lane slots[4]) {
+    try { require(d,"null decoder"); d->four_step(slots,true); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_sample(ink_decoder *d,ink_lane slots[4],ink_sampling_batch *batch) {
+    try {
+        require(d && batch && batch->sample,"missing lane sampler");
+        d->four_step(slots,true,batch);
+        return 0;
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_ahead(ink_decoder *d) {
+    try {
+        require(d && d->lanes==4,"lanes unavailable");
+        d->start_ahead();
+        return 0;
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_cancel(ink_decoder *d) {
+    try {
+        require(d && d->lanes==4 && !d->failed && d->submitted==d->consumed,"invalid lane cancellation");
+        d->cancel_ahead();
+        return 0;
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_feedback_counts(const ink_decoder *d,uint64_t counts[3]) {
+    if(!d || !counts || d->failed || d->lanes!=4) {
+        failure="invalid lane counters";
+        return -1;
+    }
+    counts[0]=d->launches;
+    counts[1]=d->reused;
+    counts[2]=d->cancelled;
+    return 0;
+}
+extern "C" int ink_four_peek(ink_decoder *d,ink_lane *slot) {
+    try {
+        require(d && d->lanes==4 && !d->failed && slot,"invalid four-lane read");
+        slot->record=const_cast<void*>(d->peek(slot->request,slot->step,&slot->selected));
+        return 0;
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_release(ink_decoder *d) {
+    try { require(d && d->lanes==4 && !d->failed,"invalid four-lane release"); d->release(); return 0; }
     catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
 extern "C" int ink_lane_snapshot(ink_decoder *d,int slot,int save) {

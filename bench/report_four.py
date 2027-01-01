@@ -226,6 +226,14 @@ def timing(path):
     rounds = folder/"rounds.json"
     if rounds.is_file():
         result["scheduler"] = scheduler_stats(json.loads(rounds.read_bytes()), ticks)
+    feedback = folder/"feedback.json"
+    if feedback.is_file():
+        counts = json.loads(feedback.read_bytes())
+        check(set(counts) == {"launched", "committed", "cancelled"}
+              and all(type(x) is int and x >= 0 for x in counts.values())
+              and counts["launched"] == counts["committed"] + counts["cancelled"],
+              "unresolved lane feedback")
+        result["feedback_including_warmup"] = counts
     return result
 
 

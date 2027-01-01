@@ -25,6 +25,7 @@ import ctypes as C
 from threading import Lock
 
 from .engine import VOCAB
+from .gpu_sampling import _Batch
 
 
 class _Slot(C.Structure):
@@ -52,7 +53,6 @@ class Lanes:
         self._decoder = decoder
         self._lock = Lock()
         self._failed = False
-        self._buffers = [C.create_string_buffer(decoder.row_bytes) for _ in range(width)]
         self._ids = [[] for _ in range(width)]
         self._saved = [[()] * width for _ in range(2)]
         self._owner = [None] * width
@@ -63,6 +63,21 @@ class Lanes:
             raise RuntimeError("Rebuild native/decode for four lanes with fork checkpoints")
         enable = lib.ink_four_enable if width == 4 else lib.ink_lanes_enable
         self._step = lib.ink_four_step if width == 4 else lib.ink_lanes_step
+        self._borrow = width == 4 and hasattr(lib, "ink_four_begin")
+        self.device_sampling = self._borrow and hasattr(lib, "ink_four_sample")
+        if self.device_sampling:
+            lib.ink_four_sample.argtypes = [ptr, C.POINTER(_Slot), C.POINTER(_Batch)]
+        self.feedback = self.device_sampling and hasattr(lib, "ink_four_ahead")
+        if self.feedback:
+            lib.ink_four_ahead.argtypes = [ptr]
+            lib.ink_four_cancel.argtypes = [ptr]
+            lib.ink_four_feedback_counts.argtypes = [ptr, C.POINTER(C.c_uint64)]
+        if self._borrow:
+            self._step = lib.ink_four_begin
+            lib.ink_four_peek.argtypes = [ptr, C.POINTER(_Slot)]
+            lib.ink_four_release.argtypes = [ptr]
+        else:
+            self._buffers = [C.create_string_buffer(decoder.row_bytes) for _ in range(width)]
         enable.argtypes = [ptr]
         if hasattr(lib, "ink_lane_snapshot"):
             lib.ink_lane_snapshot.argtypes = [ptr, C.c_int, C.c_int]
@@ -181,8 +196,33 @@ class Lanes:
             self._ids[slot].extend(ids)
             self._failed = False
 
-    def step(self, inputs):
-        """Map slot -> (token, request, step, predict) to (greedy, bytes) or None."""
+    def feedback_counts(self):
+        """Cumulative forward counts, including any warm-up requests."""
+        with self._lock:
+            self._healthy()
+            counts = (C.c_uint64 * 3)()
+            if self.feedback:
+                d = self._decoder
+                d._check(d.lib.ink_four_feedback_counts(d.handle, counts))
+            return dict(zip(("launched", "committed", "cancelled"), counts))
+
+    def cancel_ahead(self):
+        """Drain and undo any uncommitted forward without changing the logical prefix."""
+        with self._lock:
+            self._healthy()
+            if self.feedback:
+                self._failed = True
+                d = self._decoder
+                d._check(d.lib.ink_four_cancel(d.handle))
+                self._failed = False
+
+    def step(self, inputs, *, sampling=None, advance=None):
+        """Map slot -> (token, request, step, predict) to (greedy, bytes) or None.
+
+        The scheduler may pass a locked sampler batch in physical slot
+        order and a callback deciding whether to queue the next forward
+        after sampling. No new prefix is exposed by that extra launch.
+        """
         with self._lock:
             self._healthy()
             if not isinstance(inputs, dict) or not 1 <= len(inputs) <= self.width:
@@ -196,21 +236,41 @@ class Lanes:
                     raise ValueError("expected a boolean prediction flag")
                 if predict and self._next[slot] not in (None, step):
                     raise ValueError("nonconsecutive prediction step")
-                output = C.addressof(self._buffers[slot]) if predict else None
+                output = None
+                if predict:
+                    output = C.addressof(slots) if self._borrow else C.addressof(self._buffers[slot])
                 slots[slot] = _Slot(token, 0, request, step, output)
             if len({slots[i].request for i in inputs}) != len(inputs):
                 raise ValueError("duplicate lane request")
+            if sampling is not None and (not self.device_sampling or not isinstance(sampling, _Batch)
+                                         or not all(slots[i].record for i in inputs)):
+                raise ValueError("device sampling requires all active slots to predict")
+            if advance is not None and (not callable(advance) or sampling is None or not self.feedback):
+                raise ValueError("feedback requires four-lane device sampling")
             # Once the kernel may have advanced a cache, any failure,
             # including a corrupt trace, invalidates all host histories.
             self._failed = True
             d = self._decoder
-            d._check(self._step(d.handle, slots))
+            if sampling is not None:
+                d._check(d.lib.ink_four_sample(d.handle, slots, C.byref(sampling)))
+                if advance is not None and advance():
+                    d._check(d.lib.ink_four_ahead(d.handle))
+            else:
+                d._check(self._step(d.handle, slots))
             results = {}
             for slot, item in enumerate(slots):
                 if item.token == -1:
                     continue
                 if item.record:
-                    payload = d._verified(item.selected, self._buffers[slot].raw)
+                    if self._borrow:
+                        d._check(d.lib.ink_four_peek(d.handle, C.byref(item)))
+                        try:
+                            payload = C.string_at(item.record, d.row_bytes)
+                        finally:
+                            d._check(d.lib.ink_four_release(d.handle))
+                    else:
+                        payload = self._buffers[slot].raw
+                    payload = d._verified(item.selected, payload)
                     results[slot] = (item.selected, payload)
                     self._next[slot] = item.step + 1
                 else:
