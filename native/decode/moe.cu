@@ -846,7 +846,14 @@ static void launch_moe(const std::unordered_map<std::string, void*>& weights, in
         auto block = static_cast<Block*>(scratch);
         if (!n || n > InkPromptRows) throw std::invalid_argument("invalid expert batch");
         const dim3 more(H/(HotWarps*16), n);
-        router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
+        // Compact lane batches have no inactive rows. Keep the same
+        // per-input FMA order and the two warp reductions as router.
+        switch(n) {
+            case 2: route_rows<2,8><<<E/8,256,0,stream>>>(input,gate,s); break;
+            case 3: route_rows<3,8><<<E/8,256,0,stream>>>(input,gate,s); break;
+            case 4: route_rows<4,8><<<E/8,256,0,stream>>>(input,gate,s); break;
+            default: router<false,true><<<dim3(E,n), 256, 0, stream>>>(input, nullptr, gate, s);
+        }
         select_experts<false><<<1, 32*n, 0, stream>>>(s, bias, a, b);
         group_slots<<<1, K*n, 0, stream>>>(block, nv4, adaptive);
         launch_groups<true>(a,input,block,n,adaptive,nv4,packed,stream);
