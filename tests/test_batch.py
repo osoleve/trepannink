@@ -5,6 +5,7 @@ import struct
 from threading import Barrier, Event
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from trepannink.batch import Continuous
 from trepannink.sampling import Settings
@@ -105,6 +106,22 @@ class SchedulerTest(unittest.TestCase):
                 out = list(request(s, req, sibling, 2))
                 self.assertEqual(s.cached_tokens, len(parent)-1)
                 self.assertEqual(out[0].token, sum(sibling) % 1000)
+
+        # An exact retry restores the snapshot without writing it again.
+        # A longer prompt still needs a new one.
+        lanes = Four()
+        lanes.resume.set()
+        with Continuous(SimpleNamespace(capacity=128), lanes=lanes, width=4, snapshots=True) as s:
+            with patch.object(lanes, "checkpoint", wraps=lanes.checkpoint) as save:
+                first = list(request(s, 30, parent, 2))
+                self.assertEqual(save.call_count, 1)
+                again = list(request(s, 31, parent, 2))
+                self.assertEqual(s.cached_tokens, len(parent)-1)
+                self.assertEqual([r.token for r in again], [r.token for r in first])
+                self.assertEqual(save.call_count, 1)
+                list(request(s, 32, parent+[8], 2))
+                self.assertEqual(save.call_count, 2)
+                self.assertEqual(lanes.saved(0), tuple(parent))
 
         lanes = Four()
         lanes.resume.set()

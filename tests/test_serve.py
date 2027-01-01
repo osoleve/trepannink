@@ -186,6 +186,13 @@ class LoopbackTest(unittest.TestCase):
         self.assertEqual(self.request(b"")[0], 429)
         self.assertFalse(self.decoder.calls)
 
+    def test_waiting_requests_scale_with_lanes(self):
+        for lanes, limit in ((1, 4), (2, 4), (4, 8)):
+            with self.subTest(lanes=lanes):
+                app = serve.Chat(SyntheticDecoder(), ByteTokenizer(), lanes=lanes)
+                taken = [app.admission.acquire(blocking=False) for _ in range(limit+1)]
+                self.assertEqual(taken, [True]*limit + [False])
+
     def test_remote_image_rejected_with_and_without_vision(self):
         image = {"type": "image_url", "image_url": {"url": "https://example.invalid/photo.png"}}
         body = _body(messages=[{"role": "user", "content": [image]}])

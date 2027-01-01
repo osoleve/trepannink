@@ -102,14 +102,15 @@ def _json(value):
 
 
 class Chat:
-    def __init__(self, decoder, tokenizer, sampler=None, observer=None, vision=None):
+    def __init__(self, decoder, tokenizer, sampler=None, observer=None, vision=None, lanes=1):
         self.decoder = decoder
         self.tokenizer = tokenizer
         self.sampler = sampler
         self.observer = observer
         self.vision = vision
         self.owner = threading.Lock()
-        self.admission = threading.BoundedSemaphore(4)
+        # Let the next round of requests wait behind a full set of lanes.
+        self.admission = threading.BoundedSemaphore(max(4, 2*lanes))
         self.last = None
 
     def complete(self, req, cancelled):
@@ -367,7 +368,7 @@ def main():
         if args.vision:
             from .vision import VisionEncoder
             encoder = VisionEncoder(args.model)
-        server = stack.enter_context(Server(Chat(d, codec, sampler, observer, encoder), args.port))
+        server = stack.enter_context(Server(Chat(d, codec, sampler, observer, encoder, lanes=args.lanes), args.port))
         print(f"Release ready at http://127.0.0.1:{server.server_port}/v1 "
               f"(head_dtype={args.head_dtype}, tensor_prefill={args.tensor_prefill}, "
               f"nvfp4_prefill={args.nvfp4_prefill}, lanes={args.lanes}, fork_cache={fork_cache}, "
