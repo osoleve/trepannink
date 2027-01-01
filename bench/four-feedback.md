@@ -85,19 +85,25 @@ the logits already on the decoder stream. Sampling finishes before the
 scheduler checks which readers have space for two replies. All traces
 must pass validation before publication.
 
-Only four continuing jobs can start an extra forward. Compact score
-indices pass through the output map on device before input lookup.
+Only four continuing jobs can start an extra forward. The scheduler
+checks each sampled token in the original vocabulary before launch.
+A stop on any lane prevents launch unless that request ignores EOS.
+The fixed replay ignores EOS, so it cannot measure this saving.
+Compact score indices pass through the output map on device before
+input lookup.
 The next forward writes its endpoints to device memory. It publishes
 a trace only when slot mask, requests, step numbers and input tokens
-match the next call. That keeps the ring at four records. A stop,
-cancellation or changed batch rolls back the pending histories and
-overwritten sliding KV rows, including packed key tags. Neither prefix
-checkpoint is used as scratch.
+match the next call. That keeps the ring at four records. A cancellation
+or changed batch rolls back the pending histories and overwritten
+sliding KV rows, including packed key tags. Neither prefix checkpoint
+is used as scratch.
 
-The scheduler tests interrupt a pending forward with a stop and a
-disconnect. The GPU tests cover all 15 active-slot masks, mixed greedy
-and sampled draws, the full and INK-8859-1 output maps, and committing
-or undoing work across the 1,024-token window boundary.
+The scheduler tests cover direct and mapped stops before launch,
+ignored stops and a disconnect after launch. The GPU tests check the
+launch counters at a chat stop with both the full and INK-8859-1 output
+maps. They also cover all 15 active-slot masks, mixed greedy and sampled
+draws, and committing or undoing work across the 1,024-token window
+boundary.
 
 ## Reproducing the measurements
 

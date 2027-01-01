@@ -192,6 +192,16 @@ class Continuous:
             self._ahead = False
 
             def advance():
+                # Sampling has completed. Any known stop changes the next
+                # batch, so skip the whole speculative forward.
+                for k, i in enumerate(slots):
+                    if ready[i].ignore_eos:
+                        continue
+                    token = batch.choices[k].token
+                    if self.output_map is not None:
+                        token = self.output_map.token(token)
+                    if token in STOP_IDS:
+                        return False
                 # Readers can drain a previous reply during the forward.
                 # Check their queues after sampling, before trace validation.
                 with self.cv:

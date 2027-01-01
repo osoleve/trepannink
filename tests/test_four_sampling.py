@@ -20,10 +20,13 @@ from trepannink.sampling import Settings
 
 
 class SchedulerFeedback(unittest.TestCase):
-    def test_stop_and_disconnect_before_next_publication(self):
-        # Hold the first prompt until the other clients arrive. At the
-        # first stable tick, simulate a stop or disconnect after launch.
-        for stop in (True, False):
+    def test_stop_before_launch_and_disconnect_after_launch(self):
+        # Hold the first prompt until the other clients arrive. A known
+        # stop prevents launch. A later disconnect must undo it.
+        for mode in ("stop", "mapped", "ignore", "disconnect"):
+            output_map = (SimpleNamespace(token=lambda t: STOP_IDS[1] if t == 71 else t)
+                          if mode == "mapped" else None)
+            first = dict(stop=STOP_IDS[0], mapped=71, ignore=STOP_IDS[1], disconnect=42)[mode]
             entered, resume, pending, verify = (Event() for _ in range(4))
             sampler = object.__new__(GpuSampler)
             sampler._lock = Lock()
@@ -34,6 +37,7 @@ class SchedulerFeedback(unittest.TestCase):
             class Four:
                 device_sampling = feedback = True
                 ahead = False
+                launched = 0
                 cancelled = 0
 
                 def prefix(self, slot):
@@ -48,13 +52,16 @@ class SchedulerFeedback(unittest.TestCase):
                     assert resume.wait(5)
 
                 def step(self, inputs, *, sampling, advance):
+                    self.ahead = False  # consume a matching pending forward
                     for k, i in enumerate(sorted(inputs)):
-                        sampling.choices[k].token = next(iter(STOP_IDS)) if stop and i == 0 else 42
+                        sampling.choices[k].token = first if i == 0 and inputs[i][2] == 0 else 42
                         sampling.choices[k].retained = 1
                     if advance and advance():
                         self.ahead = True
+                        self.launched += 1
                         pending.set()
-                        assert verify.wait(5)
+                        if mode == "disconnect":
+                            assert verify.wait(5)
                     return {i: (9, b"") for i in inputs}
 
                 def cancel_ahead(self):
@@ -63,13 +70,14 @@ class SchedulerFeedback(unittest.TestCase):
                     self.cancelled += 1
 
             lanes = Four()
-            with (self.subTest(stop=stop), Continuous(SimpleNamespace(capacity=32), lanes=lanes,
-                                                     width=4) as engine, ThreadPoolExecutor(4) as pool):
+            d = SimpleNamespace(capacity=32, output_map=output_map)
+            with (self.subTest(mode=mode), Continuous(d, lanes=lanes, width=4) as engine,
+                  ThreadPoolExecutor(4) as pool):
                 cancel = Event()
 
                 def read(i):
-                    return list(engine.generate([5, 6] if not i else [6], steps=3, settings=Settings(), seed=19,
-                                                request=i,
+                    return list(engine.generate([5, 6] if not i else [6], steps=2, settings=Settings(), seed=19,
+                                                request=i, ignore_eos=mode == "ignore" and i == 0,
                                                 sampler=sampler, cancelled=cancel.is_set if not i else lambda: False,
                                                 incremental=True, pipeline=False, image_embeddings=None))
 
@@ -79,19 +87,23 @@ class SchedulerFeedback(unittest.TestCase):
                 with engine.cv:
                     self.assertTrue(engine.cv.wait_for(lambda: len(engine.waiting)==3, timeout=5))
                 resume.set()
-                self.assertTrue(pending.wait(5))
-                if not stop:
+                if mode == "disconnect":
+                    self.assertTrue(pending.wait(5))
                     cancel.set()
                     with engine.cv:
                         engine.cv.notify_all()
                     with self.assertRaises(ConnectionAbortedError):
                         client.result(5)
-                verify.set()
-                if stop:
-                    self.assertEqual(len(client.result(5)), 1)
+                    verify.set()
+                else:
+                    expected = [STOP_IDS[0] if mode == "stop" else STOP_IDS[1]]
+                    if mode == "ignore":
+                        expected.append(42)
+                    self.assertEqual([r.token for r in client.result(5)], expected)
                 for peer in peers:
-                    self.assertEqual([r.token for r in peer.result(5)], [42]*3)
-                self.assertEqual(lanes.cancelled, 1)
+                    self.assertEqual([r.token for r in peer.result(5)], [42]*2)
+                self.assertEqual(lanes.launched, int(mode in ("ignore", "disconnect")))
+                self.assertEqual(lanes.cancelled, int(mode == "disconnect"))
                 self.assertFalse(lanes.ahead)
 
 
@@ -135,6 +147,27 @@ class FourSampling(unittest.TestCase):
                             self.assertEqual(lanes.prefix(i)[-1], inputs[i][0])
                 self.assertGreater(small.hits, 0)
                 self.check_feedback(lanes, d.output_map, small)
+                self.check_chat_stop(d, lanes, small)
+
+    def check_chat_stop(self, d, lanes, sampler):
+        # Pinned "Say hi." / "Hi!" exchange, ending just before the
+        # assistant stop. Only the last physical slot honors EOS.
+        ids = [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010,
+               200000, 200004, 35240, 151003, 13, 200010, 200001, 200004, 4896, 0, 200010]
+        jobs = {}
+        for i in range(4):
+            lanes.reset(i)
+            lanes.prefill(i, ids[:-1], i)
+            jobs[i] = _Job(ids, 3, Settings(0., 1.), 101+i, i, sampler,
+                           ignore_eos=i != 3, output_map=d.output_map)
+        inputs = {i: (ids[-1], i, 0, True) for i in reversed(range(4))}
+        before = lanes.feedback_counts()
+        with Continuous(d, lanes=lanes, width=4) as engine:
+            results, draws = engine._decode(inputs, jobs)
+            row = jobs[3].accept(results[3], draws[3])
+            self.assertEqual(row.token, STOP_IDS[0])
+            self.assertFalse(engine._ahead)
+        self.assertEqual(lanes.feedback_counts(), before)
 
     def check_feedback(self, lanes, output_map, sampler):
         # Both a first wrap and a later wrap. Other slots are still short.

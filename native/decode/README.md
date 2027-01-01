@@ -100,16 +100,19 @@ verifies the greedy ID before making any record in the batch available.
 
 When all active jobs share one [CUDA sampler](../sampler/README.md),
 the scheduler draws a uniform from each request's RNG in physical slot
-order and samples on the decoder stream. With four continuing jobs
-and space for two replies per job, it can queue one more forward
-while the host reads the current traces. The device maps each sampled
-row to its original token ID before the embedding lookup. The next
-forward's outputs stay on device until the scheduler confirms the
-same mask, request IDs, steps and tokens. Four ring slots suffice.
+order and samples on the decoder stream. A sampled stop token blocks
+the next launch unless its request ignores EOS. The host checks the
+original token ID, including for a restricted output vocabulary.
+With four continuing jobs and space for two replies per job, it can
+queue one more forward while the host reads the current traces. The
+device maps each sampled row to its original token ID before the
+embedding lookup. The next forward's outputs stay on device until the
+scheduler confirms the same mask, request IDs, steps and tokens.
+Four ring slots suffice.
 
-The extra forward leaves the logical positions unchanged. A stop,
-disconnect or change of batch restores all four convolution histories
-per visit and any overwritten sliding keys, values and compact tags.
+The extra forward leaves the logical positions unchanged. A disconnect
+or change of batch restores all four convolution histories per visit
+and any overwritten sliding keys, values and compact tags.
 Uncommitted full-attention rows are outside the live prefix. The undo
 buffer uses about 8 MiB and leaves both checkpoint banks intact.
 See [the replay and cancellation checks](../../bench/four-feedback.md).
