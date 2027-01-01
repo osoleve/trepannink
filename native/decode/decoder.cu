@@ -761,7 +761,7 @@ struct ink_decoder {
                 copy(hidden,entrance,slab);
             }
             auto extra=large && blas ? residual+WideResidual : nullptr;
-            ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,q,k,v,residual,st,N,extra);
+            ink_pre(weights,layer,blocks,hidden,repeat?previous:nullptr,q,k,v,residual,st,N,extra,mask!=0);
             tick();
             auto save=undo+visit*Saved;
             // Commit each causal tile before any later tile reads its KV.
@@ -774,7 +774,9 @@ struct ink_decoder {
                     histories.cache[j]=row;
                     kv[j++]=row+Post;
                 }
-                ink_attention_lanes(weights,layer,q,k,v,attn,kv,cap,positions,scratch,st,N,compact);
+                bool shared_input=!repeat && layer%6!=5;
+                ink_attention_lanes(weights,layer,q,shared_input?q:k,shared_input?q:v,attn,
+                                    kv,cap,positions,scratch,st,N,compact);
             } else if(blas && N>InkPromptRows) {
                 // The expert workspace is idle throughout attention.
                 static_assert(InkWideScratch>=InkAttentionWideExtra);

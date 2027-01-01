@@ -153,6 +153,7 @@ __device__ void stage(Reduction& r, const float (&x)[L], Vector& v) {
     }
 }
 
+template<bool FanOut>
 __global__ void pre(const B* blocks, int n, const B* hidden, const float* query, bool full,
                     const B* previous, const float* qm, const float* kv, Work* w,
                     const __grid_constant__ Output out, bool shared_input) {
@@ -164,7 +165,7 @@ __global__ void pre(const B* blocks, int n, const B* hidden, const float* query,
     __shared__ Reduction r;
     int b = blockIdx.x;
     if (!b && !threadIdx.x) w->active = previous != nullptr;
-    if (shared_input && (b==1 || b==2)) return;
+    if (shared_input && b) b += 2;
     float x[L];
     if (b >= 3) {
         int m = b - 3;
@@ -178,8 +179,19 @@ __global__ void pre(const B* blocks, int n, const B* hidden, const float* query,
     #pragma unroll
     for (int j = 0; j < L; ++j) x[j] = hidden[j*T + threadIdx.x];
     if (query) retrieve(r, blocks, nullptr, n+1, full ? query + b*D : query, x);
-    if (previous) stage(r, x, w->branch[b]);
-    else write_norm(r, x, out.y[b]+offset, out.scale[b]);
+    if (previous) {
+        stage(r, x, w->branch[b]);
+        if constexpr (FanOut) {
+            // The three controllers update their inputs in place. Give
+            // each its own copy of the one sliding residual retrieval.
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                int i = j*T + threadIdx.x;
+                w->branch[1].x[i] = w->branch[2].x[i] = x[j];
+                w->branch[1].normalized[i] = w->branch[2].normalized[i] = w->branch[0].normalized[i];
+            }
+        }
+    } else write_norm(r, x, out.y[b]+offset, out.scale[b]);
 }
 
 // Once t >= 3 every tap is in the input tensor. Only the CTA for
@@ -603,7 +615,7 @@ void ink_embed(W w, const int* token, void* hidden, cudaStream_t s, int rows) {
 }
 
 void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
-             void* q, void* k, void* v, void* work, cudaStream_t s, int rows, void* extra) {
+             void* q, void* k, void* v, void* work, cudaStream_t s, int rows, void* extra, bool lanes) {
     auto p = prefix(layer);
     bool full = layer % 6 == 5;
     auto query = layer ? fp(w, "attn_res.attn_queries." + std::to_string(layer-1)) : nullptr;
@@ -618,8 +630,10 @@ void ink_pre(W w, int layer, void* blocks, void* hidden, void* previous,
     }
     // Sliding layers use one residual query and normalization for Q/K/V.
     // On later passes all three controllers can read the same branch.
-    bool share=!full && extra && rows>=128;
-    pre<<<dim3(previous ? 7 : 3,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
+    bool share=!full && (lanes || (extra && rows>=128));
+    auto launch=lanes && share && previous ? pre<true> : pre<false>;
+    int branches=(share ? 1 : 3) + (previous ? 4 : 0);
+    launch<<<dim3(branches,1,rows),T,0,s>>>((B*)blocks, (layer+5)/6, (B*)hidden, query, full,
                                     (B*)previous, qm, kv, (Work*)work, out, share);
     if (previous) apply_gates(w, p, 0, (Work*)work, out, s, rows, extra, share);
 }

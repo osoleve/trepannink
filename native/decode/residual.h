@@ -12,7 +12,8 @@ using InkResidualWeights = std::unordered_map<std::string, void*>;
 // argument, including blocks[rows][4][2304] and previous[rows][2][2304].
 // Tensor mode supplies 64 BF16 scratch elements per row in extra. On
 // sliding layers without previous, Q is also the K and V input for
-// tensor batches of at least 128 rows. A partial final tile clamps
+// tensor batches of at least 128 rows and for lane decode. On repeat
+// visits each controller still produces its own output. A partial tile clamps
 // its inactive inputs but never writes beyond the live rows.
 // Preserve 128-byte aligned work (128 KiB/row) between pre/mid/post.
 // Multi-row post requires disjoint mlp_out and out buffers so earlier
@@ -21,7 +22,7 @@ using InkResidualWeights = std::unordered_map<std::string, void*>;
 void ink_embed(const InkResidualWeights&, const int* token, void* hidden, cudaStream_t, int rows = 1);
 void ink_pre(const InkResidualWeights&, int layer, void* blocks, void* hidden, void* previous,
              void* q, void* k, void* v, void* work, cudaStream_t, int rows = 1,
-             void* extra = nullptr);
+             void* extra = nullptr, bool lanes = false);
 // For multi-row calls, before_last optionally receives the three BF16
 // history rows of this convolution just before the final position.
 // Pass active=false when pre had no previous endpoints, to skip the MLP
