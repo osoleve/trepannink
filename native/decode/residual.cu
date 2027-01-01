@@ -317,9 +317,8 @@ constexpr int GateTokens = T/32, GateRanks = 4;
 
 // Each thread reuses normalized inputs across M ranks and rank weights
 // across N tokens, preserving all 18 FMAs per output in scalar order.
-template<bool Tail>
+template<bool Tail, int N=GateTokens, int M=GateRanks>
 __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int first, int rows) {
-    constexpr int N = GateTokens, M = GateRanks;
     w += blockIdx.z*N;
     int live = Tail ? min(N, rows-int(blockIdx.z)*N) : N;
     if (!w->active) return;
@@ -342,7 +341,7 @@ __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int
     }
     // Match Reduction::sum, one final 8-lane group per token/rank pair.
     constexpr int warps = T / 32;
-    static_assert(N*M*warps == T);
+    static_assert(N*M*warps <= T && N*M*warps % 32 == 0 && R % M == 0);
     __shared__ float partial[N*M*warps];
     #pragma unroll
     for (int t = 0; t < N; ++t) {
@@ -355,6 +354,7 @@ __global__ void gate_down_rows(Work* w, const __grid_constant__ Gates gates, int
         }
     }
     __syncthreads();
+    if (threadIdx.x >= N*M*warps) return;
     float v = partial[threadIdx.x];
     #pragma unroll
     for (int d = warps/2; d; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
@@ -377,11 +377,10 @@ __device__ __forceinline__ float2 gate_dot(const float* x, const float2* w) {
     }
 }
 
-// Each CTA computes 32 output channels for eight tokens. Padding the
+// Each CTA computes 32 output channels for N tokens. Padding the
 // shared rows distributes simultaneous channel reads across banks.
-template<bool Tail>
+template<bool Tail, int N=GateTokens>
 __global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int first, int rows) {
-    constexpr int N = GateTokens;
     static_assert(R == 64);
     w += blockIdx.z*N;
     int live = Tail ? min(N, rows-int(blockIdx.z)*N) : N;
@@ -391,11 +390,11 @@ __global__ void gate_up_rows(Work* w, const __grid_constant__ Gates gates, int f
     Controller g = gates.branch[b];
     __shared__ float2 weights[32][R+1];
     __shared__ float down[N][R];
-    for (int i = threadIdx.x; i < 32*R; i += T) {
+    for (int i = threadIdx.x; i < 32*R; i += N*32) {
         int offset = blockIdx.x * 32*R + i;
         weights[i/R][i%R] = make_float2(float(g.forget[offset]), float(g.gain[offset]));
     }
-    for (int i = threadIdx.x; i < live*R; i += T)
+    for (int i = threadIdx.x; i < live*R; i += N*32)
         down[i/R][i%R] = w[i/R].down[b][i%R];
     __syncthreads();
     int t = threadIdx.x/32;
@@ -556,7 +555,12 @@ void apply_gates(W weights, const std::string& p, int first, Work* w, Output out
         gate_gemm(gates,first,count,w,out,s,rows,extra,shared_input);
         return;
     }
-    if (rows % GateTokens == 0) {
+    if (rows == 4) {
+        // One block per rank keeps the single MLP branch parallel.
+        // The up projection uses exactly four warps, one per token.
+        gate_down_rows<false,4,1><<<dim3(R,count),T,0,s>>>(w,gates,first,rows);
+        gate_up_rows<false,4><<<dim3(D/32,count),4*32,0,s>>>(w,gates,first,rows);
+    } else if (rows % GateTokens == 0) {
         int tiles = rows / GateTokens;
         gate_down_rows<false><<<dim3(R/GateRanks, count, tiles), T, 0, s>>>(w, gates, first, rows);
         gate_up_rows<false><<<dim3(D/32, count, tiles), T, 0, s>>>(w, gates, first, rows);
