@@ -5,9 +5,10 @@ import struct
 from threading import Barrier, Event
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trepannink.batch import Continuous
+from trepannink.engine import WIDTH
 from trepannink.sampling import Settings
 
 
@@ -172,6 +173,43 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(s.cached_tokens, len(ids)+len(answer)-1)
             gen.close()
             self.assertEqual(len(list(request(s, 5, [60]))), 4)
+
+    def test_bad_sample_only_retires_its_job(self):
+        class Four(LaneModel):
+            def __init__(self):
+                super().__init__()
+                self.inputs = [[] for _ in range(4)]
+
+            def step(self, inputs):
+                result = super().step(inputs)
+                return {i: (tok, bytes(3*WIDTH*2+4)) for i, (tok, _) in result.items()}
+
+        lanes = Four()
+        error = ValueError("bad sample")
+        with (Continuous(SimpleNamespace(capacity=128), lanes=lanes, width=4) as s,
+              ThreadPoolExecutor(4) as pool):
+            # Hold the first step until all three peers are queued. Fail on
+            # the second decision, while all four lanes are in the batch.
+            rows = s.generate([7], steps=4, settings=Settings(1, 1), seed=33, request=0,
+                              sampler=Mock(side_effect=[(8, 1), error]),
+                              incremental=True, pipeline=False, cancelled=lambda: False,
+                              image_embeddings=None)
+            first = pool.submit(next, rows)
+            self.assertTrue(lanes.busy.wait(3))
+            peers = [pool.submit(list, request(s, i, [i])) for i in (1, 2, 3)]
+            with s.cv:
+                self.assertTrue(s.cv.wait_for(lambda: len(s.waiting) == 3, timeout=3))
+            lanes.resume.set()
+            self.assertEqual(first.result(5).token, 8)
+            with self.assertRaisesRegex(ValueError, "bad sample") as caught:
+                next(rows)
+            self.assertIs(caught.exception, error)
+            self.assertEqual(lanes.sizes[:2], [1, 4])
+            for i, job in enumerate(peers, 1):
+                self.assertEqual([r.token for r in job.result(5)], [i, 2*i, 4*i, 8*i])
+            self.assertEqual([r.token for r in request(s, 5, [16], 2)], [16, 32])
+            self.assertEqual(lanes.prefix(0), (16, 16))
+            self.assertIsNone(s.error)
 
     def test_failure_propagates(self):
         lanes = LaneModel()

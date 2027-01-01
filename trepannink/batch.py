@@ -29,6 +29,7 @@ class _Job:
     step: int = 0
     finished: bool = False
     out: deque = field(default_factory=deque)
+    error: Exception | None = None
 
     def __post_init__(self):
         self.rng = random.Random(self.seed)
@@ -112,6 +113,8 @@ class Continuous:
                     if self.error or self.closing:
                         raise RuntimeError("worker unavailable") from self.error
                     if not job.out:
+                        if job.error is not None:
+                            raise job.error
                         if job.finished:
                             return
                         self.cv.wait(.1)
@@ -196,9 +199,19 @@ class Continuous:
                         inputs[i] = (j.token, j.request, j.step, True)
                 if inputs:
                     results = self.lanes.step(inputs)
-                    for i, value in inputs.items():
+                    for i in inputs:
                         j = ready[i]
-                        row = j.accept(results[i])
+                        # Native work and verification are batch-wide. Once
+                        # verified, sampling only advances this job's state.
+                        result = results[i]
+                        try:
+                            row = j.accept(result)
+                        except Exception as exc:
+                            with self.cv:
+                                j.error = exc.with_traceback(None)
+                                j.finished = True
+                                self.cv.notify_all()
+                            continue
                         with self.cv:
                             if not j.finished:
                                 j.out.append(row)
