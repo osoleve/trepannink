@@ -228,12 +228,13 @@ __global__ void route_rows(const BF *x, const BF *w, Work *s) {
         }
     }
     __syncthreads();
+    unsigned participating=__ballot_sync(mask,tid<Tokens*Experts*Warps);
     if(tid<Tokens*Experts*Warps) {
         int g=tid/Warps;
         float v=partial[g][tid%Warps];
         #pragma unroll
         for(int d=Warps/2;d;d/=2)
-            v+=__shfl_down_sync(0xffffffffu,v,d,Warps);
+            v+=__shfl_down_sync(participating,v,d,Warps);
         if(!(tid%Warps)) s[token+g/Experts].score[row+g%Experts]=sigmoid(v);
     }
 }

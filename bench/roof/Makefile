@@ -13,6 +13,9 @@ build/check_keys: check_keys.cu $(D)/keys.cuh
 build/check_scales: check_scales.cu $(D)/moe.cu $(D)/moe.h
 	mkdir -p build
 	$(NVCC) $(FLAGS) $< $(LIB) -o $@
+build/check_router: check_router.cu $(D)/moe.cu $(D)/moe.h $(D)/nvfp4.cuh
+	mkdir -p build
+	$(NVCC) -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a -DINK_SM121 $< $(LIB) -o $@
 build/check_scaled: check_scaled.cu $(D)/moe.cu $(D)/moe.h $(D)/nvfp4.cuh
 	mkdir -p build
 	$(NVCC) -O3 -std=c++17 -gencode arch=compute_121a,code=sm_121a -DINK_SM121 $< $(LIB) -o $@
