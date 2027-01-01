@@ -52,7 +52,6 @@ class Lanes:
         self._decoder = decoder
         self._lock = Lock()
         self._failed = False
-        self._buffers = [C.create_string_buffer(decoder.row_bytes) for _ in range(width)]
         self._ids = [[] for _ in range(width)]
         self._saved = [[()] * width for _ in range(2)]
         self._owner = [None] * width
@@ -63,6 +62,13 @@ class Lanes:
             raise RuntimeError("Rebuild native/decode for four lanes with fork checkpoints")
         enable = lib.ink_four_enable if width == 4 else lib.ink_lanes_enable
         self._step = lib.ink_four_step if width == 4 else lib.ink_lanes_step
+        self._borrow = width == 4 and hasattr(lib, "ink_four_begin")
+        if self._borrow:
+            self._step = lib.ink_four_begin
+            lib.ink_four_peek.argtypes = [ptr, C.POINTER(_Slot)]
+            lib.ink_four_release.argtypes = [ptr]
+        else:
+            self._buffers = [C.create_string_buffer(decoder.row_bytes) for _ in range(width)]
         enable.argtypes = [ptr]
         if hasattr(lib, "ink_lane_snapshot"):
             lib.ink_lane_snapshot.argtypes = [ptr, C.c_int, C.c_int]
@@ -196,7 +202,9 @@ class Lanes:
                     raise ValueError("expected a boolean prediction flag")
                 if predict and self._next[slot] not in (None, step):
                     raise ValueError("nonconsecutive prediction step")
-                output = C.addressof(self._buffers[slot]) if predict else None
+                output = None
+                if predict:
+                    output = C.addressof(slots) if self._borrow else C.addressof(self._buffers[slot])
                 slots[slot] = _Slot(token, 0, request, step, output)
             if len({slots[i].request for i in inputs}) != len(inputs):
                 raise ValueError("duplicate lane request")
@@ -210,7 +218,15 @@ class Lanes:
                 if item.token == -1:
                     continue
                 if item.record:
-                    payload = d._verified(item.selected, self._buffers[slot].raw)
+                    if self._borrow:
+                        d._check(d.lib.ink_four_peek(d.handle, C.byref(item)))
+                        try:
+                            payload = C.string_at(item.record, d.row_bytes)
+                        finally:
+                            d._check(d.lib.ink_four_release(d.handle))
+                    else:
+                        payload = self._buffers[slot].raw
+                    payload = d._verified(item.selected, payload)
                     results[slot] = (item.selected, payload)
                     self._next[slot] = item.step + 1
                 else:

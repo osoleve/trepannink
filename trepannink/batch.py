@@ -10,6 +10,7 @@ import numpy as np
 
 from .chat import STOP_IDS, _USER
 from .engine import Record, VOCAB, WIDTH
+from .gpu_sampling import GpuSampler
 from .native import select
 
 
@@ -41,7 +42,10 @@ class _Job:
         u, retained = self.rng.random(), 1
         if self.settings.temperature:
             scores = np.frombuffer(payload, "<f4", offset=3*WIDTH*2)
-            token, retained = (self.sampler or select)(scores, u, self.settings)
+            sample = self.sampler or select
+            if type(sample) is GpuSampler:
+                sample = sample._sample_verified
+            token, retained = sample(scores, u, self.settings)
             if self.output_map:
                 token = self.output_map.token(token)
         record = Record(self.request, self.step, len(self.ids)+self.step-1,

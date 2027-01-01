@@ -143,6 +143,7 @@ class LaneTests(unittest.TestCase):
 
     def test_four_sparse_mixed_and_snapshots(self):
         _, d = _fake()
+        del d.lib.ink_four_begin  # older decoder ABI
         d.lib.ink_four_step.side_effect = d.lib.ink_lanes_step.side_effect
         lanes = Lanes(d, width=4)
         for i in range(4):
@@ -166,6 +167,29 @@ class LaneTests(unittest.TestCase):
             lanes.prefill(4, [10], 8)
         d.lib.ink_four_enable.assert_called_once_with(d.handle)
         self.assertEqual(d.lib.ink_four_step.call_count, 2)
+
+    def test_four_borrow_owns_payload_before_release(self):
+        _, d = _fake()
+        d.row_bytes = 4
+        ring = C.c_uint32()
+
+        def peek(handle, ref):
+            slot = ref._obj
+            ring.value = slot.token
+            slot.record = C.addressof(ring)
+            slot.selected = slot.token + 1
+            return 0
+
+        d.lib.ink_four_peek.side_effect = peek
+        d.lib.ink_four_release.side_effect = lambda handle: setattr(ring, "value", 99)
+        d._verified.side_effect = lambda token, payload: payload
+        lanes = Lanes(d, 4)
+        result = lanes.step({2: (5, 9, 0, True), 1: (7, 8, 0, True), 3: (2, 4, 0, False)})
+        lanes.step({1: (8, 8, 1, True)})
+        self.assertEqual(result, {1: (8, bytes(C.c_uint32(7))), 2: (6, bytes(C.c_uint32(5))), 3: None})
+        self.assertIs(type(result[1][1]), bytes)
+        self.assertEqual(d.lib.ink_four_release.call_count, 3)
+        self.assertEqual(ring.value, 99)
 
     @unittest.skipUnless(os.getenv("TREPANNINK_FOUR_MODEL"), "opt-in four-lane CUDA test")
     def test_four_device(self):

@@ -59,6 +59,10 @@ class GpuSampler:
                 or scores.dtype != np.float32 or scores.ndim != 1
                 or not 1 <= scores.size <= VOCAB or not np.isfinite(scores).all()):
             raise ValueError("expected finite FP32 logits and a uniform in [0,1)")
+        return self._sample_verified(scores, uniform, settings)
+
+    def _sample_verified(self, scores, uniform, settings):
+        """Internal path for immutable scores already checked by the decoder."""
         with self._lock:
             if not self._handle:
                 raise RuntimeError("sampler is closed")

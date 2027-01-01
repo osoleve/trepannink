@@ -60,6 +60,12 @@ int ink_lanes_enable(ink_decoder *);
  * a fork checkpoint. Restoring either invalidates any longer checkpoint. */
 int ink_four_enable(ink_decoder *);
 int ink_four_step(ink_decoder *, ink_lane slots[4]);
+/* Single-copy variant. Non-null record requests a prediction. In slot
+ * order, peek each requested record, copy its read-only payload into
+ * owned storage and release it before the next peek or any other call. */
+int ink_four_begin(ink_decoder *, ink_lane slots[4]);
+int ink_four_peek(ink_decoder *, ink_lane *slot);
+int ink_four_release(ink_decoder *);
 int ink_lane_snapshot(ink_decoder *, int slot, int save);
 int ink_lane_fork(ink_decoder *, int slot, int save);
 int ink_lane_reset(ink_decoder *, int slot);

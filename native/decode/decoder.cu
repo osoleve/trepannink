@@ -653,18 +653,24 @@ struct ink_decoder {
         ++submitted;
     }
 
-    void receive(uint64_t request, uint64_t step, void *record, uint32_t *chosen) {
+    const void *peek(uint64_t request, uint64_t step, uint32_t *chosen) {
         ink_view got{};
         ring_ok(ink_peek(ring,&got));
-        const bool valid=got.sequence==consumed && got.request_id==request && got.step==step
-                && got.mask==INK_ALL && got.bytes==Payload && got.vocab==V && got.sampled_id<V;
-        if(valid) {
-            std::memcpy(record,got.payload,Payload);
-            *chosen=output_ids.empty() ? got.sampled_id : output_ids[got.sampled_id];
-        }
-        ring_ok(ink_release(ring,got.sequence));
+        require(got.sequence==consumed && got.request_id==request && got.step==step
+                && got.mask==INK_ALL && got.bytes==Payload && got.vocab==V && got.sampled_id<V,
+                "misattributed trace");
+        *chosen=output_ids.empty() ? got.sampled_id : output_ids[got.sampled_id];
+        return got.payload;
+    }
+
+    void release() {
+        ring_ok(ink_release(ring,consumed));
         ++consumed;
-        require(valid,"misattributed trace");
+    }
+
+    void receive(uint64_t request, uint64_t step, void *record, uint32_t *chosen) {
+        std::memcpy(record,peek(request,step,chosen),Payload);
+        release();
     }
 
     void discard() {
@@ -835,14 +841,15 @@ struct ink_decoder {
 
     // Compact only active lanes. The mask is part of the graph key, while
     // tokens and absolute positions are supplied on every replay.
-    void four_step(ink_lane *slots) {
+    void four_step(ink_lane *slots, bool borrow=false) {
         require(lanes==4 && slots && !failed && submitted==consumed,"four lanes unavailable");
         int mask=0, n=0;
         for(int i=0;i<4;++i) {
             auto& item=slots[i];
             if(item.token==-1 && !item.record) continue;
             require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap,"invalid lane input");
-            for(int j=0;j<i;++j) require(!item.record || item.record!=slots[j].record,"aliased outputs");
+            if(!borrow)
+                for(int j=0;j<i;++j) require(!item.record || item.record!=slots[j].record,"aliased outputs");
             mask |= 1<<i;
             lane_input[n++]=item.token;
         }
@@ -870,7 +877,7 @@ struct ink_decoder {
         gpu(cudaStreamSynchronize(st));
         for(int i=0;i<4;++i) if(mask & (1<<i)) {
             auto& item=slots[i];
-            if(item.record) receive(item.request,item.step,item.record,&item.selected);
+            if(!borrow && item.record) receive(item.request,item.step,item.record,&item.selected);
             ++lane_pos[i];
         }
     }
@@ -1119,6 +1126,21 @@ extern "C" int ink_four_enable(ink_decoder *d) {
 }
 extern "C" int ink_four_step(ink_decoder *d,ink_lane slots[4]) {
     try { require(d,"null decoder"); d->four_step(slots); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_begin(ink_decoder *d,ink_lane slots[4]) {
+    try { require(d,"null decoder"); d->four_step(slots,true); return 0; }
+    catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_peek(ink_decoder *d,ink_lane *slot) {
+    try {
+        require(d && d->lanes==4 && !d->failed && slot,"invalid four-lane read");
+        slot->record=const_cast<void*>(d->peek(slot->request,slot->step,&slot->selected));
+        return 0;
+    } catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
+}
+extern "C" int ink_four_release(ink_decoder *d) {
+    try { require(d && d->lanes==4 && !d->failed,"invalid four-lane release"); d->release(); return 0; }
     catch(const std::exception& e) { if(d) d->abort_work(); failure=e.what(); return -1; }
 }
 extern "C" int ink_lane_snapshot(ink_decoder *d,int slot,int save) {
