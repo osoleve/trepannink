@@ -26,8 +26,8 @@ with the release checkpoint and fixed fixture. Set `MODEL`, `FIXTURE` and
 ```sh
 root=$PWD
 make -C bench/roof four-diagnostic
-cd bench/roof/build
-PYTHONPATH="$PWD/four:$root" python -B -m bench.roof.four_decode "$MODEL" "$FIXTURE" "$OUT" --stages
+cd bench/roof/build/four
+PYTHONPATH="$PWD:$root" python -B -m bench.roof.four_decode "$MODEL" "$FIXTURE" "$OUT" --stages
 ```
 
 The diagnostic library exports `bench_four_times` to read 243 GPU
