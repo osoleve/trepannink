@@ -77,6 +77,13 @@ the attention kernels share a launch when the score and partial-sum
 buffers fit. Each warp scores three query heads against a shared key.
 Larger contexts fall back to the per-slot schedule on the affected layers.
 
+For [four active rows](../../bench/four-shared.md), the controllers
+reuse each rank's down weights and each output channel's up weights.
+Every row keeps the scalar reduction order. On ungated sliding layers,
+the lane decoder sends a single normalized input to the query, key
+and value projections. Cross-pass controllers still produce three
+separate inputs. Controller normalization still runs in its own kernel.
+
 Two optional checkpoints per slot hold a prompt and a conversation fork.
 Each copies convolution histories and sliding windows. The full-attention
 prefix stays in place because appending tokens cannot overwrite it. A
