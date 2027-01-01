@@ -139,8 +139,10 @@ struct ink_decoder {
     Memory model, arena, cache, prefix, packed_head, packed_attn, prompt;
     Memory second_cache, wide;
     // An async copy may still read its pageable source after returning.
-    // Outlive block(), and wait for the stream before the next block.
-    int prompt_input[2*InkWideRows];
+    // Keep sources here, even if a launch throws, and wait for the stream
+    // before reusing one.
+    int prompt_input[2*InkWideRows], lane_input[8];
+    Input step_input[2];
     cublasHandle_t blas{};
     Memory blas_workspace;
     int max_window=InkPromptRows;
@@ -467,7 +469,6 @@ struct ink_decoder {
 
     void lane_step(ink_lane *slots) {
         require(lanes==2 && !failed && slots && submitted==consumed, "lanes unavailable");
-        Input host[2]{};
         int mask=0, count=0;
         bool predict=false;
         for(int i=0;i<2;++i) {
@@ -475,7 +476,7 @@ struct ink_decoder {
             if(item.token==-1 && !item.record) continue;
             require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap, "invalid lane input");
             mask|=1<<i;
-            host[count++]={item.token,lane_pos[i],0};
+            step_input[count++]={item.token,lane_pos[i],0};
             predict |= item.record!=nullptr;
         }
         require(count && (!slots[0].record || slots[0].record!=slots[1].record),
@@ -483,7 +484,7 @@ struct ink_decoder {
         const int g=(mask==1 ? 0 : mask==2 ? 5 : 7)+int(predict);
         if(graphs[0] && !graphs[g])
             capture(g,[&] { forward(predict,false,nullptr,count==2,mask); });
-        gpu(cudaMemcpyAsync(in,host,count*sizeof(Input),cudaMemcpyHostToDevice,st));
+        gpu(cudaMemcpyAsync(in,step_input,count*sizeof(Input),cudaMemcpyHostToDevice,st));
         if(graphs[g]) gpu(cudaGraphLaunch(graphs[g],st));
         else forward(predict,false,nullptr,count==2,mask);
         // When slot one runs alone its data is in the first workspace.
@@ -829,20 +830,20 @@ struct ink_decoder {
     // tokens and absolute positions are supplied on every replay.
     void four_step(ink_lane *slots) {
         require(lanes==4 && slots && !failed && submitted==consumed,"four lanes unavailable");
-        int mask=0, n=0, host[8]{};
+        int mask=0, n=0;
         for(int i=0;i<4;++i) {
             auto& item=slots[i];
             if(item.token==-1 && !item.record) continue;
             require(item.token>=0 && item.token<int(INK_HEAD_INPUT_VOCAB) && lane_pos[i]<cap,"invalid lane input");
             for(int j=0;j<i;++j) require(!item.record || item.record!=slots[j].record,"aliased outputs");
             mask |= 1<<i;
-            host[n++]=item.token;
+            lane_input[n++]=item.token;
         }
         require(n>0,"empty batch");
         if (compact)
             for (int i=0;i<4;i++) if (mask & (1<<i)) key_format(i,true);
-        for(int i=0,j=n;i<4;++i) if(mask & (1<<i)) host[j++]=lane_pos[i];
-        gpu(cudaMemcpyAsync(prompt.p,host,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
+        for(int i=0,j=n;i<4;++i) if(mask & (1<<i)) lane_input[j++]=lane_pos[i];
+        gpu(cudaMemcpyAsync(prompt.p,lane_input,2*n*sizeof(int),cudaMemcpyHostToDevice,st));
         auto launch=[&] { prompt_forward(cache.p,n,false,mask); };
         int g=LaneGraph+mask;
         if(graphs[0] && !graphs[g]) capture(g,launch);
@@ -973,8 +974,9 @@ struct ink_decoder {
         for(;count>=2;count-=2,ids+=2) {
             if(graphs[0] && !graphs[pg])
                 capture(pg,[&] { forward(false,false,nullptr,true,1<<slot); });
-            Input host[]={{ids[0],position,0},{ids[1],position+1,0}};
-            gpu(cudaMemcpyAsync(in,host,sizeof(host),cudaMemcpyHostToDevice,st));
+            step_input[0]={ids[0],position,0};
+            step_input[1]={ids[1],position+1,0};
+            gpu(cudaMemcpyAsync(in,step_input,sizeof(step_input),cudaMemcpyHostToDevice,st));
             if(graphs[pg]) gpu(cudaGraphLaunch(graphs[pg],st));
             else forward(false,false,nullptr,true,1<<slot);
             gpu(cudaStreamSynchronize(st));
@@ -993,8 +995,9 @@ struct ink_decoder {
         require(a>=0 && b>=0 && a<int(INK_HEAD_INPUT_VOCAB) && b<int(INK_HEAD_INPUT_VOCAB),"invalid paired input");
         const bool predict=records!=nullptr;
         require(predict==(tokens!=nullptr) && step!=UINT64_MAX,"invalid paired outputs");
-        Input host[]={{a,pos,0},{b,pos+1,0}};
-        gpu(cudaMemcpyAsync(in,host,sizeof(host),cudaMemcpyHostToDevice,st));
+        step_input[0]={a,pos,0};
+        step_input[1]={b,pos+1,0};
+        gpu(cudaMemcpyAsync(in,step_input,sizeof(step_input),cudaMemcpyHostToDevice,st));
         if(graphs[2+predict]) gpu(cudaGraphLaunch(graphs[2+predict],st));
         else forward(predict,false,nullptr,true);
         if(!predict) {
@@ -1036,8 +1039,8 @@ struct ink_decoder {
         require(!oracle || (!edit && !has_embedding), "isolated replay cannot be steered");
         require((patches!=nullptr)==(patch_mask!=0) && !(patch_mask>>48) &&
                 (!patch_mask || (!oracle && !edit && !has_embedding)), "invalid MLP replay");
-        Input host{token,pos,edit};
-        gpu(cudaMemcpyAsync(in,&host,sizeof(host),cudaMemcpyHostToDevice,st));
+        step_input[0]={token,pos,edit};
+        gpu(cudaMemcpyAsync(in,step_input,sizeof(Input),cudaMemcpyHostToDevice,st));
         const bool predict=record!=nullptr;
         if(oracle) gpu(cudaMemcpyAsync(reference,oracle,Debug,cudaMemcpyHostToDevice,st));
         if(patches) gpu(cudaMemcpyAsync(reference,patches,48*Row,cudaMemcpyHostToDevice,st));
